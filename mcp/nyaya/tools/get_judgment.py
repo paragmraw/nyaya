@@ -7,7 +7,7 @@ import re
 from datetime import date as Date
 from typing import Any, Literal
 
-from ..citations import court_display_name
+from ..citations import court_display_name, extract_fir_references, parse_cnr
 from ..exceptions import (
     AmbiguousReference,
     InvalidFilter,
@@ -360,22 +360,44 @@ def _resolve_view(
 
 def _build_docket(meta: JudgmentMeta) -> CaseDocket:
     extra = meta.docket_extra or {}
-    return CaseDocket(
-        cnr=meta.cnr,
-        case_number=extra.get("case_number"),
-        case_type=meta.case_type,
-        filing_date=extra.get("filing_date"),
-        registration_date=extra.get("registration_date"),
-        decision_date=meta.decision_date,
-        disposal_nature=meta.disposal_nature,
-        petitioner=meta.petitioner,
-        respondent=meta.respondent,
-        petitioner_advocates=list(extra.get("petitioner_advocates") or []),
-        respondent_advocates=list(extra.get("respondent_advocates") or []),
-        acts_sections=list(meta.acts_cited),
-        hearing_count=extra.get("hearing_count"),
-        sibling_order_ids=list(extra.get("sibling_order_ids") or []),
-    )
+    parsed_cnr = parse_cnr(meta.cnr)
+    ecourts_url = parsed_cnr["ecourts_url"] if parsed_cnr else extra.get("ecourts_url")
+
+    fir_refs: list[dict[str, Any]] = []
+    seen_fir_keys: set[tuple[str, Any]] = set()
+    for raw_ref in list(extra.get("fir_references") or []) + extract_fir_references(meta.snippet):
+        if not isinstance(raw_ref, dict):
+            continue
+        fnum = str(raw_ref.get("fir_number") or "").strip()
+        if not fnum:
+            continue
+        key = (fnum, raw_ref.get("year"))
+        if key in seen_fir_keys:
+            continue
+        seen_fir_keys.add(key)
+        fir_refs.append(dict(raw_ref))
+
+    docket_kwargs: dict[str, Any] = {
+        "cnr": meta.cnr,
+        "case_number": extra.get("case_number"),
+        "case_type": meta.case_type,
+        "filing_date": extra.get("filing_date"),
+        "registration_date": extra.get("registration_date"),
+        "decision_date": meta.decision_date,
+        "disposal_nature": meta.disposal_nature,
+        "petitioner": meta.petitioner,
+        "respondent": meta.respondent,
+        "petitioner_advocates": list(extra.get("petitioner_advocates") or []),
+        "respondent_advocates": list(extra.get("respondent_advocates") or []),
+        "acts_sections": list(meta.acts_cited),
+        "hearing_count": extra.get("hearing_count"),
+        "sibling_order_ids": list(extra.get("sibling_order_ids") or []),
+    }
+    if "ecourts_url" in CaseDocket.model_fields:
+        docket_kwargs["ecourts_url"] = ecourts_url
+    if "fir_references" in CaseDocket.model_fields:
+        docket_kwargs["fir_references"] = fir_refs
+    return CaseDocket(**docket_kwargs)
 
 
 async def get_judgment(

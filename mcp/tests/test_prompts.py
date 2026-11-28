@@ -1,4 +1,4 @@
-"""Contract and behavioural tests for Nyaya MCP v2.0 8 resources and 4 prompts."""
+"""Contract and behavioural tests for Nyaya MCP v2.1 9 resources and 4 prompts."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from nyaya.exceptions import NotFound
 from nyaya.models import JudgmentContent, JudgmentExcerpt, JudgmentMeta
 from tests.test_tools_contract import _build_rich_memory_backend
 
-EXPECTED_8_RESOURCE_URIS = {
+EXPECTED_9_RESOURCE_URIS = {
     "nyaya://corpus/status",
     "nyaya://statutes",
     "nyaya://statute/{act}",
@@ -24,6 +24,7 @@ EXPECTED_8_RESOURCE_URIS = {
     "nyaya://judgment/{identifier}",
     "nyaya://judgment/{identifier}/paragraphs/{start}-{end}",
     "nyaya://courts",
+    "nyaya://directories/fir-portals",
 }
 
 EXPECTED_4_PROMPTS = {
@@ -41,12 +42,12 @@ def _fresh_mcp_with_resources_and_prompts() -> FastMCP:
     return mcp
 
 
-async def test_all_8_nyaya_resources_and_templates_register():
+async def test_all_9_nyaya_resources_and_templates_register():
     mcp = _fresh_mcp_with_resources_and_prompts()
     static_uris = {str(r.uri) for r in await mcp.list_resources()}
     template_uris = {str(t.uri_template) for t in await mcp.list_resource_templates()}
-    assert (static_uris | template_uris) == EXPECTED_8_RESOURCE_URIS
-    assert len(static_uris) + len(template_uris) == 8
+    assert (static_uris | template_uris) == EXPECTED_9_RESOURCE_URIS
+    assert len(static_uris) + len(template_uris) == 9
 
 
 async def test_all_4_mcp_prompts_register():

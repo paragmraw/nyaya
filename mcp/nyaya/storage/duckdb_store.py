@@ -12,7 +12,12 @@ from urllib.parse import urlsplit
 
 import duckdb
 
-from ..citations import court_code_variants, court_display_name, parse_single_citation
+from ..citations import (
+    court_code_variants,
+    court_display_name,
+    normalize_jurisdiction,
+    parse_single_citation,
+)
 from ..config import Settings
 from ..exceptions import (
     InvalidFilter,
@@ -417,7 +422,7 @@ class DuckDBStore:
         raw_partitions = resolve_partitions(
             self.manifest,
             dataset,
-            court=court,
+            court=None if dataset == "district_court" else court,
             state=state,
             year_from=year_from,
             year_to=year_to,
@@ -436,44 +441,6 @@ class DuckDBStore:
 
         require_httpfs = any(p.startswith(("s3://", "http://", "https://")) for p in partitions)
         pq_list = ", ".join(_sql_literal(p) for p in partitions)
-        where = ["1=1"]
-        params: list[Any] = []
-        if cnr:
-            where.append("upper(cnr) = upper(?)")
-            params.append(cnr.strip())
-        if court:
-            c_list = [court] if isinstance(court, str) else list(court)
-            c_sub: list[str] = []
-            for c in c_list:
-                for variant in court_code_variants(c):
-                    c_sub.append("(lower(court_code) = lower(?) OR lower(court_name) LIKE ?)")
-                    params.extend([variant, f"%{variant.lower()}%"])
-            where.append("(" + " OR ".join(c_sub) + ")")
-        if bench:
-            where.append("lower(coalesce(bench, '')) LIKE ?")
-            params.append(f"%{bench.strip().lower()}%")
-        if judge:
-            where.append("lower(coalesce(judge, '')) LIKE ?")
-            params.append(f"%{judge.strip().lower()}%")
-        if party:
-            plike = f"%{party.strip().lower()}%"
-            where.append("(lower(coalesce(title, '')) LIKE ? OR lower(coalesce(petitioner, '')) LIKE ? OR lower(coalesce(respondent, '')) LIKE ?)")
-            params.extend([plike, plike, plike])
-        if act:
-            where.append("lower(coalesce(act, '')) LIKE ?")
-            params.append(f"%{act.strip().lower()}%")
-        if disposal_nature:
-            where.append("lower(coalesce(disposal_nature, '')) LIKE ?")
-            params.append(f"%{disposal_nature.strip().lower()}%")
-        if case_type:
-            where.append("lower(coalesce(case_type, '')) LIKE ?")
-            params.append(f"%{case_type.strip().lower()}%")
-        if year_from is not None:
-            where.append("year >= ?")
-            params.append(int(year_from))
-        if year_to is not None:
-            where.append("year <= ?")
-            params.append(int(year_to))
         avail_cols: set[str] | None = None
 
         def _get_avail_cols() -> set[str]:
@@ -486,25 +453,96 @@ class DuckDBStore:
                 avail_cols = {str(r[0]) for r in desc_rows}
             return avail_cols
 
-        if dataset == "high_court":
-            _get_avail_cols()
+        cols_set = _get_avail_cols()
+        where = ["1=1"]
+        params: list[Any] = []
+        if cnr:
+            if "cnr" in cols_set:
+                where.append("upper(coalesce(cast(cnr AS VARCHAR), '')) = upper(?)")
+                params.append(cnr.strip())
+            else:
+                where.append("1=0")
+        if state:
+            norm_st = normalize_jurisdiction(state) or state.strip()
+            st_cols = [c for c in ("state_code", "state") if c in cols_set]
+            if st_cols:
+                st_sub: list[str] = []
+                for sc in st_cols:
+                    st_sub.append(
+                        f"(lower(coalesce(cast({sc} AS VARCHAR), '')) = lower(?) "
+                        f"OR lower(coalesce(cast({sc} AS VARCHAR), '')) = lower(?))"
+                    )
+                    params.extend([norm_st, state.strip()])
+                where.append("(" + " OR ".join(st_sub) + ")")
+        if court:
+            c_list = [court] if isinstance(court, str) else list(court)
+            c_sub: list[str] = []
+            has_c_code = "court_code" in cols_set
+            has_c_name = "court_name" in cols_set
+            has_dist = "district" in cols_set
+            for c in c_list:
+                for variant in court_code_variants(c):
+                    v_sub: list[str] = []
+                    if has_c_code:
+                        v_sub.append("lower(coalesce(cast(court_code AS VARCHAR), '')) = lower(?)")
+                        params.append(variant)
+                    if has_c_name:
+                        v_sub.append("lower(coalesce(cast(court_name AS VARCHAR), '')) LIKE ?")
+                        params.append(f"%{variant.lower()}%")
+                    if has_dist:
+                        v_sub.append("lower(coalesce(cast(district AS VARCHAR), '')) LIKE ?")
+                        params.append(f"%{variant.lower()}%")
+                    if v_sub:
+                        c_sub.append("(" + " OR ".join(v_sub) + ")")
+            if c_sub:
+                where.append("(" + " OR ".join(c_sub) + ")")
+            else:
+                where.append("1=0")
+        if bench and "bench" in cols_set:
+            where.append("lower(coalesce(cast(bench AS VARCHAR), '')) LIKE ?")
+            params.append(f"%{bench.strip().lower()}%")
+        if judge and "judge" in cols_set:
+            where.append("lower(coalesce(cast(judge AS VARCHAR), '')) LIKE ?")
+            params.append(f"%{judge.strip().lower()}%")
+        if party:
+            plike = f"%{party.strip().lower()}%"
+            p_cols = [c for c in ("title", "petitioner", "respondent") if c in cols_set]
+            if p_cols:
+                where.append(
+                    "(" + " OR ".join(f"lower(coalesce(cast({c} AS VARCHAR), '')) LIKE ?" for c in p_cols) + ")"
+                )
+                params.extend([plike] * len(p_cols))
+        if act and "act" in cols_set:
+            where.append("lower(coalesce(cast(act AS VARCHAR), '')) LIKE ?")
+            params.append(f"%{act.strip().lower()}%")
+        if disposal_nature and "disposal_nature" in cols_set:
+            where.append("lower(coalesce(cast(disposal_nature AS VARCHAR), '')) LIKE ?")
+            params.append(f"%{disposal_nature.strip().lower()}%")
+        if case_type and "case_type" in cols_set:
+            where.append("lower(coalesce(cast(case_type AS VARCHAR), '')) LIKE ?")
+            params.append(f"%{case_type.strip().lower()}%")
+        if year_from is not None and "year" in cols_set:
+            where.append("try_cast(year AS INTEGER) >= ?")
+            params.append(int(year_from))
+        if year_to is not None and "year" in cols_set:
+            where.append("try_cast(year AS INTEGER) <= ?")
+            params.append(int(year_to))
 
         if query and query.strip():
             all_q_tokens, content_q_tokens = _extract_fts_tokens(query)
             q_tokens = _distinct_lower(content_q_tokens or all_q_tokens)
             if q_tokens:
                 has_anticipatory_bail = all(t in q_tokens for t in _ANTICIPATORY_BAIL_TOKENS)
-                cols_set = _get_avail_cols()
                 text_cols = [
                     c
                     for c in ("title", "petitioner", "respondent", "case_type", "act", "disposal_nature")
                     if c in cols_set
                 ]
                 if text_cols:
-                    concat_args = ", ".join(f"coalesce({c}, '')" for c in text_cols)
+                    concat_args = ", ".join(f"coalesce(cast({c} AS VARCHAR), '')" for c in text_cols)
                     haystack_expr = f"lower(concat_ws(' ', {concat_args}))"
                 else:
-                    haystack_expr = "lower(coalesce(title, ''))"
+                    haystack_expr = "lower(coalesce(cast(title AS VARCHAR), ''))"
 
                 if has_anticipatory_bail:
                     where.append(f"regexp_matches({haystack_expr}, ?)")
@@ -529,26 +567,34 @@ class DuckDBStore:
         )
         total = int(cnt_rows[0][0]) if cnt_rows else 0
 
-        hc_cols = _get_avail_cols() if dataset == "high_court" else set()
-        order_clause = "year DESC, decision_date DESC" if (not hc_cols or "decision_date" in hc_cols) else "year DESC"
+        order_parts: list[str] = []
+        if "year" in cols_set:
+            order_parts.append("year DESC")
+        if "decision_date" in cols_set:
+            order_parts.append("decision_date DESC")
+        order_clause = ", ".join(order_parts)
+        order_sql = f" ORDER BY {order_clause}" if order_clause else ""
+
         use_hc_diversity = (
             dataset == "high_court"
             and court is None
-            and "court_code" in hc_cols
+            and "court_code" in cols_set
         )
         if use_hc_diversity:
+            win_order = f"ORDER BY {order_clause}" if order_clause else "ORDER BY case_id"
+            outer_order = f", {order_clause}" if order_clause else ""
             select_sql = (
                 f"SELECT * EXCLUDE (_rn) FROM ("
-                f"SELECT *, ROW_NUMBER() OVER (PARTITION BY court_code ORDER BY {order_clause}) AS _rn "
+                f"SELECT *, ROW_NUMBER() OVER (PARTITION BY court_code {win_order}) AS _rn "
                 f"FROM read_parquet([{pq_list}], union_by_name=true) "
                 f"WHERE {where_sql} "
-                f"ORDER BY _rn ASC, {order_clause} LIMIT ? OFFSET ?"
+                f"ORDER BY _rn ASC{outer_order} LIMIT ? OFFSET ?"
                 f")"
             )
         else:
             select_sql = (
                 f"SELECT * FROM read_parquet([{pq_list}], union_by_name=true) "
-                f"WHERE {where_sql} ORDER BY year DESC, decision_date DESC LIMIT ? OFFSET ?"
+                f"WHERE {where_sql}{order_sql} LIMIT ? OFFSET ?"
             )
 
         cols, rows = self._execute_with_timeout(
@@ -746,10 +792,11 @@ class DuckDBStore:
         act = filters.get("act")
 
         # First check commercial_safe_only via resolve_partitions
-        partitions = resolve_partitions(
+        ds_meta = self.manifest.datasets.get(ds_name)
+        raw_partitions = resolve_partitions(
             self.manifest,
             ds_name,
-            court=court,
+            court=None if ds_name == "district_court" else court,
             state=state,
             year_from=year_from,
             year_to=year_to,
@@ -757,7 +804,12 @@ class DuckDBStore:
             base_dir=self.base_dir,
             s3_bucket=self.settings.bucket_name if self.settings else None,
             offline_only=self.offline_only,
-        )[:25]
+        )
+        partitions = _select_diverse_partitions(
+            raw_partitions,
+            max_partitions=25,
+            manifest_partitions=ds_meta.partitions if ds_meta else None,
+        )
 
         self._validate_breadth(
             ds_name,
@@ -773,25 +825,84 @@ class DuckDBStore:
 
         require_httpfs = any(p.startswith(("s3://", "http://", "https://")) for p in partitions)
         pq_list = ", ".join(_sql_literal(p) for p in partitions)
+        _, desc_rows = self._execute_with_timeout(
+            f"DESCRIBE SELECT * FROM read_parquet([{pq_list}], union_by_name=true)",
+            require_httpfs=require_httpfs,
+        )
+        cols_set = {str(r[0]) for r in desc_rows}
+
+        raw_col_map = {
+            "court": "court_name",
+            "court_tier": "court_code",
+            "bench": "bench",
+            "year": "year",
+            "disposal_nature": "disposal_nature",
+            "act": "act",
+            "case_type": "case_type",
+            "judge": "judge",
+            "state": "state_code" if "state_code" in cols_set else ("state" if "state" in cols_set else "state_code"),
+            "district": "district",
+            "regulator": "regulator_code",
+        }
+        target_col = raw_col_map[group_by]
+        if target_col in cols_set:
+            effective_col_expr = "CAST(year AS VARCHAR)" if group_by == "year" else target_col
+        else:
+            effective_col_expr = "CAST(NULL AS VARCHAR)"
+
         where = ["1=1"]
         params: list[Any] = []
-        if year_from is not None:
-            where.append("year >= ?")
+        if state:
+            norm_st = normalize_jurisdiction(str(state)) or str(state).strip()
+            st_cols = [c for c in ("state_code", "state") if c in cols_set]
+            if st_cols:
+                st_sub: list[str] = []
+                for sc in st_cols:
+                    st_sub.append(
+                        f"(lower(coalesce(cast({sc} AS VARCHAR), '')) = lower(?) "
+                        f"OR lower(coalesce(cast({sc} AS VARCHAR), '')) = lower(?))"
+                    )
+                    params.extend([norm_st, str(state).strip()])
+                where.append("(" + " OR ".join(st_sub) + ")")
+        if court:
+            c_list = [court] if isinstance(court, str) else list(court)
+            c_sub: list[str] = []
+            has_c_code = "court_code" in cols_set
+            has_c_name = "court_name" in cols_set
+            has_dist = "district" in cols_set
+            for c in c_list:
+                for variant in court_code_variants(str(c)):
+                    v_sub: list[str] = []
+                    if has_c_code:
+                        v_sub.append("lower(coalesce(cast(court_code AS VARCHAR), '')) = lower(?)")
+                        params.append(variant)
+                    if has_c_name:
+                        v_sub.append("lower(coalesce(cast(court_name AS VARCHAR), '')) LIKE ?")
+                        params.append(f"%{variant.lower()}%")
+                    if has_dist:
+                        v_sub.append("lower(coalesce(cast(district AS VARCHAR), '')) LIKE ?")
+                        params.append(f"%{variant.lower()}%")
+                    if v_sub:
+                        c_sub.append("(" + " OR ".join(v_sub) + ")")
+            if c_sub:
+                where.append("(" + " OR ".join(c_sub) + ")")
+        if year_from is not None and "year" in cols_set:
+            where.append("try_cast(year AS INTEGER) >= ?")
             params.append(int(year_from))
-        if year_to is not None:
-            where.append("year <= ?")
+        if year_to is not None and "year" in cols_set:
+            where.append("try_cast(year AS INTEGER) <= ?")
             params.append(int(year_to))
-        if judge:
-            where.append("lower(coalesce(judge, '')) LIKE ?")
+        if judge and "judge" in cols_set:
+            where.append("lower(coalesce(cast(judge AS VARCHAR), '')) LIKE ?")
             params.append(f"%{str(judge).strip().lower()}%")
-        if act:
-            where.append("lower(coalesce(act, '')) LIKE ?")
+        if act and "act" in cols_set:
+            where.append("lower(coalesce(cast(act AS VARCHAR), '')) LIKE ?")
             params.append(f"%{str(act).strip().lower()}%")
-        if filters.get("disposal_nature"):
-            where.append("lower(coalesce(disposal_nature, '')) LIKE ?")
+        if filters.get("disposal_nature") and "disposal_nature" in cols_set:
+            where.append("lower(coalesce(cast(disposal_nature AS VARCHAR), '')) LIKE ?")
             params.append(f"%{str(filters['disposal_nature']).strip().lower()}%")
-        if filters.get("district"):
-            where.append("lower(coalesce(district, '')) LIKE ?")
+        if filters.get("district") and "district" in cols_set:
+            where.append("lower(coalesce(cast(district AS VARCHAR), '')) LIKE ?")
             params.append(f"%{str(filters['district']).strip().lower()}%")
 
         where_sql = " AND ".join(where)
@@ -805,7 +916,7 @@ class DuckDBStore:
         total_matched = int(total_rows[0][0]) if total_rows else 0
 
         _, agg_rows = self._execute_with_timeout(
-            f"SELECT coalesce(cast({col_expr} AS VARCHAR), 'Unknown') AS grp_key, count(*) AS cnt "
+            f"SELECT coalesce(cast({effective_col_expr} AS VARCHAR), 'Unknown') AS grp_key, count(*) AS cnt "
             f"FROM read_parquet([{pq_list}], union_by_name=true) "
             f"WHERE {where_sql} GROUP BY 1 ORDER BY cnt DESC LIMIT ?",
             [*params, top_n],

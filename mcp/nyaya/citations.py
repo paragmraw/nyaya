@@ -588,6 +588,127 @@ def normalize_jurisdiction(jurisdiction: str | None) -> str | None:
 
 # Priority 1..11 compiled patterns (applied strictly in order)
 _CNR_RE = re.compile(r"\b([A-Z]{2}[A-Z0-9]{2}\d{2}\d{6}\d{4})\b")
+_CNR_FULL_RE = re.compile(r"^([A-Z]{2})([A-Z0-9]{2})(\d{2})(\d{6})(\d{4})$")
+_FIR_NUM_RE = re.compile(
+    r"\b(?:"
+    r"F\.?\s*I\.?\s*R\.?"
+    r"|(?:Case\s+)?Crime"
+    r"|C\.?\s*R\.?"
+    r"|Cr\.?"
+    r")\s*(?:bearing\s+)?(?:No\.?|Number|#)\s*:?\s*"
+    r"(\d{1,6}[A-Z]?)"
+    r"(?:\s*(?:/|-|\bof\b)\s*((?:19|20)\d{2}))?",
+    re.IGNORECASE,
+)
+_PS_PREFIX_RE = re.compile(
+    r"\b(?:Police\s+Station|P\.?\s*S\.?|Thana)\s*(?::|-|\bat\b)?\s*"
+    r"([A-Za-z0-9][A-Za-z0-9\s.'-]{1,60}?)"
+    r"(?=\s*(?:,|;|\.|/|\band\b|\bu/?s\b|\bunder\b|\bfor\b|\bdated\b|\bregistered\b|"
+    r"\bwas\b|\bwere\b|\bis\b|\bare\b|\bhas\b|\bhave\b|\bhad\b|\bwill\b|\bwhich\b|\bwherein\b|\bpertaining\b|"
+    r"\bDistrict\b|\bDistt\b|\bState\b|\bIPC\b|\bBNS\b|\bCr\.?PC\b|\bBNSS\b|"
+    r"\bFIR\b|\bF\.I\.R\b|\bCrime\b|\bof\b|\bvide\b|\bbearing\b|\n|$))",
+    re.IGNORECASE,
+)
+_PS_SUFFIX_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9\s.'-]{1,50}?)\s+(?:Police\s+Station|P\.?\s*S\.?)\b"
+)
+_PS_LEADING_STOP_RE = re.compile(
+    r"^(?:the|at|of|in|from|to|by|with|before|concerned)\s+",
+    re.IGNORECASE,
+)
+
+
+def parse_cnr(cnr: str | None) -> dict[str, Any] | None:
+    """Validate a 16-char eCourts CNR and return parsed components + eCourts deep-link URL."""
+    if not cnr:
+        return None
+    cleaned = BIDI_RE.sub("", strip_control_chars(cnr)).strip().upper()
+    m = _CNR_FULL_RE.fullmatch(cleaned)
+    if not m:
+        return None
+    state_code, district_code, court_complex, serial, year_str = m.groups()
+    return {
+        "cnr": cleaned,
+        "state_code": state_code,
+        "district_code": district_code,
+        "court_complex": court_complex,
+        "serial": serial,
+        "year": int(year_str),
+        "ecourts_url": (
+            "https://services.ecourts.gov.in/ecourtindia_v6/"
+            f"?p=casestatus/index&cnr_number={cleaned}"
+        ),
+    }
+
+
+def _clean_police_station(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    ps = re.sub(r"\s+", " ", raw).strip(" ,.;:-")
+    while True:
+        stripped = _PS_LEADING_STOP_RE.sub("", ps).strip(" ,.;:-")
+        if stripped == ps:
+            break
+        ps = stripped
+    if not ps or len(ps) < 2:
+        return None
+    return ps
+
+
+def extract_fir_references(text: str | None) -> list[dict[str, Any]]:
+    """Extract deduplicated court-cited FIR metadata (``fir_number``, ``police_station``, ``year``)."""
+    if not text or not text.strip():
+        return []
+    cleaned = BIDI_RE.sub("", strip_control_chars(text))
+    matches = list(_FIR_NUM_RE.finditer(cleaned))
+    if not matches:
+        return []
+
+    results: list[dict[str, Any]] = []
+    index_by_key: dict[tuple[str, int | None], int] = {}
+
+    for idx, m in enumerate(matches):
+        num = m.group(1).strip().upper()
+        year_raw = m.group(2)
+        year = int(year_raw) if year_raw else None
+        fir_number = f"{num}/{year}" if year is not None else num
+
+        prev_end = matches[idx - 1].end() if idx > 0 else 0
+        next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned)
+
+        after_win = cleaned[m.end() : min(next_start, m.end() + 140)]
+        before_win = cleaned[max(prev_end, m.start() - 90) : m.start()]
+
+        ps: str | None = None
+        for win in (after_win, before_win):
+            pm = _PS_PREFIX_RE.search(win)
+            if pm:
+                ps = _clean_police_station(pm.group(1))
+                if ps:
+                    break
+            sm = _PS_SUFFIX_RE.search(win)
+            if sm:
+                ps = _clean_police_station(sm.group(1))
+                if ps:
+                    break
+
+        dedup_key = (fir_number, year)
+        if dedup_key in index_by_key:
+            existing = results[index_by_key[dedup_key]]
+            if existing.get("police_station") is None and ps is not None:
+                existing["police_station"] = ps
+            continue
+
+        index_by_key[dedup_key] = len(results)
+        results.append(
+            {
+                "fir_number": fir_number,
+                "police_station": ps,
+                "year": year,
+            }
+        )
+
+    return results
 _SC_NEUTRAL_RE = re.compile(r"\b((?:19|20)\d{2})(?:\s+INSC\s+|:INSC:)(\d{1,7})\b", re.IGNORECASE)
 _HC_NEUTRAL_RE = re.compile(r"\b((?:19|20)\d{2}):([A-Z]{2,6}(?:-[A-Z]{1,4})?):(\d{1,7})\b")
 _AIR_RE = re.compile(r"\bAIR\s+((?:19|20)\d{2})\s+(SC|PC|[A-Z][a-zA-Z&]{1,12})\s+(\d{1,7})\b")

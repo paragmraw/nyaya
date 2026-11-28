@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import re
+import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +19,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 
+from ...citations import normalize_jurisdiction
 from ..lockfile import (
     DEFAULT_LOCKFILE_PATH,
     Lockfile,
@@ -44,6 +49,21 @@ RESEARCH_SOURCE_IDS: tuple[str, ...] = (
     "justicehub_khoj",
     "ddl_81m",
     "ildc",
+)
+
+DDL_JUDICIAL_DATA_PAGE_URL = "https://www.devdatalab.org/judicial-data"
+DDL_DROPBOX_SHARE_URL = (
+    "https://www.dropbox.com/sh/hkcde3z2l1h9mq1/AADRe-BuBQ92ozAJiG7YERdCa?dl=1"
+)
+INDIA_PUBLIC_COURTS_URL = (
+    "https://huggingface.co/datasets/therajasekhar/india-public-courts/resolve/main/data/courts.parquet"
+)
+DAKSH_DEFAULT_CSV_URLS: tuple[str, ...] = (
+    "https://www.dakshindia.org/wp-content/uploads/2023/01/daksh_case_types.csv",
+)
+_DROPBOX_LINK_RE = re.compile(
+    r"https://(?:www\.)?dropbox\.com/(?:sh|scl/fo)/[^\s\"'<>]+",
+    re.IGNORECASE,
 )
 
 _HONORIFIC_RE = re.compile(
@@ -304,6 +324,264 @@ class ResearchPacksFetcher:
             fixture=fixture,
             verify_sha256=verify_sha256,
         )
+
+    def discover_ddl_dropbox_url(self, *, html: str | None = None) -> str:
+        """Inspect DDL's judicial-data page for the Dropbox share URL and normalize ``dl=1``."""
+        page_html = html
+        if page_html is None:
+            page_html = self.http_fetcher.fetch_bytes(DDL_JUDICIAL_DATA_PAGE_URL).decode(
+                "utf-8", errors="replace"
+            )
+        m = _DROPBOX_LINK_RE.search(page_html)
+        if not m:
+            return DDL_DROPBOX_SHARE_URL
+        found = m.group(0)
+        if "dl=0" in found:
+            return found.replace("dl=0", "dl=1")
+        if "dl=1" not in found:
+            sep = "&" if "?" in found else "?"
+            return f"{found}{sep}dl=1"
+        return found
+
+    @staticmethod
+    def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> list[Path]:
+        """Extract ``.parquet``, ``.csv``, ``.json``, ``.jsonl`` safely (zip-slip guarded)."""
+        extracted: list[Path] = []
+        root = dest_dir.resolve()
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                rel = Path(member.filename)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"Unsafe zip member path {member.filename!r}")
+                target = (root / rel).resolve()
+                if not target.is_relative_to(root):
+                    raise ValueError(f"Zip member escapes target directory: {member.filename!r}")
+                if target.suffix.lower() not in {".parquet", ".csv", ".json", ".jsonl"}:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, target.open("wb") as dst:
+                    while chunk := src.read(65536):
+                        dst.write(chunk)
+                extracted.append(target)
+        return extracted
+
+    def sync_ddl_archive(
+        self,
+        *,
+        work_dir: Path | str,
+        url: str | None = None,
+        expected_sha256: str | None = None,
+        dry_run: bool = False,
+        fixture: bool = False,
+        extract_zip: bool = True,
+    ) -> ResearchFetchResult:
+        """Sync DDL 81M District Courts archive from Dropbox share respecting allowlist/dry_run/fixture."""
+        target_url = url or DDL_DROPBOX_SHARE_URL
+        raw_dir = Path(work_dir) / "raw" / "ddl_81m"
+        dest_path = raw_dir / ("ddl_81m_fixture.parquet" if fixture else "ddl_81m_bundle.zip")
+
+        if dry_run:
+            return ResearchFetchResult(
+                source_id="ddl_81m",
+                uri=target_url,
+                dest_path=dest_path,
+                sha256=expected_sha256 or "",
+                dry_run=True,
+            )
+
+        if fixture:
+            buf = io.BytesIO()
+            pq.write_table(
+                pa.Table.from_pylist(json.loads(self._fixture_payload_bytes("ddl_81m").decode("utf-8"))),
+                buf,
+            )
+            payload = buf.getvalue()
+            digest = hashlib.sha256(payload).hexdigest()
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(payload)
+            return ResearchFetchResult(
+                source_id="ddl_81m",
+                uri=target_url,
+                dest_path=dest_path,
+                sha256=digest,
+                byte_count=len(payload),
+            )
+
+        digest = self.http_fetcher.download_to_file(
+            target_url,
+            dest_path,
+            expected_sha256=expected_sha256,
+        )
+        if extract_zip and zipfile.is_zipfile(dest_path):
+            self._safe_extract_zip(dest_path, raw_dir)
+        return ResearchFetchResult(
+            source_id="ddl_81m",
+            uri=target_url,
+            dest_path=dest_path,
+            sha256=digest,
+            byte_count=dest_path.stat().st_size,
+        )
+
+    def sync_india_public_courts(
+        self,
+        *,
+        work_dir: Path | str,
+        url: str | None = None,
+        expected_sha256: str | None = None,
+        dry_run: bool = False,
+        fixture: bool = False,
+    ) -> ResearchFetchResult:
+        """Sync ``therajasekhar/india-public-courts`` ``data/courts.parquet`` from HuggingFace."""
+        target_url = url or INDIA_PUBLIC_COURTS_URL
+        raw_dir = Path(work_dir) / "raw" / "india_public_courts"
+        dest_path = raw_dir / "courts.parquet"
+
+        if dry_run:
+            return ResearchFetchResult(
+                source_id="india_public_courts",
+                uri=target_url,
+                dest_path=dest_path,
+                sha256=expected_sha256 or "",
+                dry_run=True,
+            )
+
+        if fixture:
+            buf = io.BytesIO()
+            pq.write_table(
+                pa.Table.from_pylist(
+                    [
+                        {
+                            "entity_uid": "dist:mh:pune",
+                            "court_name": "District and Sessions Court, Pune",
+                            "court_type": "district",
+                            "city": "Pune",
+                            "state": "Maharashtra",
+                            "established_year": 1960,
+                            "jurisdiction": "Pune District",
+                            "source": "eCourts",
+                        }
+                    ]
+                ),
+                buf,
+            )
+            payload = buf.getvalue()
+            digest = hashlib.sha256(payload).hexdigest()
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(payload)
+            return ResearchFetchResult(
+                source_id="india_public_courts",
+                uri=target_url,
+                dest_path=dest_path,
+                sha256=digest,
+                byte_count=len(payload),
+            )
+
+        digest = self.http_fetcher.download_to_file(
+            target_url,
+            dest_path,
+            expected_sha256=expected_sha256,
+        )
+        return ResearchFetchResult(
+            source_id="india_public_courts",
+            uri=target_url,
+            dest_path=dest_path,
+            sha256=digest,
+            byte_count=dest_path.stat().st_size,
+        )
+
+    def load_india_public_courts(self, staged_dir: Path | str) -> list[dict[str, Any]]:
+        """Load and normalize staged ``therajasekhar/india-public-courts`` directory rows."""
+        raw = _read_research_files(Path(staged_dir))
+        out: list[dict[str, Any]] = []
+        for row in raw:
+            state_raw = str(row.get("state") or "").strip()
+            item = dict(row)
+            item["state_code"] = normalize_jurisdiction(state_raw) if state_raw else None
+            item["source_id"] = "india_public_courts"
+            out.append(item)
+        return out
+
+    def sync_daksh_csvs(
+        self,
+        *,
+        work_dir: Path | str,
+        urls: Sequence[str] | None = None,
+        expected_sha256s: Mapping[str, str] | None = None,
+        dry_run: bool = False,
+        fixture: bool = False,
+    ) -> list[ResearchFetchResult]:
+        """Sync DAKSH civil/criminal case-type and stage CSVs respecting allowlist/dry_run/fixture."""
+        target_urls = list(urls) if urls is not None else list(DAKSH_DEFAULT_CSV_URLS)
+        raw_dir = Path(work_dir) / "raw" / "daksh"
+        results: list[ResearchFetchResult] = []
+        sha_map = expected_sha256s or {}
+
+        for idx, target_url in enumerate(target_urls, start=1):
+            fname = Path(urlsplit(target_url).path).name or f"daksh_{idx}.csv"
+            if not fname.lower().endswith(".csv"):
+                fname = f"{fname}.csv"
+            dest_path = raw_dir / fname
+            exp_sha = sha_map.get(target_url)
+
+            if dry_run:
+                results.append(
+                    ResearchFetchResult(
+                        source_id="daksh",
+                        uri=target_url,
+                        dest_path=dest_path,
+                        sha256=exp_sha or "",
+                        dry_run=True,
+                    )
+                )
+                continue
+
+            if fixture:
+                payload = (
+                    b"case_type,category,stage\n"
+                    b"Sessions Case,Criminal,Evidence\n"
+                    b"Civil Suit,Civil,Arguments\n"
+                )
+                digest = hashlib.sha256(payload).hexdigest()
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                dest_path.write_bytes(payload)
+                results.append(
+                    ResearchFetchResult(
+                        source_id="daksh",
+                        uri=target_url,
+                        dest_path=dest_path,
+                        sha256=digest,
+                        byte_count=len(payload),
+                    )
+                )
+                continue
+
+            digest = self.http_fetcher.download_to_file(
+                target_url,
+                dest_path,
+                expected_sha256=exp_sha,
+            )
+            results.append(
+                ResearchFetchResult(
+                    source_id="daksh",
+                    uri=target_url,
+                    dest_path=dest_path,
+                    sha256=digest,
+                    byte_count=dest_path.stat().st_size,
+                )
+            )
+        return results
+
+    def load_daksh_mappings(self, staged_dir: Path | str) -> list[dict[str, Any]]:
+        """Load staged DAKSH case-type and stage CSV rows."""
+        raw = _read_research_files(Path(staged_dir))
+        out: list[dict[str, Any]] = []
+        for row in raw:
+            item = dict(row)
+            item["source_id"] = "daksh"
+            out.append(item)
+        return out
 
     def _fixture_payload_bytes(self, source_id: str) -> bytes:
         if source_id == "justicehub_khoj":

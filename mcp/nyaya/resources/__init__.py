@@ -1,9 +1,12 @@
-"""MCP v2.0 8 ``nyaya://`` resources and resource templates."""
+"""MCP v2.1 9 ``nyaya://`` resources and resource templates."""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
+
+import yaml  # type: ignore[import-untyped]
 
 from ..exceptions import NotFound
 from ..storage import get_backend
@@ -94,8 +97,41 @@ def read_courts() -> str:
     )
 
 
+_FIR_PORTALS_YAML_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "ingest"
+    / "data"
+    / "fir_portals_directory.yaml"
+)
+
+
+def read_fir_portals() -> str:
+    """nyaya://directories/fir-portals -> 36-State/UT CCTNS Police FIR Citizen Portal Directory."""
+    raw = yaml.safe_load(_FIR_PORTALS_YAML_PATH.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("portals"), list):
+        raise NotFound(
+            "FIR portals directory metadata is unavailable.",
+            kind="directory",
+        )
+    portals = [dict(item) for item in raw["portals"] if isinstance(item, dict)]
+    states_count = sum(1 for p in portals if p.get("type") == "state")
+    uts_count = sum(1 for p in portals if p.get("type") == "union_territory")
+    return json.dumps(
+        {
+            "schema_version": raw.get("schema_version", 2),
+            "updated_at": raw.get("updated_at"),
+            "legal_notice": raw.get("legal_notice", ""),
+            "total": len(portals),
+            "states_count": states_count,
+            "uts_count": uts_count,
+            "portals": portals,
+        },
+        indent=2,
+    )
+
+
 def register(mcp: Any) -> None:
-    """Register the 8 canonical ``nyaya://`` MCP v2.0 resources and templates."""
+    """Register the 9 canonical ``nyaya://`` MCP v2.1 resources and templates."""
 
     @mcp.resource(
         "nyaya://corpus/status",
@@ -192,3 +228,16 @@ def register(mcp: Any) -> None:
     )
     def _courts_resource() -> str:
         return read_courts()
+
+    @mcp.resource(
+        "nyaya://directories/fir-portals",
+        name="36-State/UT CCTNS Police FIR Citizen Portal Directory",
+        description=(
+            "Official CCTNS and State/UT Police citizen FIR portal directory for all 28 States "
+            "and 8 Union Territories (Youth Bar Association of India v. Union of India (2016) "
+            "9 SCC 473; DPDP Act 2023 exclusions for raw FIR PDFs)."
+        ),
+        mime_type="application/json",
+    )
+    def _fir_portals_resource() -> str:
+        return read_fir_portals()
