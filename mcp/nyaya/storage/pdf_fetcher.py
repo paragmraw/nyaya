@@ -53,6 +53,7 @@ PDF_KEY_RE = re.compile(
 
 MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MiB
 MAX_PDF_PAGES = 1200
+MAX_OCR_PAGES_PER_REQUEST = 15
 DEFAULT_LRU_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB
 MIN_CHARS_PER_PAGE = 50.0
 MIN_PRINTABLE_RATIO = 0.70
@@ -607,12 +608,27 @@ def _extract_pdf_sync(
             return non_ws / cnt, (printable / len(joined)) if joined else 0.0
 
         chars_per_page, printable_ratio = _measure(pages_text)
+        used_indices = indices
+        used_ocr = False
+        ocr_engine_name: str | None = None
+        ocr_truncated = False
+        ocr_warning: str | None = None
 
         if (chars_per_page < MIN_CHARS_PER_PAGE or printable_ratio < MIN_PRINTABLE_RATIO) and enable_ocr and indices:
             engine = ocr_engine if ocr_engine is not None else get_default_ocr_engine()
             if engine is not None and engine.is_available():
+                if len(indices) > MAX_OCR_PAGES_PER_REQUEST:
+                    ocr_indices = indices[:10] + indices[-5:]
+                    ocr_truncated = True
+                    ocr_warning = (
+                        f"Scanned PDF OCR was bounded to {MAX_OCR_PAGES_PER_REQUEST} pages per request "
+                        f"(first 10 + last 5 of {len(indices)} pages; total {total_pages} pages). "
+                        "Pass page_start and page_end to OCR specific page ranges."
+                    )
+                else:
+                    ocr_indices = indices
                 ocr_pages: list[str] = []
-                for idx in indices:
+                for idx in ocr_indices:
                     page = doc[idx]
                     try:
                         png_bytes = render_pdf_page_to_png(page)
@@ -622,24 +638,35 @@ def _extract_pdf_sync(
                 ocr_cpp, ocr_pr = _measure(ocr_pages)
                 if ocr_cpp >= MIN_CHARS_PER_PAGE and ocr_pr >= MIN_PRINTABLE_RATIO:
                     pages_text = ocr_pages
+                    used_indices = ocr_indices
                     chars_per_page = ocr_cpp
                     printable_ratio = ocr_pr
+                    used_ocr = True
+                    ocr_engine_name = getattr(engine, "name", None) or "tesseract"
+                else:
+                    ocr_truncated = False
+                    ocr_warning = None
 
         if chars_per_page < MIN_CHARS_PER_PAGE or printable_ratio < MIN_PRINTABLE_RATIO:
             quality = "scanned_image_only"
             paragraphs: list[str] = []
             cleaned_pages = pages_text
         else:
-            quality = "truncated" if truncated_pages else "verified"
+            quality = "truncated" if (truncated_pages or ocr_truncated) else "verified"
             paragraphs = _split_paragraphs(pages_text)
             cleaned_pages = [_clean_pdf_text(p) for p in pages_text]
 
         return {
             "total_pages": total_pages,
             "pages": cleaned_pages,
+            "page_numbers": [idx + 1 for idx in used_indices],
             "paragraphs": paragraphs,
             "chars_per_page": round(chars_per_page, 2),
             "extraction_quality": quality,
+            "used_ocr": used_ocr,
+            "ocr_engine_name": ocr_engine_name,
+            "ocr_truncated": ocr_truncated,
+            "warning": ocr_warning,
             "sha256": hashlib.sha256(pdf_bytes).hexdigest(),
         }
     finally:
@@ -811,6 +838,32 @@ class DirectS3PdfFetcher:
         except httpx.HTTPError as exc:
             raise PdfFetchError(f"S3 PDF HTTP error: {exc}", reason="http_error") from exc
 
+    @staticmethod
+    def _effective_cache_key(
+        base_key: str,
+        *,
+        enable_ocr: bool,
+        ocr_engine_hint: str,
+        page_start: int | None,
+        page_end: int | None,
+    ) -> str:
+        raw = (
+            f"{base_key}:ocr={int(enable_ocr)}:eng={ocr_engine_hint}"
+            f":ps={page_start}:pe={page_end}"
+        )
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    @staticmethod
+    def _resolve_extraction_method(
+        extracted: dict[str, Any],
+    ) -> Literal["pypdfium2_s3_pdf", "tesseract_ocr", "rapidocr_ocr"]:
+        if not extracted.get("used_ocr"):
+            return "pypdfium2_s3_pdf"
+        engine_name = str(extracted.get("ocr_engine_name") or "").strip().lower()
+        if engine_name == "rapidocr":
+            return "rapidocr_ocr"
+        return "tesseract_ocr"
+
     async def _fetch_extract_and_window(
         self,
         *,
@@ -830,19 +883,57 @@ class DirectS3PdfFetcher:
     ) -> JudgmentContent:
         eff_ocr = self.enable_ocr if enable_ocr is None else bool(enable_ocr)
         eff_engine = ocr_engine if ocr_engine is not None else self.ocr_engine
-        extracted = self.cache.get(cache_key)
+        engine_hint = (
+            str(getattr(eff_engine, "name", None) or "custom")
+            if (eff_ocr and eff_engine is not None)
+            else "default"
+        )
+        has_slice = page_start is not None or page_end is not None
+        full_cache_key = self._effective_cache_key(
+            cache_key,
+            enable_ocr=eff_ocr,
+            ocr_engine_hint=engine_hint,
+            page_start=None,
+            page_end=None,
+        )
+        effective_key = (
+            self._effective_cache_key(
+                cache_key,
+                enable_ocr=eff_ocr,
+                ocr_engine_hint=engine_hint,
+                page_start=page_start,
+                page_end=page_end,
+            )
+            if has_slice
+            else full_cache_key
+        )
+
+        extracted = self.cache.get(effective_key)
+        if extracted is None and has_slice:
+            full_extracted = self.cache.get(full_cache_key)
+            if (
+                full_extracted is not None
+                and full_extracted.get("extraction_quality") != "scanned_image_only"
+                and not full_extracted.get("ocr_truncated")
+                and int(full_extracted.get("total_pages") or 0) <= MAX_PDF_PAGES
+            ):
+                extracted = full_extracted
+
         if extracted is None or (extracted.get("extraction_quality") == "scanned_image_only" and eff_ocr):
             pdf_bytes = await self._download_pdf_bytes(url)
             async with self._sem:
-                extracted = await asyncio.to_thread(
+                fresh_extracted: dict[str, Any] = await asyncio.to_thread(
                     _extract_pdf_sync,
                     pdf_bytes,
+                    page_start=page_start if has_slice else None,
+                    page_end=page_end if has_slice else None,
                     enable_ocr=eff_ocr,
                     ocr_engine=eff_engine,
                     enforce_page_cap=enforce_page_cap,
                 )
+            extracted = fresh_extracted
             if extracted["extraction_quality"] != "scanned_image_only":
-                self.cache.put(cache_key, extracted)
+                self.cache.put(effective_key, extracted)
 
         quality = str(extracted["extraction_quality"])
         chars_per_page = float(extracted["chars_per_page"])
@@ -862,7 +953,10 @@ class DirectS3PdfFetcher:
                 total_pages=total_pages,
                 chars_per_page=chars_per_page,
                 pdf_url=url,
-                warning="Scanned image PDF without embedded text layer; no OCR text available.",
+                warning=(
+                    extracted.get("warning")
+                    or "Scanned image PDF without embedded text layer; no OCR text available."
+                ),
                 content_sha256=extracted.get("sha256"),
             )
 
@@ -904,19 +998,27 @@ class DirectS3PdfFetcher:
                 next_para = end + 1
 
         elif mode == "pages":
+            page_numbers: list[int] = list(
+                extracted.get("page_numbers") or range(1, len(pages) + 1)
+            )
+            page_map = dict(zip(page_numbers, pages, strict=False))
+            max_available_page = max(page_numbers, default=0)
+            upper_page = min(total_pages, max_available_page) if max_available_page else len(pages)
             start = max(1, page_start or 1)
-            end = min(len(pages), page_end or min(len(pages), start + 9))
+            end = min(upper_page, page_end or min(upper_page, start + 9))
             end = min(end, start + 9)  # max 10 pages per window
             used = 0
             for pg in range(start, end + 1):
-                txt = pages[pg - 1]
+                if pg not in page_map:
+                    continue
+                txt = page_map[pg]
                 if used + len(txt) > budget and excerpts:
                     has_more = True
                     next_page = pg
                     break
                 excerpts.append(JudgmentExcerpt(page_num=pg, text=txt))
                 used += len(txt)
-            if not has_more and end < len(pages):
+            if not has_more and end < total_pages:
                 has_more = True
                 next_page = end + 1
 
@@ -941,7 +1043,7 @@ class DirectS3PdfFetcher:
             case_id=case_id,
             mode=mode,
             extraction_quality=quality,  # type: ignore[arg-type]
-            extraction_method="pypdfium2_s3_pdf",
+            extraction_method=self._resolve_extraction_method(extracted),
             excerpts=excerpts,
             total_paragraphs=total_paras,
             total_pages=total_pages,
@@ -950,6 +1052,7 @@ class DirectS3PdfFetcher:
             next_para=next_para,
             next_page=next_page,
             pdf_url=url,
+            warning=extracted.get("warning"),
             content_sha256=extracted.get("sha256"),
         )
 

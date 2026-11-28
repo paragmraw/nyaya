@@ -320,7 +320,7 @@ courts:
     aliases: ["UKHC", "5_15", "5~15", "Uttarakhand High Court"]
 
   # ---------------------------------------------------------------------------
-  # 3. 15 Appellate Tribunals & Quasi-Judicial Forums
+  # 3. 15 Appellate Tribunals & Quasi-Judicial Forums (Populated)
   # ---------------------------------------------------------------------------
   - court_code: "NCLT"
     court_name: "National Company Law Tribunal"
@@ -328,90 +328,105 @@ courts:
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "NCLAT"
     court_name: "National Company Law Appellate Tribunal"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "ITAT"
     court_name: "Income Tax Appellate Tribunal"
     tier: "tribunal"
     state_ut: "Maharashtra"
     seat_city: "Mumbai"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "NGT"
     court_name: "National Green Tribunal"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "SAT"
     court_name: "Securities Appellate Tribunal"
     tier: "tribunal"
     state_ut: "Maharashtra"
     seat_city: "Mumbai"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "APTEL"
     court_name: "Appellate Tribunal for Electricity"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "CAT"
     court_name: "Central Administrative Tribunal"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "CESTAT"
     court_name: "Customs, Excise and Service Tax Appellate Tribunal"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "DRT"
     court_name: "Debts Recovery Tribunal & DRAT"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "CCI"
     court_name: "Competition Commission of India"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "IBBI"
     court_name: "Insolvency and Bankruptcy Board of India Disciplinary Orders"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "TDSAT"
     court_name: "Telecom Disputes Settlement and Appellate Tribunal"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "RERA"
     court_name: "Real Estate Appellate Tribunals (State RERA/REAT)"
     tier: "tribunal"
     state_ut: "All States"
     seat_city: "State Capitals"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "ATFP"
     court_name: "Appellate Tribunal under SAFEMA / PMLA (ATFP)"
     tier: "tribunal"
     state_ut: "Delhi"
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
   - court_code: "GST_AAR"
     court_name: "GST Authority for Advance Rulings & AAAR"
     tier: "tribunal"
     state_ut: "All States"
     seat_city: "State Capitals"
     hc_jurisdiction: ["All India"]
+    data_status: "populated"
 
   # ---------------------------------------------------------------------------
   # 3b. Additional Tribunals, Consumer Commissions & Adjudicators (Pillar 2)
@@ -423,6 +438,8 @@ courts:
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
     aliases: ["NCDRC", "National Consumer Commission"]
+    data_status: "directory_only_upstream_captcha"
+    coverage_note: "Official portal is CAPTCHA/WAF-gated; directory metadata only to respect zero-CAPTCHA-bypass policy."
   - court_code: "SCDRC"
     court_name: "State Consumer Disputes Redressal Commissions"
     tier: "tribunal"
@@ -430,6 +447,8 @@ courts:
     seat_city: "State Capitals"
     hc_jurisdiction: ["All India"]
     aliases: ["SCDRC", "State Consumer Commission"]
+    data_status: "directory_only_upstream_captcha"
+    coverage_note: "Official portal is CAPTCHA/WAF-gated; directory metadata only to respect zero-CAPTCHA-bypass policy."
   - court_code: "DCDRC"
     court_name: "District Consumer Disputes Redressal Commissions"
     tier: "tribunal"
@@ -437,6 +456,8 @@ courts:
     seat_city: "District Headquarters"
     hc_jurisdiction: ["All India"]
     aliases: ["DCDRC", "District Consumer Commission", "District Consumer Forum"]
+    data_status: "directory_only_upstream_captcha"
+    coverage_note: "Official portal is CAPTCHA/WAF-gated; directory metadata only to respect zero-CAPTCHA-bypass policy."
   - court_code: "DRAT"
     court_name: "Debts Recovery Appellate Tribunal"
     tier: "tribunal"
@@ -444,6 +465,8 @@ courts:
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
     aliases: ["DRAT", "Debts Recovery Appellate Tribunal"]
+    data_status: "directory_only_upstream_captcha"
+    coverage_note: "Official portal is CAPTCHA/WAF-gated; directory metadata only to respect zero-CAPTCHA-bypass policy."
   - court_code: "AFT"
     court_name: "Armed Forces Tribunal"
     tier: "tribunal"
@@ -451,6 +474,8 @@ courts:
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
     aliases: ["AFT", "Armed Forces Tribunal"]
+    data_status: "directory_only_upstream_captcha"
+    coverage_note: "Official portal is CAPTCHA/WAF-gated; directory metadata only to respect zero-CAPTCHA-bypass policy."
   - court_code: "GSTAT"
     court_name: "Goods and Services Tax Appellate Tribunal"
     tier: "tribunal"
@@ -458,6 +483,8 @@ courts:
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
     aliases: ["GSTAT", "GST Appellate Tribunal"]
+    data_status: "directory_only_upstream_captcha"
+    coverage_note: "Official portal is CAPTCHA/WAF-gated; directory metadata only to respect zero-CAPTCHA-bypass policy."
   - court_code: "RCT"
     court_name: "Railway Claims Tribunal"
     tier: "tribunal"
@@ -465,6 +492,8 @@ courts:
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
     aliases: ["RCT", "Railway Claims Tribunal"]
+    data_status: "directory_only_upstream_captcha"
+    coverage_note: "Official portal is CAPTCHA/WAF-gated; directory metadata only to respect zero-CAPTCHA-bypass policy."
   - court_code: "CIC"
     court_name: "Central Information Commission"
     tier: "tribunal"
@@ -472,6 +501,8 @@ courts:
     seat_city: "New Delhi"
     hc_jurisdiction: ["All India"]
     aliases: ["CIC", "Central Information Commission"]
+    data_status: "directory_only_upstream_captcha"
+    coverage_note: "Official portal is CAPTCHA/WAF-gated; directory metadata only to respect zero-CAPTCHA-bypass policy."
   - court_code: "SEBI_ADJ"
     court_name: "SEBI Adjudicating Officers"
     tier: "tribunal"
@@ -479,6 +510,8 @@ courts:
     seat_city: "Mumbai"
     hc_jurisdiction: ["All India"]
     aliases: ["SEBI_ADJ", "SEBI AO", "SEBI Adjudicating Officer"]
+    data_status: "directory_only_upstream_captcha"
+    coverage_note: "Official portal is CAPTCHA/WAF-gated; directory metadata only to respect zero-CAPTCHA-bypass policy."
 
   # ---------------------------------------------------------------------------
   # 4. 12 Sectoral & Financial Regulators
