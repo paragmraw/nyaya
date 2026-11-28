@@ -383,13 +383,21 @@ class CaseDocket(BaseModel):
     acts_sections: list[str] = Field(default_factory=list)
     hearing_count: int | None = None
     sibling_order_ids: list[str] = Field(default_factory=list)
+    ecourts_url: str | None = None
+    fir_references: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class JudgmentContent(BaseModel):
     case_id: str
     mode: Literal["overview", "paragraphs", "pages", "search_within", "docket"]
     extraction_quality: Literal["verified", "scanned_image_only", "truncated", "metadata_only"]
-    extraction_method: Literal["indexed_text", "pypdfium2_s3_pdf", "metadata_only"]
+    extraction_method: Literal[
+        "indexed_text",
+        "pypdfium2_s3_pdf",
+        "tesseract_ocr",
+        "rapidocr_ocr",
+        "metadata_only",
+    ]
     excerpts: list[JudgmentExcerpt] = Field(default_factory=list)
     total_paragraphs: int | None = None
     total_pages: int | None = None
@@ -413,6 +421,7 @@ class CitationEdgeRecord(BaseModel):
     from_year: int | None = None
     from_bench_strength: int | None = None
     precedent_status: Literal["verified_curated", "unverified_automated"] = "unverified_automated"
+    treatment: str | None = None
     from_ref: ProvisionRef | None = None
     to_ref: ProvisionRef | None = None
     related_case: JudgmentCard | None = None
@@ -449,6 +458,8 @@ class CourtInfo(BaseModel):
     state_ut: str
     seat_city: str | None = None
     hc_jurisdiction: list[str] = Field(default_factory=list)
+    data_status: Literal["populated", "directory_only_upstream_captcha", "planned"] = "populated"
+    record_count: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -633,9 +644,13 @@ class JudgmentViewResponse(BaseModel):
     has_more: bool = False
     next_para: int | None = None
     next_page: int | None = None
-    extraction_method: Literal["indexed_text", "pypdfium2_s3_pdf", "metadata_only"] = (
-        "metadata_only"
-    )
+    extraction_method: Literal[
+        "indexed_text",
+        "pypdfium2_s3_pdf",
+        "tesseract_ocr",
+        "rapidocr_ocr",
+        "metadata_only",
+    ] = "metadata_only"
     chars_per_page: float | None = None
     warning: str | None = None
     provenance: SourceProvenance
@@ -654,6 +669,7 @@ class PrecedentEdge(BaseModel):
     ] = "unknown"
     citing_para_num: int | None = None
     quoting_excerpt: str | None = None
+    treatment: str | None = None
     provenance: SourceProvenance
 
 
@@ -746,6 +762,9 @@ class CorpusCounts(BaseModel):
     tribunal_orders: int = 0
     district_court_records: int = 0
     citation_edges: int = 0
+    cad_debates: int = 0
+    cause_lists: int = 0
+    populated_tribunals: int = 0
 
 
 class SourceStatusEntry(BaseModel):
@@ -759,7 +778,7 @@ class SourceStatusEntry(BaseModel):
 class CorpusStatusResponse(BaseModel):
     service_version: str = "2.1.0"
     as_of: Date | None = None
-    retrieval_mode: Literal["lexical_metadata_graph"] = "lexical_metadata_graph"
+    retrieval_mode: Literal["lexical_metadata_graph", "hybrid_rrf_graph"] = "lexical_metadata_graph"
     commercial_safe_locked: bool = False
     tiers: dict[str, str] = Field(default_factory=dict)
     counts: CorpusCounts = Field(default_factory=CorpusCounts)
@@ -824,6 +843,8 @@ class CauseListResponse(BaseModel):
     total: int
     returned: int
     source: Literal["local", "live"]
+    covered_forums: list[str] = Field(default_factory=list)
+    latest_date: str | None = None
     entries: list[CauseListEntry] = Field(default_factory=list)
 
 

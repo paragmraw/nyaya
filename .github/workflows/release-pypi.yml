@@ -4,9 +4,10 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 jobs:
-  build-and-publish:
+  publish-pypi:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -34,15 +35,53 @@ jobs:
         with:
           packages-dir: mcp/dist
 
+  publish-mcp-registry:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify server.json version matches mcp/nyaya/__init__.py
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          init_text = pathlib.Path("mcp/nyaya/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
+          if not m:
+              print("::error::Could not find __version__ in mcp/nyaya/__init__.py", file=sys.stderr)
+              sys.exit(1)
+          pkg_version = m.group(1)
+
+          server_data = json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))
+          if server_data.get("version") != pkg_version:
+              print(
+                  f"::error::server.json version ({server_data.get('version')!r}) != mcp/nyaya/__init__.py ({pkg_version!r})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          for pkg in server_data.get("packages", []):
+              if pkg.get("version") != pkg_version:
+                  print(
+                      f"::error::server.json package version ({pkg.get('version')!r}) != mcp/nyaya/__init__.py ({pkg_version!r})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          print(f"OK: server.json version matches mcp/nyaya/__init__.py ({pkg_version})")
+          PY
+
       - name: Install MCP Publisher CLI
-        working-directory: .
         run: |
           OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
           ARCH="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
           curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_${OS}_${ARCH}.tar.gz" | tar -xz mcp-publisher
 
       - name: Publish server.json to Official MCP Registry
-        working-directory: .
         run: |
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish

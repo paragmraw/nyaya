@@ -65,7 +65,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify lockfiles exclude banned copyleft and Postgres packages
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.25"
+
+      - name: Verify lockfiles, DATA_LICENSE.md, and sources.lock.yaml NC posture
         run: |
           python3 - <<'PY'
           import pathlib
@@ -90,6 +95,32 @@ jobs:
                   print(f"::error::Banned package(s) in {lock_path}: {hits}", file=sys.stderr)
                   sys.exit(1)
               print(f"OK: {lock_path} ({len(pkgs)} packages) clean")
+
+          data_license = pathlib.Path("DATA_LICENSE.md")
+          if not data_license.is_file() or not data_license.read_text(encoding="utf-8").strip():
+              print("::error::DATA_LICENSE.md is missing or empty", file=sys.stderr)
+              sys.exit(1)
+          print("OK: DATA_LICENSE.md present")
+          PY
+          uv run --no-project --with pyyaml python - <<'PY'
+          import pathlib
+          import sys
+          import yaml
+
+          lock_file = pathlib.Path("mcp/nyaya/ingest/data/sources.lock.yaml")
+          data = yaml.safe_load(lock_file.read_text(encoding="utf-8"))
+          bad = []
+          for src in data.get("sources", []):
+              spdx = str(src.get("license_spdx", ""))
+              if spdx.upper().startswith("CC-BY-NC") and src.get("commercial_safe") is not False:
+                  bad.append((src.get("id"), spdx, src.get("commercial_safe")))
+          if bad:
+              print(
+                  f"::error::Non-commercial sources in {lock_file} must have commercial_safe: false: {bad}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"OK: {lock_file} NC commercial_safe checks passed")
           PY
 
   npm-audit:

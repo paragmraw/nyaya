@@ -259,6 +259,7 @@ def enrich_corpus_status(
     commercial_safe_only: bool | None = None,
 ) -> CorpusStatusResponse:
     """Attach live 3-tier health statuses and roll up bucket manifest counts onto ``resp``."""
+    settings: Settings | None = None
     try:
         settings = get_settings()
         cs_only = (
@@ -268,6 +269,12 @@ def enrich_corpus_status(
         )
     except Exception:
         cs_only = bool(commercial_safe_only)
+
+    resp.retrieval_mode = (
+        "hybrid_rrf_graph"
+        if (settings is not None and settings.hybrid_search)
+        else "lexical_metadata_graph"
+    )
 
     try:
         lance, duck = _snapshot_cold_tiers()
@@ -281,6 +288,16 @@ def enrich_corpus_status(
             lance_status = str(lance_health.get("status", "degraded"))
         except Exception:
             lance_status = "degraded"
+
+        if lance_status == "ok":
+            try:
+                cad_tbl = lance._open_table("cad_debates") if hasattr(lance, "_open_table") else None
+                if cad_tbl is not None and hasattr(cad_tbl, "count_rows"):
+                    cad_rows = int(cad_tbl.count_rows())
+                    if cad_rows > int(getattr(resp.counts, "cad_debates", 0)):
+                        resp.counts.cad_debates = cad_rows
+            except Exception:
+                pass
 
     duck_status = "degraded" if duck is None else "ok"
     if duck is not None:
@@ -302,6 +319,19 @@ def enrich_corpus_status(
 
         try:
             manifest = getattr(duck, "manifest", None)
+            datasets = getattr(manifest, "datasets", None) if manifest is not None else None
+            if isinstance(datasets, dict):
+                trib_ds = datasets.get("tribunal")
+                if trib_ds is not None and (not cs_only or getattr(trib_ds, "commercial_safe", True)):
+                    pop_trib = len(
+                        {
+                            p.forum_code
+                            for p in getattr(trib_ds, "partitions", [])
+                            if getattr(p, "rows", 0) > 0 and getattr(p, "forum_code", None)
+                        }
+                    )
+                    if pop_trib > int(getattr(resp.counts, "populated_tribunals", 0)):
+                        resp.counts.populated_tribunals = pop_trib
             gen_at = getattr(manifest, "generated_at", None) if manifest is not None else None
             if gen_at:
                 m_date = Date.fromisoformat(str(gen_at)[:10])

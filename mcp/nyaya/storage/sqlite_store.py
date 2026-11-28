@@ -247,6 +247,7 @@ CREATE TABLE IF NOT EXISTS citation_edges (
     from_bench_str   INTEGER,
     precedent_status TEXT NOT NULL DEFAULT 'unverified_automated'
                      CHECK (precedent_status IN ('verified_curated','unverified_automated')),
+    treatment        TEXT,
     UNIQUE (from_id, to_id, relation)
 );
 CREATE INDEX IF NOT EXISTS idx_edges_from ON citation_edges(from_id, relation);
@@ -260,7 +261,8 @@ CREATE TABLE IF NOT EXISTS courts (
     bench_name      TEXT,
     state_ut        TEXT NOT NULL,
     seat_city       TEXT,
-    hc_jurisdiction TEXT
+    hc_jurisdiction TEXT,
+    data_status     TEXT NOT NULL DEFAULT 'populated'
 );
 
 CREATE TABLE IF NOT EXISTS cause_lists (
@@ -451,6 +453,11 @@ class SqliteStore:
 
     def _effective_cs(self, commercial_safe_only: bool | None) -> bool:
         return self.default_commercial_safe_only if commercial_safe_only is None else bool(commercial_safe_only)
+
+    @staticmethod
+    def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+        rows = con.execute(f"PRAGMA table_info({table})").fetchall()
+        return {str(r[1]) for r in rows}
 
     def _conn(self) -> sqlite3.Connection:
         if self._closed:
@@ -1190,6 +1197,8 @@ class SqliteStore:
             [*params, limit, offset],
         ).fetchall()
 
+        edge_cols = self._table_columns(con, "citation_edges")
+        has_treatment = "treatment" in edge_cols
         records: list[CitationEdgeRecord] = []
         for r in rows:
             from_ref = self._provision_ref_for_id(con, str(r["from_id"])) if r["from_kind"] == "provision" else None
@@ -1206,6 +1215,7 @@ class SqliteStore:
                     from_year=r["from_year"],
                     from_bench_strength=r["from_bench_str"],
                     precedent_status=r["precedent_status"],
+                    treatment=r["treatment"] if has_treatment else None,
                     from_ref=from_ref,
                     to_ref=to_ref,
                 )
@@ -1450,6 +1460,8 @@ class SqliteStore:
             ).fetchall():
                 edges_rows.append(("cites", r))
 
+        edge_cols = self._table_columns(con, "citation_edges")
+        has_treatment = "treatment" in edge_cols
         filtered_edges: list[CitationEdgeRecord] = []
         for edge_dir, er in edges_rows:
             rel_id = str(er["from_id"]) if edge_dir == "cited_by" else str(er["to_id"])
@@ -1499,6 +1511,7 @@ class SqliteStore:
                     from_year=er["from_year"],
                     from_bench_strength=er["from_bench_str"],
                     precedent_status=er["precedent_status"],
+                    treatment=er["treatment"] if has_treatment else None,
                     related_case=self._meta_to_card(rel_meta),
                     direction=edge_dir,  # type: ignore[arg-type]
                     bench_comparison=comp,  # type: ignore[arg-type]
@@ -1826,6 +1839,8 @@ class SqliteStore:
 
     def list_courts(self, query: str | None = None) -> list[CourtInfo]:
         con = self._conn()
+        court_cols = self._table_columns(con, "courts")
+        has_data_status = "data_status" in court_cols
         if query:
             like = f"%{query.strip().lower()}%"
             rows = con.execute(
@@ -1844,6 +1859,7 @@ class SqliteStore:
                 state_ut=str(r["state_ut"]),
                 seat_city=r["seat_city"],
                 hc_jurisdiction=[x.strip() for x in str(r["hc_jurisdiction"] or "").split(",") if x.strip()],
+                data_status=(r["data_status"] or "populated") if has_data_status else "populated",
             )
             for r in rows
         ]
@@ -1862,6 +1878,14 @@ class SqliteStore:
         def _cnt(sql: str) -> int:
             return int(con.execute(sql).fetchone()[0])
 
+        has_cause_lists = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cause_lists'"
+            ).fetchone()
+            is not None
+        )
+        cause_lists_count = _cnt("SELECT count(*) FROM cause_lists") if has_cause_lists else 0
+
         counts = CorpusCounts(
             legislation_jurisdictions=_cnt(f"SELECT count(DISTINCT jurisdiction) FROM acts WHERE 1=1{cs_filter}"),
             central_acts=_cnt(f"SELECT count(*) FROM acts WHERE category='central_act'{cs_filter}"),
@@ -1879,6 +1903,7 @@ class SqliteStore:
             tribunal_orders=_cnt(f"SELECT count(*) FROM judgments_meta WHERE tier='tribunal'{cs_filter}"),
             district_court_records=_cnt(f"SELECT count(*) FROM judgments_meta WHERE tier='district'{cs_filter}"),
             citation_edges=_cnt("SELECT count(*) FROM citation_edges"),
+            cause_lists=cause_lists_count,
         )
 
         sources: list[SourceStatusEntry] = []
@@ -1922,8 +1947,17 @@ class SqliteStore:
             sources=sources,
             licensing={
                 "code_license": "Apache-2.0",
+                "corpus_license": "CC-BY-4.0" if cs_only else "CC-BY-NC-SA-4.0",
+                "data_license_doc": "DATA_LICENSE.md",
                 "commercial_safe_default": not self.default_commercial_safe_only,
                 "nc_datasets": ["ddl_district_courts", "ildc_research"],
+                "dataset_licenses": {
+                    "core_statutes": "CC-BY-4.0",
+                    "sc_judgments": "CC-BY-4.0",
+                    "hc_judgments": "CC-BY-4.0",
+                    "ddl_district_courts": "CC-BY-NC-SA-4.0",
+                    "ildc_research": "CC-BY-NC-SA-4.0",
+                },
             },
             court_detail=court_detail,
         )

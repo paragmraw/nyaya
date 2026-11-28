@@ -1696,7 +1696,13 @@ def build_sqlite_core(
                 court_tuples.append(
                     (str(dattam_code), c_name, c_tier, str(dattam_code), b_name, state_ut, seat_city, juris_csv)
                 )
-        _flush_batches(con, "INSERT OR REPLACE INTO courts VALUES (?,?,?,?,?,?,?,?)", court_tuples)
+        _flush_batches(
+            con,
+            "INSERT OR REPLACE INTO courts "
+            "(court_code, court_name, tier, bench_code, bench_name, state_ut, seat_city, hc_jurisdiction) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            court_tuples,
+        )
 
         # 9b. Populate cause_lists (official SC/HC feeds)
         cl_tuples: list[tuple[Any, ...]] = []
