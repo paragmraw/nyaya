@@ -1,22 +1,40 @@
-"""Local SQLite/JSONL cause-list store & official sci.gov.in / HC daily feed parser."""
+"""Local SQLite/JSONL cause-list store, optional bucket live sync, & HTML feed parser."""
 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
-from collections.abc import Mapping, Sequence
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date as Date
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import duckdb
 import httpx
 
 from ..citations import canonicalize_court
+from ..config import Settings
 from ..exceptions import StorageUnavailable
 from ..ingest.lockfile import _BANNED_URI_SUBSTRINGS
 from ..models import CauseListEntry
+
+log = logging.getLogger("nyaya.storage.cause_list_store")
+
+DEFAULT_BUCKET_CACHE_TTL_S = 900.0  # 15 minutes
+_BUCKET_CACHE_KEY_PREFIX = "current/cause_lists.jsonl"
+_bucket_cache_lock = threading.Lock()
+_bucket_cache: dict[tuple[str, str, str], tuple[float, list[CauseListEntry]]] = {}
+
+
+def clear_cause_list_bucket_cache() -> None:
+    """Clear the process-wide 15-minute TTL cache for bucket cause lists (primarily for tests)."""
+    with _bucket_cache_lock:
+        _bucket_cache.clear()
 
 
 def _validate_feed_url(url: str) -> None:
@@ -303,8 +321,138 @@ def _court_matches(entry_court: str, requested: str) -> bool:
     return False
 
 
+def _build_bucket_https_url(settings: Settings, key: str) -> str | None:
+    if not settings.bucket_endpoint or not settings.bucket_name:
+        return None
+    ep = settings.bucket_endpoint.strip().rstrip("/")
+    if "://" not in ep:
+        ep = f"https://{ep}"
+    parsed = urlsplit(ep)
+    netloc = parsed.netloc
+    clean_key = key.lstrip("/")
+    if settings.bucket_url_style == "vhost":
+        if not netloc.lower().startswith(f"{settings.bucket_name.lower()}."):
+            netloc = f"{settings.bucket_name}.{netloc}"
+        return f"{parsed.scheme}://{netloc}/{clean_key}"
+    return f"{parsed.scheme}://{netloc}/{settings.bucket_name}/{clean_key}"
+
+
+def fetch_bucket_cause_lists_text(
+    settings: Settings,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    timeout_s: float = 5.0,
+) -> str | None:
+    """Safely fetch ``current/cause_lists.jsonl`` from S3/Tigris bucket without crashing if missing."""
+    if not settings.has_bucket_config or settings.offline_only or not settings.bucket_name:
+        return None
+
+    # 1. Explicit httpx transport (tests)
+    if transport is not None:
+        url = _build_bucket_https_url(settings, _BUCKET_CACHE_KEY_PREFIX)
+        if not url:
+            return None
+        try:
+            with httpx.Client(transport=transport, timeout=timeout_s, follow_redirects=False) as client:
+                resp = client.get(url)
+                if resp.status_code == 404:
+                    return None
+                resp.raise_for_status()
+                return resp.text
+        except Exception:
+            log.warning("Failed to fetch bucket cause lists via httpx from %s", url, exc_info=True)
+            return None
+
+    # 2. boto3 when available and credentials are present
+    if settings.bucket_access_key_id and settings.bucket_secret_access_key and settings.bucket_endpoint:
+        try:
+            import boto3  # type: ignore[import-untyped]
+
+            ep = settings.bucket_endpoint.strip()
+            if "://" not in ep:
+                ep = f"https://{ep}"
+            s3 = boto3.client(
+                "s3",
+                endpoint_url=ep,
+                aws_access_key_id=settings.bucket_access_key_id,
+                aws_secret_access_key=settings.bucket_secret_access_key,
+                region_name=settings.bucket_region or "auto",
+            )
+            obj = s3.get_object(Bucket=settings.bucket_name, Key=_BUCKET_CACHE_KEY_PREFIX)
+            body = obj["Body"].read()
+            return body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body)
+        except ImportError:
+            pass
+        except Exception:
+            log.warning(
+                "Failed to fetch s3://%s/%s via boto3",
+                settings.bucket_name,
+                _BUCKET_CACHE_KEY_PREFIX,
+                exc_info=True,
+            )
+            return None
+
+    # 3. DuckDB httpfs fallback (slim runtime containers without boto3)
+    if settings.bucket_access_key_id:
+        try:
+            from .duckdb_store import _sql_literal, build_s3_secret_sql
+
+            secret_sql = build_s3_secret_sql(settings)
+            if secret_sql:
+                s3_uri = f"s3://{settings.bucket_name}/{_BUCKET_CACHE_KEY_PREFIX}"
+                con = duckdb.connect(":memory:")
+                try:
+                    if settings.duckdb_ext_dir is not None:
+                        con.execute(
+                            f"SET extension_directory={_sql_literal(str(settings.duckdb_ext_dir))}"
+                        )
+                    con.execute("SET autoinstall_known_extensions=false")
+                    con.execute("SET autoload_known_extensions=false")
+                    con.execute("LOAD httpfs")
+                    con.execute("SET http_timeout=4000")
+                    con.execute("SET http_retries=2")
+                    con.execute(secret_sql)
+                    row = con.execute("SELECT content FROM read_text(?)", [s3_uri]).fetchone()
+                    if row and row[0]:
+                        return str(row[0])
+                finally:
+                    con.close()
+        except Exception:
+            log.warning(
+                "Failed to fetch s3://%s/%s via DuckDB httpfs",
+                settings.bucket_name,
+                _BUCKET_CACHE_KEY_PREFIX,
+                exc_info=True,
+            )
+        return None
+
+    # 4. Unauthenticated public HTTPS endpoint fallback
+    url = _build_bucket_https_url(settings, _BUCKET_CACHE_KEY_PREFIX)
+    if url:
+        try:
+            with httpx.Client(timeout=timeout_s, follow_redirects=False) as client:
+                resp = client.get(url)
+                if resp.status_code == 404:
+                    return None
+                resp.raise_for_status()
+                return resp.text
+        except Exception:
+            log.warning("Failed to fetch public bucket cause lists from %s", url, exc_info=True)
+    return None
+
+
+def _is_valid_iso_date(val: str) -> bool:
+    if len(val) < 10:
+        return False
+    try:
+        Date.fromisoformat(val[:10])
+        return True
+    except ValueError:
+        return False
+
+
 class CauseListStore:
-    """Reader and filter engine over local SQLite/JSONL cause lists and official feeds."""
+    """Reader and filter engine over local SQLite/JSONL cause lists, bucket live sync, and official feeds."""
 
     def __init__(
         self,
@@ -313,12 +461,21 @@ class CauseListStore:
         jsonl_paths: Sequence[Path | str] | None = None,
         data_dir: Path | str | None = None,
         entries: Sequence[CauseListEntry | Mapping[str, Any]] | None = None,
+        settings: Settings | None = None,
+        bucket_ttl_s: float = DEFAULT_BUCKET_CACHE_TTL_S,
+        bucket_fetcher: Callable[[], str | bytes | None] | None = None,
+        bucket_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._db_paths: list[Path] = []
         self._jsonl_paths: list[Path] = []
         self._in_memory: list[CauseListEntry] = [
             _normalize_entry(e) for e in (entries or ())
         ]
+        self._settings = settings
+        self._bucket_ttl_s = max(0.0, float(bucket_ttl_s))
+        self._bucket_fetcher = bucket_fetcher
+        self._bucket_transport = bucket_transport
+        self._instance_bucket_cache: tuple[float, list[CauseListEntry]] | None = None
 
         if db_path is not None:
             self._db_paths.append(Path(db_path))
@@ -381,23 +538,142 @@ class CauseListStore:
     def _load_jsonl_entries(self, jsonl_path: Path) -> list[CauseListEntry]:
         if not jsonl_path.is_file():
             return []
+        return self._parse_jsonl_payload(jsonl_path.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _parse_jsonl_payload(raw_text: str | bytes | None) -> list[CauseListEntry]:
+        if raw_text is None:
+            return []
+        text = raw_text.decode("utf-8", errors="replace") if isinstance(raw_text, bytes) else str(raw_text)
+        if not text.strip():
+            return []
         out: list[CauseListEntry] = []
-        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        for line in text.splitlines():
             stripped = line.strip()
             if not stripped:
                 continue
-            obj = json.loads(stripped)
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
             if isinstance(obj, Mapping):
                 out.append(_normalize_entry(obj))
         return out
 
+    def _load_bucket_entries(self) -> list[CauseListEntry]:
+        custom_fetcher = self._bucket_fetcher is not None or self._bucket_transport is not None
+        if not custom_fetcher and (
+            self._settings is None
+            or not self._settings.has_bucket_config
+            or self._settings.offline_only
+        ):
+            return []
+        if self._settings is not None and self._settings.offline_only:
+            return []
+
+        now_mono = time.monotonic()
+
+        if custom_fetcher:
+            if (
+                self._instance_bucket_cache is not None
+                and (now_mono - self._instance_bucket_cache[0]) < self._bucket_ttl_s
+            ):
+                return list(self._instance_bucket_cache[1])
+            raw_payload: str | bytes | None = None
+            try:
+                if self._bucket_fetcher is not None:
+                    raw_payload = self._bucket_fetcher()
+                elif self._settings is not None:
+                    raw_payload = fetch_bucket_cause_lists_text(
+                        self._settings, transport=self._bucket_transport
+                    )
+            except Exception:
+                log.warning("Bucket cause-list fetch failed; falling back to local data.", exc_info=True)
+                if self._instance_bucket_cache is not None:
+                    return list(self._instance_bucket_cache[1])
+                return []
+
+            parsed = self._parse_jsonl_payload(raw_payload)
+            self._instance_bucket_cache = (now_mono, parsed)
+            return list(parsed)
+
+        assert self._settings is not None
+        cache_key = (
+            str(self._settings.bucket_endpoint or ""),
+            str(self._settings.bucket_name or ""),
+            str(self._settings.cache_dir),
+        )
+        with _bucket_cache_lock:
+            cached = _bucket_cache.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < self._bucket_ttl_s:
+                return list(cached[1])
+
+        disk_cache_path = self._settings.cache_dir / "cause_lists_bucket.jsonl"
+        if disk_cache_path.is_file():
+            try:
+                age_s = time.time() - disk_cache_path.stat().st_mtime
+                if 0 <= age_s < self._bucket_ttl_s:
+                    disk_entries = self._load_jsonl_entries(disk_cache_path)
+                    with _bucket_cache_lock:
+                        _bucket_cache[cache_key] = (now_mono, disk_entries)
+                    return list(disk_entries)
+            except OSError:
+                pass
+
+        raw_text: str | None = None
+        try:
+            raw_text = fetch_bucket_cause_lists_text(self._settings)
+        except Exception:
+            log.warning("Bucket cause-list fetch failed; falling back to local data.", exc_info=True)
+
+        if raw_text is None:
+            if disk_cache_path.is_file():
+                try:
+                    return self._load_jsonl_entries(disk_cache_path)
+                except Exception:
+                    pass
+            return []
+
+        parsed = self._parse_jsonl_payload(raw_text)
+        try:
+            self._settings.cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = disk_cache_path.with_suffix(".jsonl.tmp")
+            tmp_path.write_text(raw_text, encoding="utf-8")
+            tmp_path.replace(disk_cache_path)
+        except OSError:
+            log.warning("Failed to write bucket cause-list cache to %s", disk_cache_path, exc_info=True)
+
+        with _bucket_cache_lock:
+            _bucket_cache[cache_key] = (now_mono, parsed)
+        return list(parsed)
+
     def _all_entries(self) -> list[CauseListEntry]:
-        all_items: list[CauseListEntry] = list(self._in_memory)
+        all_items: list[CauseListEntry] = list(self._load_bucket_entries())
+        all_items.extend(self._in_memory)
         for dbp in self._db_paths:
             all_items.extend(self._load_sqlite_entries(dbp))
         for jp in self._jsonl_paths:
             all_items.extend(self._load_jsonl_entries(jp))
         return all_items
+
+    def covered_forums(self) -> list[str]:
+        """Return sorted unique canonical court/forum codes present in this store."""
+        forums: set[str] = set()
+        for entry in self._all_entries():
+            raw = entry.court.strip()
+            if not raw:
+                continue
+            forums.add(canonicalize_court(raw) or raw)
+        return sorted(forums)
+
+    def latest_date(self) -> str | None:
+        """Return the latest valid ISO cause-list date (YYYY-MM-DD) in this store, or None."""
+        dates = [
+            entry.cause_list_date[:10]
+            for entry in self._all_entries()
+            if _is_valid_iso_date(entry.cause_list_date)
+        ]
+        return max(dates) if dates else None
 
     def fetch_official_feed(
         self,
@@ -452,7 +728,7 @@ class CauseListStore:
         cnr: str | None = None,
         limit: int = 25,
     ) -> list[CauseListEntry]:
-        """Filter cause-list entries across local SQLite, JSONL, and in-memory feeds."""
+        """Filter cause-list entries across local SQLite, JSONL, bucket sync, and in-memory feeds."""
         clamped_limit = max(1, min(int(limit), 100))
         target_date = date.isoformat() if isinstance(date, Date) else (str(date).strip()[:10] if date else None)
 

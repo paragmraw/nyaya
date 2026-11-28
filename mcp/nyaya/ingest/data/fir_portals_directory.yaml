@@ -1,0 +1,235 @@
+schema_version: 2
+updated_at: "2026-11-28"
+
+legal_notice: >-
+  Official CCTNS and State/UT Police Citizen Portals directory for public FIR
+  lookup in compliance with Youth Bar Association of India v. Union of India
+  (2016) 9 SCC 473 (mandating online upload of FIRs within 24 hours, subject to
+  sensitive-offence exclusions such as sexual offences, POCSO, and insurgency/
+  terrorism). Nyaya strictly excludes bulk scraping of raw police FIR PDFs to
+  uphold Digital Personal Data Protection Act, 2023 (DPDP Act 2023) personal
+  data protections and CAPTCHA boundaries; use court-linked FIR extraction
+  or official state portals directly.
+
+portals:
+  # ---------------------------------------------------------------------------
+  # 28 States
+  # ---------------------------------------------------------------------------
+  - state_code: "AP"
+    state_ut: "Andhra Pradesh"
+    type: "state"
+    portal_name: "Andhra Pradesh Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://citizen.appolice.gov.in/"
+
+  - state_code: "AR"
+    state_ut: "Arunachal Pradesh"
+    type: "state"
+    portal_name: "Arunachal Pradesh Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://arunpol.nic.in/"
+
+  - state_code: "AS"
+    state_ut: "Assam"
+    type: "state"
+    portal_name: "Assam Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://police.assam.gov.in/"
+
+  - state_code: "BR"
+    state_ut: "Bihar"
+    type: "state"
+    portal_name: "Bihar Police Citizen Services (CCTNS)"
+    fir_portal_url: "https://police.bihar.gov.in/"
+
+  - state_code: "CG"
+    state_ut: "Chhattisgarh"
+    type: "state"
+    portal_name: "Chhattisgarh Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://cgpolice.gov.in/"
+
+  - state_code: "GA"
+    state_ut: "Goa"
+    type: "state"
+    portal_name: "Goa Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://citizen.goapolice.gov.in/"
+
+  - state_code: "GJ"
+    state_ut: "Gujarat"
+    type: "state"
+    portal_name: "Gujarat Police Citizen Portal (e-GujCop / CCTNS)"
+    fir_portal_url: "https://gujhome.gujarat.gov.in/"
+
+  - state_code: "HR"
+    state_ut: "Haryana"
+    type: "state"
+    portal_name: "Haryana Police HarSamay Citizen Portal (CCTNS)"
+    fir_portal_url: "https://haryanapolice.gov.in/"
+
+  - state_code: "HP"
+    state_ut: "Himachal Pradesh"
+    type: "state"
+    portal_name: "Himachal Pradesh Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://citizenportal.hppolice.gov.in/"
+
+  - state_code: "JH"
+    state_ut: "Jharkhand"
+    type: "state"
+    portal_name: "Jharkhand Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://jhpolice.gov.in/"
+
+  - state_code: "KA"
+    state_ut: "Karnataka"
+    type: "state"
+    portal_name: "Karnataka State Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://ksp.karnataka.gov.in/"
+
+  - state_code: "KL"
+    state_ut: "Kerala"
+    type: "state"
+    portal_name: "Kerala Police Thuna Citizen Portal (CCTNS)"
+    fir_portal_url: "https://thuna.keralapolice.gov.in/"
+
+  - state_code: "MP"
+    state_ut: "Madhya Pradesh"
+    type: "state"
+    portal_name: "Madhya Pradesh Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://citizen.mppolice.gov.in/"
+
+  - state_code: "MH"
+    state_ut: "Maharashtra"
+    type: "state"
+    portal_name: "Maharashtra Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://citizen.mahapolice.gov.in/"
+
+  - state_code: "MN"
+    state_ut: "Manipur"
+    type: "state"
+    portal_name: "Manipur Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://manipurpolice.gov.in/"
+
+  - state_code: "ML"
+    state_ut: "Meghalaya"
+    type: "state"
+    portal_name: "Meghalaya Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://megpolice.gov.in/"
+
+  - state_code: "MZ"
+    state_ut: "Mizoram"
+    type: "state"
+    portal_name: "Mizoram Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://police.mizoram.gov.in/"
+
+  - state_code: "NL"
+    state_ut: "Nagaland"
+    type: "state"
+    portal_name: "Nagaland Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://police.nagaland.gov.in/"
+
+  - state_code: "OD"
+    state_ut: "Odisha"
+    type: "state"
+    portal_name: "Odisha Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://citizenportal-op.gov.in/"
+
+  - state_code: "PB"
+    state_ut: "Punjab"
+    type: "state"
+    portal_name: "Punjab Police Saanjh Citizen Portal (CCTNS)"
+    fir_portal_url: "https://punjabpolice.gov.in/"
+
+  - state_code: "RJ"
+    state_ut: "Rajasthan"
+    type: "state"
+    portal_name: "Rajasthan Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://police.rajasthan.gov.in/"
+
+  - state_code: "SK"
+    state_ut: "Sikkim"
+    type: "state"
+    portal_name: "Sikkim Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://police.sikkim.gov.in/"
+
+  - state_code: "TN"
+    state_ut: "Tamil Nadu"
+    type: "state"
+    portal_name: "Tamil Nadu Police e-Services Portal (CCTNS)"
+    fir_portal_url: "https://eservices.tnpolice.gov.in/"
+
+  - state_code: "TS"
+    state_ut: "Telangana"
+    type: "state"
+    portal_name: "Telangana State Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://tspolice.gov.in/"
+
+  - state_code: "TR"
+    state_ut: "Tripura"
+    type: "state"
+    portal_name: "Tripura Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://tripurapolice.gov.in/"
+
+  - state_code: "UP"
+    state_ut: "Uttar Pradesh"
+    type: "state"
+    portal_name: "Uttar Pradesh Police CCTNS Citizen Portal"
+    fir_portal_url: "https://uppolice.gov.in/"
+
+  - state_code: "UK"
+    state_ut: "Uttarakhand"
+    type: "state"
+    portal_name: "Uttarakhand Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://uttarakhandpolice.uk.gov.in/"
+
+  - state_code: "WB"
+    state_ut: "West Bengal"
+    type: "state"
+    portal_name: "West Bengal Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://wbpolice.gov.in/"
+
+  # ---------------------------------------------------------------------------
+  # 8 Union Territories
+  # ---------------------------------------------------------------------------
+  - state_code: "AN"
+    state_ut: "Andaman and Nicobar Islands"
+    type: "union_territory"
+    portal_name: "Andaman & Nicobar Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://police.andaman.gov.in/"
+
+  - state_code: "CH"
+    state_ut: "Chandigarh"
+    type: "union_territory"
+    portal_name: "Chandigarh Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://chandigarhpolice.gov.in/"
+
+  - state_code: "DN"
+    state_ut: "Dadra and Nagar Haveli and Daman and Diu"
+    type: "union_territory"
+    portal_name: "DNH & DD Police / Digital Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://digitalpolicecitizenservices.gov.in/"
+
+  - state_code: "DL"
+    state_ut: "Delhi"
+    type: "union_territory"
+    portal_name: "Delhi Police Shanti Sewa Nyaya Citizen Portal (CCTNS)"
+    fir_portal_url: "https://delhipolice.gov.in/"
+
+  - state_code: "JK"
+    state_ut: "Jammu and Kashmir"
+    type: "union_territory"
+    portal_name: "Jammu & Kashmir Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://jkpolice.gov.in/"
+
+  - state_code: "LA"
+    state_ut: "Ladakh"
+    type: "union_territory"
+    portal_name: "Ladakh Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://police.ladakh.gov.in/"
+
+  - state_code: "LD"
+    state_ut: "Lakshadweep"
+    type: "union_territory"
+    portal_name: "Lakshadweep Police / Digital Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://lakshadweeppolice.gov.in/"
+
+  - state_code: "PY"
+    state_ut: "Puducherry"
+    type: "union_territory"
+    portal_name: "Puducherry Police Citizen Portal (CCTNS)"
+    fir_portal_url: "https://police.py.gov.in/"

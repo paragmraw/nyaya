@@ -12,6 +12,7 @@ from typing import Any
 from ..citations import court_code_variants, court_display_name, normalize_jurisdiction
 from ..config import Settings
 from ..exceptions import CommercialLicenseBlocked, QueryTooBroad, StorageUnavailable
+from ..ingest.fetchers.cad_official import expand_cad_article_query
 from ..models import (
     CourtTier,
     JudgmentCard,
@@ -305,7 +306,8 @@ def _lance_row_to_judgment_card(
 
 
 def _cad_row_to_statute_hit(row: dict[str, Any]) -> StatuteHit:
-    d_raw = str(row.get("sitting_date") or "")[:10]
+    sitting_raw = str(row.get("sitting_date") or "").strip()
+    d_raw = sitting_raw[:10]
     try:
         d_val = Date.fromisoformat(d_raw) if d_raw else None
     except ValueError:
@@ -313,9 +315,18 @@ def _cad_row_to_statute_hit(row: dict[str, Any]) -> StatuteHit:
     speaker = str(row.get("speaker") or "").strip()
     volume = str(row.get("volume") or "").strip()
     article_ref = str(row.get("article_ref") or volume or row.get("debate_id") or "Debate").strip()
-    title = str(row.get("title") or "").strip() or (
-        f"Constituent Assembly Debate ({speaker})" if speaker else "Constituent Assembly Debate"
+    base_title = str(row.get("title") or "").strip() or "Constituent Assembly Debate"
+    vol_label = (
+        volume
+        if not volume or volume.lower().startswith("vol")
+        else f"Vol. {volume}"
     )
+    meta_parts = [
+        part
+        for part in (vol_label, sitting_raw, speaker)
+        if part and part.lower() not in base_title.lower()
+    ]
+    title = f"{base_title} [{', '.join(meta_parts)}]" if meta_parts else base_title
     return StatuteHit(
         doc_id=str(row.get("chunk_id") or row.get("debate_id") or f"cad:{article_ref}"),
         act="CAD",
@@ -327,10 +338,10 @@ def _cad_row_to_statute_hit(row: dict[str, Any]) -> StatuteHit:
         snippet=str(row.get("text") or "")[:400],
         bm25_score=float(row.get("_score") or 0.0),
         provenance=SourceProvenance(
-            source_id=str(row.get("source_id") or "legislative_constitution"),
+            source_id=str(row.get("source_id") or "cad_debates"),
             source_name="Constituent Assembly Debates",
-            source_url=str(row.get("source_url") or "https://constitutionofindia.net/debates/"),
-            license_spdx=str(row.get("license_spdx") or "IN-S52-1-q"),
+            source_url=str(row.get("source_url") or "https://eparlib.nic.in"),
+            license_spdx=str(row.get("license_spdx") or "CC0-1.0"),
             commercial_safe=bool(row.get("commercial_safe", True)),
             terms_status=row.get("terms_status") or "cleared",
             as_of=d_val or Date(1950, 1, 26),
@@ -398,122 +409,132 @@ class LexicalRetrievalEngine:
             backend=self.backend,
         )
 
+        cad_only = (q.kind == "cad_debate") or (
+            q.act is not None and q.act.strip().upper() == "CAD"
+        )
+        include_cad = (
+            q.kind in (None, "cad_debate")
+            and q.category in (None, "cad_debate")
+            and (not q.jurisdiction or q.jurisdiction.strip().lower() == "central")
+            and (not q.act or q.act.strip().upper() == "CAD")
+        )
+
         # 1. Exact statutory citation matches
         exact_hits: list[StatuteHit] = []
-        for s_act, s_ref in analyzed.exact_statute_refs:
-            if q.act and q.act.strip().lower() not in {s_act.lower(), alias_map.get(s_act.lower(), "").lower()}:
-                continue
-            rec = self.backend.get_provision(
-                s_act,
-                s_ref,
-                jurisdiction=q.jurisdiction,
-                include_links=False,
-                commercial_safe_only=cs_only,
-            )
-            if rec is not None:
-                if q.status != "all" and rec.validity.status != q.status:
+        if not cad_only:
+            for s_act, s_ref in analyzed.exact_statute_refs:
+                if q.act and q.act.strip().lower() not in {s_act.lower(), alias_map.get(s_act.lower(), "").lower()}:
                     continue
-                exact_hits.append(
-                    StatuteHit(
-                        doc_id=rec.doc_id,
-                        act=rec.act,
-                        jurisdiction=rec.jurisdiction,
-                        kind=rec.kind,
-                        ref=rec.ref,
-                        title=rec.title,
-                        status=rec.validity.status,
-                        replaced_by=rec.validity.replaced_by,
-                        snippet=rec.text[:400],
-                        bm25_score=100.0,
-                        provenance=rec.provenance,
-                    )
+                rec = self.backend.get_provision(
+                    s_act,
+                    s_ref,
+                    jurisdiction=q.jurisdiction,
+                    include_links=False,
+                    commercial_safe_only=cs_only,
                 )
+                if rec is not None:
+                    if q.status != "all" and rec.validity.status != q.status:
+                        continue
+                    exact_hits.append(
+                        StatuteHit(
+                            doc_id=rec.doc_id,
+                            act=rec.act,
+                            jurisdiction=rec.jurisdiction,
+                            kind=rec.kind,
+                            ref=rec.ref,
+                            title=rec.title,
+                            status=rec.validity.status,
+                            replaced_by=rec.validity.replaced_by,
+                            snippet=rec.text[:400],
+                            bm25_score=100.0,
+                            provenance=rec.provenance,
+                        )
+                    )
 
         # 2. SQLite FTS5
         sqlite_hits: list[StatuteHit] = []
-        if isinstance(self.backend, SqliteStore):
-            sqlite_hits = self.backend.search_statutes_fts(
-                q.query,
-                act=q.act,
-                jurisdiction=q.jurisdiction,
-                kind=q.kind,
-                category=q.category,
-                status=q.status,
-                exact_phrase=(q.query_mode == "exact_phrase"),
-                limit=max(50, offset + limit),
-                offset=0,
-                commercial_safe_only=cs_only,
-            )
-        elif isinstance(self.backend, InMemoryCorpusBackend):
-            sqlite_hits = self.backend.search_statutes_simple(
-                q.query,
-                act=q.act,
-                commercial_safe_only=cs_only,
-                limit=max(50, offset + limit),
-            )
+        if not cad_only:
+            if isinstance(self.backend, SqliteStore):
+                sqlite_hits = self.backend.search_statutes_fts(
+                    q.query,
+                    act=q.act,
+                    jurisdiction=q.jurisdiction,
+                    kind=q.kind,
+                    category=q.category,
+                    status=q.status,
+                    exact_phrase=(q.query_mode == "exact_phrase"),
+                    limit=max(50, offset + limit),
+                    offset=0,
+                    commercial_safe_only=cs_only,
+                )
+            elif isinstance(self.backend, InMemoryCorpusBackend):
+                sqlite_hits = self.backend.search_statutes_simple(
+                    q.query,
+                    act=q.act,
+                    commercial_safe_only=cs_only,
+                    limit=max(50, offset + limit),
+                )
 
         # 3. LanceDB State Acts & Regulators (+ optional Constituent Assembly Debates & hybrid RRF)
         lance_hits: list[StatuteHit] = []
         hybrid_provider = self._resolve_embedding_provider()
         if self.lance is not None:
-            try:
-                if hybrid_provider is not None and hasattr(self.lance, "hybrid_search"):
-                    sr_clauses: list[str] = []
-                    if cs_only:
-                        sr_clauses.append("commercial_safe = true")
-                    if q.act:
-                        sr_clauses.append(f"short_name = {_sql_str(q.act.strip())}")
-                    norm_juris = normalize_jurisdiction(q.jurisdiction)
-                    if norm_juris:
-                        sr_clauses.append(f"jurisdiction = {_sql_str(norm_juris)}")
-                    if q.category:
-                        sr_clauses.append(f"category = {_sql_str(q.category.strip())}")
-                    if q.status and q.status != "all":
-                        sr_clauses.append(f"status = {_sql_str(q.status.strip())}")
-                    l_rows = self.lance.hybrid_search(
-                        STATE_ACTS_REGULATORS_TABLE,
-                        q.query,
-                        filters=sr_clauses,
-                        embedding_provider=hybrid_provider,
-                        commercial_safe_only=cs_only,
-                        limit=max(25, offset + limit),
-                    )
-                else:
-                    l_rows = self.lance.search_state_regulators(
-                        q.query,
-                        act=q.act,
-                        jurisdiction=q.jurisdiction,
-                        category=q.category,
-                        status=q.status,
-                        commercial_safe_only=cs_only,
-                        limit=max(25, offset + limit),
-                    )
-                lance_hits = [_lance_row_to_statute_hit(r) for r in l_rows]
-            except StorageUnavailable:
-                degraded.append("lance_fts")
+            if not cad_only:
+                try:
+                    if hybrid_provider is not None and hasattr(self.lance, "hybrid_search"):
+                        sr_clauses: list[str] = []
+                        if cs_only:
+                            sr_clauses.append("commercial_safe = true")
+                        if q.act:
+                            sr_clauses.append(f"short_name = {_sql_str(q.act.strip())}")
+                        norm_juris = normalize_jurisdiction(q.jurisdiction)
+                        if norm_juris:
+                            sr_clauses.append(f"jurisdiction = {_sql_str(norm_juris)}")
+                        if q.category:
+                            sr_clauses.append(f"category = {_sql_str(q.category.strip())}")
+                        if q.status and q.status != "all":
+                            sr_clauses.append(f"status = {_sql_str(q.status.strip())}")
+                        l_rows = self.lance.hybrid_search(
+                            STATE_ACTS_REGULATORS_TABLE,
+                            q.query,
+                            filters=sr_clauses,
+                            embedding_provider=hybrid_provider,
+                            commercial_safe_only=cs_only,
+                            limit=max(25, offset + limit),
+                        )
+                    else:
+                        l_rows = self.lance.search_state_regulators(
+                            q.query,
+                            act=q.act,
+                            jurisdiction=q.jurisdiction,
+                            category=q.category,
+                            status=q.status,
+                            commercial_safe_only=cs_only,
+                            limit=max(25, offset + limit),
+                        )
+                    lance_hits = [_lance_row_to_statute_hit(r) for r in l_rows]
+                except StorageUnavailable:
+                    degraded.append("lance_fts")
 
-            if (
-                q.category is None
-                and (not q.jurisdiction or q.jurisdiction.strip().lower() == "central")
-                and (not q.act or q.act.strip().upper() == "CAD")
-                and hasattr(self.lance, "search_cad_debates")
-            ):
+            if include_cad and hasattr(self.lance, "search_cad_debates"):
+                cad_query = expand_cad_article_query(q.query)
+                cad_limit = max(25, offset + limit) if cad_only else min(10, max(5, limit))
                 try:
                     if hybrid_provider is not None and hasattr(self.lance, "hybrid_search"):
                         cad_clauses = ["commercial_safe = true"] if cs_only else []
                         cad_rows = self.lance.hybrid_search(
                             CAD_DEBATES_TABLE,
-                            q.query,
+                            cad_query,
                             filters=cad_clauses,
                             embedding_provider=hybrid_provider,
                             commercial_safe_only=cs_only,
-                            limit=min(10, max(5, limit)),
+                            limit=cad_limit,
                         )
                     else:
                         cad_rows = self.lance.search_cad_debates(
-                            q.query,
+                            cad_query,
                             commercial_safe_only=cs_only,
-                            limit=min(10, max(5, limit)),
+                            limit=cad_limit,
                         )
                     lance_hits.extend(_cad_row_to_statute_hit(r) for r in cad_rows)
                 except StorageUnavailable as exc:
@@ -521,7 +542,7 @@ class LexicalRetrievalEngine:
                         degraded.append("lance_fts")
 
         # Stopword-aware multi-token word-boundary overlap guard to suppress LanceDB OR-noise
-        if lance_hits and q.query_mode != "exact_phrase" and not exact_hits and not q.act:
+        if lance_hits and q.query_mode != "exact_phrase" and not exact_hits and not q.act and not cad_only:
             _, raw_content_tokens = _extract_fts_tokens(q.query)
             content_tokens = _distinct_lower(raw_content_tokens)
             if len(content_tokens) >= 2:
@@ -575,7 +596,7 @@ class LexicalRetrievalEngine:
 
         # Lookup practitioner-shorthand / pari-materia equivalent statutory provisions
         equiv_hits: list[StatuteHit] = []
-        if not q.category or q.category == "central_act":
+        if not cad_only and (not q.category or q.category == "central_act"):
             canon_q_act = alias_map.get(q.act.strip().lower(), q.act.strip()) if q.act else None
             for s_act, s_ref in analyzed.equivalent_statute_refs:
                 if canon_q_act and canon_q_act.lower() not in {

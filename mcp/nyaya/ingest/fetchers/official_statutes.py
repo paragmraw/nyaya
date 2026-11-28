@@ -33,6 +33,7 @@ from ..lockfile import (
     load_and_validate_lockfile,
 )
 from ..state import IngestState
+from .cad_official import extract_cad_articles, parse_cad_transcript
 from .http import SafeHttpFetcher
 
 DEFAULT_CURATED_PROVISIONS_PATH = DATA_DIR / "curated_statute_provisions.yaml"
@@ -753,7 +754,7 @@ class OfficialStatutesFetcher:
         return out
 
     def load_cad_debates(self, staged_dir: Path | str) -> list[dict[str, Any]]:
-        """Load staged Constituent Assembly Debates (Volumes I–XII) into `state_regulator_provisions` rows."""
+        """Load staged Constituent Assembly Debates (Volumes I–XII) into normalized CAD rows."""
         sdir = Path(staged_dir)
         if not sdir.is_dir():
             return []
@@ -773,33 +774,81 @@ class OfficialStatutesFetcher:
                     }
                 )
 
+        if not raw_rows:
+            for txt_path in sorted(sdir.rglob("*.txt")):
+                txt_body = txt_path.read_text(encoding="utf-8", errors="replace")
+                if txt_body.strip():
+                    raw_rows.extend(
+                        parse_cad_transcript(
+                            txt_body,
+                            volume="AUTO",
+                            source_url=entry.uri,
+                        )
+                    )
+
         for idx, row in enumerate(raw_rows, start=1):
             vol = str(row.get("volume") or "I").strip()
             vol_slug = re.sub(r"[^a-z0-9]+", "-", vol.lower()).strip("-") or "i"
-            ref = str(row.get("ref") or row.get("debate_id") or row.get("date") or idx).strip()
+            sitting_date = str(
+                row.get("sitting_date") or row.get("date") or row.get("effective_date") or ""
+            ).strip()
             speaker = str(row.get("speaker") or "").strip()
             body = str(row.get("text") or row.get("speech") or "").strip()
             if not body:
                 continue
+            final_articles, _ = extract_cad_articles(body)
+            raw_articles = row.get("articles_discussed")
+            articles_discussed = (
+                [str(a) for a in raw_articles if str(a).strip()]
+                if isinstance(raw_articles, list) and raw_articles
+                else final_articles
+            )
+            article_ref = str(
+                row.get("article_ref")
+                or row.get("article")
+                or (", ".join(articles_discussed) if articles_discussed else "")
+            ).strip()
+            ref = str(
+                row.get("ref")
+                or article_ref
+                or row.get("debate_id")
+                or sitting_date
+                or idx
+            ).strip()
+            debate_id = str(
+                row.get("debate_id") or row.get("doc_id") or f"cad-debates:vol-{vol_slug}:{ref}"
+            ).strip()
+            doc_id = str(row.get("doc_id") or debate_id)
+            yr_raw = row.get("year")
+            year = (
+                int(yr_raw)
+                if yr_raw is not None and str(yr_raw).strip() != ""
+                else (int(sitting_date[:4]) if sitting_date[:4].isdigit() else 1948)
+            )
             full_text = f"{speaker}: {body}" if speaker and speaker not in body else body
             act_id = f"cad-debates-vol-{vol_slug}"
-            doc_id = str(row.get("doc_id") or f"cad-debates:vol-{vol_slug}:{ref}")
             out.append(
                 {
                     "doc_id": doc_id,
+                    "debate_id": debate_id,
                     "act_id": act_id,
                     "short_name": f"CAD-Vol-{vol}",
                     "jurisdiction": "Central",
                     "category": "cad_debate",
                     "kind": "cad_debate",
                     "ref": ref,
+                    "article_ref": article_ref,
+                    "articles_discussed": articles_discussed,
+                    "speaker": speaker,
+                    "sitting_date": sitting_date,
+                    "year": year,
                     "title": str(row.get("title") or row.get("subject") or f"CAD Volume {vol}").strip(),
                     "status": "in_force",
-                    "effective_date": str(row.get("date") or row.get("effective_date") or ""),
+                    "effective_date": sitting_date,
                     "text": full_text,
                     "commercial_safe": True,
                     "terms_status": "cleared",
-                    "license_spdx": "CC0-1.0",
+                    "license_spdx": str(row.get("license_spdx") or "CC0-1.0"),
                     "source_id": "cad_debates",
                     "source_url": str(row.get("source_url") or entry.uri),
                     "volume": vol,
