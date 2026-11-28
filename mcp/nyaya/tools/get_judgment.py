@@ -562,7 +562,11 @@ async def get_judgment(
                     f"(chars_per_page={content.chars_per_page}).",
                     kind="judgment",
                     metadata=card.model_dump(mode="json"),
-                    hint="Use view='docket' for structured metadata; pre-2010 scanned PDFs have no OCR text.",
+                    hint=(
+                        "Use view='docket' for structured metadata. "
+                        "If OCR was disabled or unavailable, set NYAYA_ENABLE_OCR=true and check "
+                        "`tesseract` (or `rapidocr_onnxruntime`) availability."
+                    ),
                 )
 
             raw_excerpts = content.excerpts
