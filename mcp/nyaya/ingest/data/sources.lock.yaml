@@ -6,6 +6,7 @@ allowed_domains:
   - oss-data-in.vaquill.ai
   - github.com
   - raw.githubusercontent.com
+  - api.github.com
   - prsindia.org
   - www.prsindia.org
   - legislative.gov.in
@@ -24,6 +25,7 @@ allowed_domains:
   - www.ncdrc.nic.in
   - nclat.nic.in
   - www.nclat.nic.in
+  - efiling.nclat.gov.in
   - egazette.gov.in
   - www.egazette.gov.in
   - sci.gov.in
@@ -285,17 +287,45 @@ sources:
       - "petitioner_religion"
 
   - id: ildc
-    name: "Indian Legal Documents Corpus (ILDC) Supreme Court Research Annotations"
+    name: "Indian Legal Documents Corpus (ILDC / IL-TUR) Supreme Court Research Annotations"
     domain: supreme_court_research
     access_method: https_archive
-    uri: "https://huggingface.co/datasets/Exploration-Lab/ILDC"
+    uri: "https://huggingface.co/datasets/Exploration-Lab/IL-TUR"
     sha256: "e58856c69407e6b887ad587a9969c94c97de70a59877045d895ac78a7e657d11"
-    license_spdx: "CC-BY-NC-4.0"
+    license_spdx: "CC-BY-NC-SA-4.0"
     commercial_safe: false
     terms_status: "non_commercial_only"
-    copyright_basis: "Academic research dataset licensed under CC-BY-NC-4.0"
-    attribution: "Malik et al., IIT Kanpur Exploration Lab (ACL 2021, CC-BY-NC-4.0) — Non-Commercial Research Only"
+    copyright_basis: "Academic research dataset licensed under CC-BY-NC-SA-4.0"
+    attribution: "Malik et al., IIT Kanpur Exploration Lab (ACL 2021 / IL-TUR, CC-BY-NC-SA-4.0) — Non-Commercial Research Only"
     target_store: "lance_fts"
+    tier: "static"
+    update_cadence: "static"
+
+  - id: opennyai_legal_nlp
+    name: "OpenNyAI Legal NER, Rhetorical Roles & Judgements NLP Datasets"
+    domain: supreme_court_research
+    access_method: https_archive
+    uri: "https://huggingface.co/datasets/opennyaiorg/InLegalNER"
+    license_spdx: "MIT"
+    commercial_safe: true
+    terms_status: "cleared"
+    copyright_basis: "OpenNyAI MIT/Apache-2.0 legal NLP datasets"
+    attribution: "OpenNyAI (MIT / Apache-2.0)"
+    target_store: "sqlite_core+lance_fts"
+    tier: "static"
+    update_cadence: "static"
+
+  - id: overthelex_decisions
+    name: "OverTheLex Indian Court Decisions (CC-BY-4.0 Compilation)"
+    domain: tribunals
+    access_method: https_parquet
+    uri: "https://huggingface.co/datasets/overthelex/indian-court-decisions"
+    license_spdx: "CC-BY-4.0"
+    commercial_safe: true
+    terms_status: "attribution_required"
+    copyright_basis: "CC-BY-4.0 Indian court decisions compilation"
+    attribution: "overthelex/indian-court-decisions (CC-BY-4.0)"
+    target_store: "lance_fts+bucket_parquet"
     tier: "static"
     update_cadence: "static"
 

@@ -34,6 +34,7 @@ ALLOWED_PDF_HTTPS_HOSTS = frozenset(
     {
         "ncdrc.nic.in",
         "nclat.nic.in",
+        "efiling.nclat.gov.in",
         "sci.gov.in",
         "digiscr.sci.gov.in",
         "egazette.gov.in",

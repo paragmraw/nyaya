@@ -68,6 +68,11 @@ RUN cd chat \
 RUN mkdir -p /app/duckdb_ext \
     && python -c "import duckdb; con = duckdb.connect(); con.execute(\"SET extension_directory='/app/duckdb_ext'; INSTALL httpfs;\"); con.close()"
 
+# Pre-download default ONNX embedding model (BAAI/bge-small-en-v1.5) into /app/models
+# so runtime hybrid search works completely offline under `read_only: true`.
+RUN mkdir -p /app/models \
+    && FASTEMBED_CACHE_PATH=/app/models python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-small-en-v1.5')"
+
 # Install nyaya-mcp package & console scripts (`nyaya-mcp`, `nyaya`, `nyaya-ingest`).
 # Installed after dependency & httpfs layers to preserve Docker layer caching.
 COPY mcp/nyaya/ ./nyaya/
@@ -109,6 +114,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     NYAYA_DATA_DIR=/app/data \
     NYAYA_CACHE_DIR=/tmp/nyaya-cache \
     NYAYA_DUCKDB_EXT_DIR=/app/duckdb_ext \
+    FASTEMBED_CACHE_PATH=/app/models \
+    NYAYA_HYBRID_SEARCH=true \
+    NYAYA_ENABLE_OCR=true \
     PORT=8000
 
 # Apply latest Debian security patches (Trivy gate fails on fixable HIGH/CRITICAL
@@ -116,7 +124,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # mountpoints (owned by nyaya so Docker named volumes inherit UID 1000 ownership).
 RUN apt-get update \
     && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates tesseract-ocr tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 nyaya \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin nyaya \
@@ -130,8 +138,9 @@ COPY --from=py-builder /usr/local/lib/python3.12/site-packages /usr/local/lib/py
 COPY --from=py-builder /usr/local/bin /usr/local/bin
 RUN rm -f /usr/local/bin/uv /usr/local/bin/uvx
 
-# Pre-installed DuckDB httpfs extension and baked SQLite core corpus.
+# Pre-installed DuckDB httpfs extension, FastEmbed ONNX model cache, and baked SQLite core corpus.
 COPY --from=py-builder --chown=nyaya:nyaya /app/duckdb_ext /app/duckdb_ext
+COPY --from=py-builder --chown=nyaya:nyaya /app/models /app/models
 COPY --from=data-stage --chown=nyaya:nyaya /app/data /app/data
 
 # Apache-2.0 NOTICE, README, and built SPA (`nyaya` and `nyaya_chat` live in site-packages).

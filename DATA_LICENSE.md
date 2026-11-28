@@ -50,6 +50,8 @@ Every upstream dataset in [`mcp/nyaya/ingest/data/sources.lock.yaml`](mcp/nyaya/
 | `sci_cause_lists` | Supreme Court of India Official Daily & Weekly Cause Lists | `CC0-1.0` | `true` | Copyright Act 1957 s. 52(1)(q)(iv) official court cause list schedules |
 | `lecnet_citations` | LeCNet Indian Supreme Court Citation Graph (Zenodo) | `CC-BY-4.0` | `true` | Open academic citation graph benchmark (Harde et al., ACL JUST-NLP) |
 | `india_public_courts` | India Public Courts Directory (HuggingFace) | `CC-BY-4.0` | `true` | Open Indian court complex directory metadata (`therajasekhar/india-public-courts`) |
+| `opennyai_legal_nlp` | OpenNyAI Legal NER, Rhetorical Roles & Judgements NLP Datasets | `MIT` | `true` | OpenNyAI MIT/Apache-2.0 legal NLP datasets |
+| `overthelex_decisions` | OverTheLex Indian Court Decisions (CC-BY-4.0 Compilation) | `CC-BY-4.0` | `true` | CC-BY-4.0 Indian court decisions compilation (`overthelex/indian-court-decisions`) |
 
 ---
 

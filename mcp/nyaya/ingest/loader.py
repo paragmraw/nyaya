@@ -5,6 +5,7 @@ Vaquill Open India Law packs and Dattam SC/HC metadata Parquets.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections import defaultdict
 from collections.abc import Iterable
@@ -29,6 +30,7 @@ from .fetchers.official_statutes import (
     load_curated_provisions_yaml,
 )
 from .fetchers.research_packs import ResearchPacksFetcher, normalize_judge_name
+from .fetchers.tribunal_backfill import load_opennyai_enrichment_map, normalize_case_match_key
 from .fetchers.vaquill import classify_vaquill_file
 
 _HTML_OR_ERROR_PREFIX_RE = re.compile(
@@ -1588,8 +1590,9 @@ def load_staged_ingest_bundle(
                 }
             )
 
-    # 1d. Load Tribunals (15 packs -> tribunal_rows)
+    # 1d. Load Tribunals (15 packs + raw/nclat_orders/*.jsonl + raw/overthelex_decisions/*.jsonl -> tribunal_rows)
     tribunal_rows: list[dict[str, Any]] = []
+    seen_tribunal_ids: set[str] = set()
     for tfile in tribunal_files:
         slug = tfile.name.removeprefix("in_").removesuffix("_tribunal_matters.parquet")
         forum_code = _TRIBUNAL_CODE_MAP.get(slug, slug.upper())
@@ -1623,7 +1626,7 @@ def load_staged_ingest_bundle(
             ],
         ):
             cid = str(case_id_val or "").strip()
-            if not cid:
+            if not cid or cid in seen_tribunal_ids:
                 continue
             f_code = _TRIBUNAL_CODE_MAP.get(str(trib_val or "").strip().lower(), forum_code)
             raw_title = str(title or case_number or cid).strip()
@@ -1631,6 +1634,7 @@ def load_staged_ingest_bundle(
             dec_iso = _normalize_date_str(decision_date)
             yr_int = int(year_val) if year_val is not None else (int(dec_iso[:4]) if dec_iso else 0)
             judge_str = "; ".join(str(j) for j in (judges or []) if j) if isinstance(judges, list) else str(judges or "")
+            seen_tribunal_ids.add(cid)
             tribunal_rows.append(
                 {
                     "case_id": cid,
@@ -1649,6 +1653,103 @@ def load_staged_ingest_bundle(
                     "act": "",
                     "commercial_safe": True,
                 }
+            )
+
+    def _iter_jsonl_dicts(folder: Path) -> Iterable[dict[str, Any]]:
+        if not folder.is_dir():
+            return
+        for jf in sorted(folder.rglob("*.jsonl")):
+            for line in jf.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    yield obj
+
+    overthelex_sc_candidates: list[dict[str, Any]] = []
+    overthelex_hc_candidates: list[dict[str, Any]] = []
+
+    def _append_tribunal_jsonl_row(
+        rec: dict[str, Any],
+        *,
+        default_forum: str,
+        default_source_id: str,
+        default_license: str,
+        default_terms: str,
+        default_source_url: str,
+    ) -> None:
+        if rec.get("blocked_by_publication_ban"):
+            return
+        cid = str(rec.get("case_id") or "").strip()
+        if not cid or cid in seen_tribunal_ids:
+            return
+        comm_safe = bool(rec.get("commercial_safe", True))
+        if commercial_safe_only and not comm_safe:
+            return
+        raw_title = str(rec.get("title") or rec.get("case_number") or cid).strip()
+        clean_title = _clean_text_or_none(raw_title, doc_id=cid, metadata=rec)
+        if not clean_title:
+            return
+        raw_text = str(rec.get("text") or "").strip()
+        clean_text = _clean_text_or_none(raw_text, doc_id=cid, metadata=rec) if raw_text else ""
+        if raw_text and clean_text is None:
+            return
+        f_code = str(rec.get("forum_code") or rec.get("court_code") or default_forum).strip().upper() or default_forum
+        dec_iso = _normalize_date_str(rec.get("decision_date"))
+        yr_raw = rec.get("year")
+        yr_int = int(yr_raw) if yr_raw is not None and str(yr_raw).strip() else (int(dec_iso[:4]) if dec_iso else 0)
+        seen_tribunal_ids.add(cid)
+        row_out: dict[str, Any] = {
+            "case_id": cid,
+            "forum_code": f_code,
+            "court_code": str(rec.get("court_code") or f_code),
+            "court_name": str(rec.get("court_name") or court_name_by_code.get(f_code, f_code)),
+            "bench": str(rec.get("bench") or ""),
+            "title": clean_title,
+            "petitioner": str(rec.get("petitioner") or ""),
+            "respondent": str(rec.get("respondent") or ""),
+            "judge": str(rec.get("judge") or rec.get("author_judge") or ""),
+            "decision_date": dec_iso or "",
+            "year": yr_int,
+            "disposal_nature": str(rec.get("disposal_nature") or ""),
+            "case_type": str(rec.get("case_type") or "Order"),
+            "act": str(rec.get("act") or ""),
+            "text": clean_text or "",
+            "source_id": str(rec.get("source_id") or default_source_id),
+            "source_url": str(rec.get("source_url") or default_source_url),
+            "license_spdx": str(rec.get("license_spdx") or default_license),
+            "terms_status": str(rec.get("terms_status") or default_terms),
+            "commercial_safe": comm_safe,
+        }
+        if rec.get("pdf_url"):
+            row_out["pdf_url"] = str(rec["pdf_url"])
+        tribunal_rows.append(row_out)
+
+    for nrec in _iter_jsonl_dicts(raw_dir / "nclat_orders"):
+        _append_tribunal_jsonl_row(
+            nrec,
+            default_forum="NCLAT",
+            default_source_id="nclat_orders",
+            default_license="IN-S52-1-q",
+            default_terms="cleared",
+            default_source_url="https://nclat.nic.in",
+        )
+
+    for orec in _iter_jsonl_dicts(raw_dir / "overthelex_decisions"):
+        tier_val = str(orec.get("tier") or "").strip().lower()
+        if tier_val == "sc":
+            overthelex_sc_candidates.append(orec)
+        elif tier_val == "hc":
+            overthelex_hc_candidates.append(orec)
+        else:
+            _append_tribunal_jsonl_row(
+                orec,
+                default_forum="NCLAT",
+                default_source_id="overthelex_decisions",
+                default_license="CC-BY-4.0",
+                default_terms="attribution_required",
+                default_source_url="https://huggingface.co/datasets/overthelex/indian-court-decisions",
             )
 
     # 2. Load Dattam Supreme Court metadata Parquets
@@ -2222,6 +2323,163 @@ def load_staged_ingest_bundle(
                     hrow["khoj_judge_metadata"] = (
                         matched_meta[0] if len(matched_meta) == 1 else matched_meta
                     )
+
+    # 3b. Merge any OverTheLex SC/HC records (deduped by case_id)
+    for orec in overthelex_sc_candidates:
+        if orec.get("blocked_by_publication_ban"):
+            continue
+        cid = str(orec.get("case_id") or "").strip()
+        if not cid or cid in sc_by_id:
+            continue
+        clean_o_title = _clean_text_or_none(str(orec.get("title") or cid), doc_id=cid, metadata=orec)
+        if not clean_o_title:
+            continue
+        raw_txt = str(orec.get("text") or "").strip()
+        clean_o_txt = _clean_text_or_none(raw_txt, doc_id=cid, metadata=orec) if raw_txt else ""
+        if raw_txt and clean_o_txt is None:
+            continue
+        dec_iso = _normalize_date_str(orec.get("decision_date"))
+        yr_raw = orec.get("year")
+        yr_int = int(yr_raw) if yr_raw is not None and str(yr_raw).strip() else (int(dec_iso[:4]) if dec_iso else 2024)
+        sc_by_id[cid] = {
+            "case_id": cid,
+            "court_code": "SCI",
+            "court_name": "Supreme Court of India",
+            "bench": orec.get("bench"),
+            "cnr": orec.get("cnr"),
+            "neutral_citation": orec.get("neutral_citation"),
+            "air_citation": orec.get("air_citation"),
+            "scc_citation": orec.get("scc_citation"),
+            "scr_citation": orec.get("scr_citation"),
+            "title": clean_o_title,
+            "petitioner": orec.get("petitioner"),
+            "respondent": orec.get("respondent"),
+            "decision_date": dec_iso,
+            "year": yr_int,
+            "judge_coram": str(orec.get("judge") or ""),
+            "author_judge": orec.get("judge"),
+            "bench_strength": 1,
+            "disposal_nature": orec.get("disposal_nature"),
+            "case_type": orec.get("case_type"),
+            "acts_cited": [],
+            "is_reportable": 1,
+            "pdf_s3_bucket": None,
+            "pdf_s3_key": None,
+            "source_url": str(orec.get("source_url") or "https://huggingface.co/datasets/overthelex/indian-court-decisions"),
+            "text": clean_o_txt or "",
+            "cited_by_count": 0,
+            "source_id": str(orec.get("source_id") or "overthelex_decisions"),
+            "commercial_safe": bool(orec.get("commercial_safe", True)),
+        }
+
+    if include_hc:
+        for orec in overthelex_hc_candidates:
+            if orec.get("blocked_by_publication_ban"):
+                continue
+            cid = str(orec.get("case_id") or "").strip()
+            if not cid or cid in seen_hc_ids:
+                continue
+            clean_hc_o_title = _clean_text_or_none(str(orec.get("title") or cid), doc_id=cid, metadata=orec)
+            if not clean_hc_o_title:
+                continue
+            raw_txt = str(orec.get("text") or "").strip()
+            clean_hc_o_txt = _clean_text_or_none(raw_txt, doc_id=cid, metadata=orec) if raw_txt else ""
+            if raw_txt and clean_hc_o_txt is None:
+                continue
+            seen_hc_ids.add(cid)
+            dec_iso = _normalize_date_str(orec.get("decision_date"))
+            yr_raw = orec.get("year")
+            yr_int = int(yr_raw) if yr_raw is not None and str(yr_raw).strip() else (int(dec_iso[:4]) if dec_iso else 2024)
+            hc_web_rows.append(
+                {
+                    "case_id": cid,
+                    "court_code": str(orec.get("court_code") or "HC"),
+                    "court_name": str(orec.get("court_name") or "High Court"),
+                    "bench": str(orec.get("bench") or "Principal"),
+                    "cnr": orec.get("cnr"),
+                    "neutral_citation": orec.get("neutral_citation"),
+                    "title": clean_hc_o_title,
+                    "petitioner": orec.get("petitioner"),
+                    "respondent": orec.get("respondent"),
+                    "judge": str(orec.get("judge") or ""),
+                    "author_judge": orec.get("judge"),
+                    "bench_strength": 1,
+                    "decision_date": dec_iso,
+                    "year": yr_int,
+                    "order_number": 1,
+                    "disposal_nature": str(orec.get("disposal_nature") or ""),
+                    "case_type": str(orec.get("case_type") or ""),
+                    "act": "",
+                    "acts_cited": [],
+                    "is_reportable": True,
+                    "pdf_s3_bucket": None,
+                    "pdf_s3_key": None,
+                    "source_url": str(orec.get("source_url") or "https://huggingface.co/datasets/overthelex/indian-court-decisions"),
+                    "text": clean_hc_o_txt or "",
+                    "source_id": str(orec.get("source_id") or "overthelex_decisions"),
+                    "commercial_safe": bool(orec.get("commercial_safe", True)),
+                }
+            )
+
+    # 3c. Enrich SC/HC judgments with OpenNyAI NER & rhetorical roles (`raw/opennyai_legal_nlp/enrichment.jsonl`)
+    opennyai_path = raw_dir / "opennyai_legal_nlp" / "enrichment.jsonl"
+    if opennyai_path.is_file():
+        enrich_map = load_opennyai_enrichment_map(opennyai_path)
+        if enrich_map:
+            def _sanitize_label_map(raw_map: Any, *, doc_id: str) -> dict[str, list[str]]:
+                if not isinstance(raw_map, dict):
+                    return {}
+                out_map: dict[str, list[str]] = {}
+                for lbl, vals in raw_map.items():
+                    clean_lbl = _clean_text_or_none(str(lbl or ""), doc_id=doc_id)
+                    if not clean_lbl:
+                        continue
+                    cleaned_vals: list[str] = []
+                    items = vals if isinstance(vals, list) else [vals]
+                    for v in items:
+                        cv = _clean_text_or_none(str(v or ""), doc_id=doc_id)
+                        if cv and cv not in cleaned_vals:
+                            cleaned_vals.append(cv)
+                    if cleaned_vals:
+                        out_map[clean_lbl] = cleaned_vals
+                return out_map
+
+            def _attach_opennyai(jrow: dict[str, Any]) -> None:
+                cid = str(jrow.get("case_id") or "")
+                cand_keys: list[str] = []
+                for cit_field in ("scc_citation", "neutral_citation", "air_citation", "scr_citation"):
+                    cit_val = jrow.get(cit_field)
+                    if cit_val:
+                        cand_keys.append(normalize_case_match_key(citation=str(cit_val)))
+                title_val = jrow.get("title")
+                if title_val:
+                    if jrow.get("year") is not None:
+                        cand_keys.append(normalize_case_match_key(title=str(title_val), year=jrow.get("year")))
+                    cand_keys.append(normalize_case_match_key(title=str(title_val)))
+                matched_enrich: dict[str, Any] | None = None
+                for ck in cand_keys:
+                    if ck in enrich_map:
+                        matched_enrich = enrich_map[ck]
+                        break
+                if matched_enrich is None:
+                    return
+                ner_clean = _sanitize_label_map(matched_enrich.get("ner_entities"), doc_id=cid)
+                roles_clean = _sanitize_label_map(matched_enrich.get("rhetorical_roles"), doc_id=cid)
+                if ner_clean:
+                    jrow["ner_entities"] = ner_clean
+                if roles_clean:
+                    jrow["rhetorical_roles"] = roles_clean
+                if matched_enrich.get("outcome"):
+                    clean_outcome = _clean_text_or_none(str(matched_enrich["outcome"]), doc_id=cid)
+                    if clean_outcome:
+                        jrow["opennyai_outcome"] = clean_outcome
+                        if not jrow.get("disposal_nature"):
+                            jrow["disposal_nature"] = clean_outcome
+
+            for jrow in sc_by_id.values():
+                _attach_opennyai(jrow)
+            for jrow in hc_web_rows:
+                _attach_opennyai(jrow)
 
     # 4. Load Research Packs (DDL 81M & ILDC) when commercial_safe_only is False
     ddl_district_rows: list[dict[str, Any]] = []

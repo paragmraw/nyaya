@@ -1885,6 +1885,12 @@ class SqliteStore:
             is not None
         )
         cause_lists_count = _cnt("SELECT count(*) FROM cause_lists") if has_cause_lists else 0
+        has_data_status = "data_status" in self._table_columns(con, "courts")
+        populated_tribunals = (
+            _cnt("SELECT count(DISTINCT court_code) FROM courts WHERE tier='tribunal' AND data_status='populated'")
+            if has_data_status
+            else _cnt(f"SELECT count(DISTINCT court_code) FROM judgments_meta WHERE tier='tribunal'{cs_filter}")
+        )
 
         counts = CorpusCounts(
             legislation_jurisdictions=_cnt(f"SELECT count(DISTINCT jurisdiction) FROM acts WHERE 1=1{cs_filter}"),
@@ -1892,6 +1898,7 @@ class SqliteStore:
             state_acts=_cnt(f"SELECT count(*) FROM acts WHERE category='state_act'{cs_filter}"),
             regulators=_cnt(f"SELECT count(*) FROM acts WHERE category='regulator'{cs_filter}"),
             tribunals=_cnt("SELECT count(DISTINCT court_code) FROM courts WHERE tier='tribunal'"),
+            populated_tribunals=populated_tribunals,
             provisions=_cnt(f"SELECT count(*) FROM provisions WHERE kind IN ('section','order_rule','preamble','regulation','circular','rule'){cs_filter}"),
             articles=_cnt(f"SELECT count(*) FROM provisions WHERE kind='article'{cs_filter}"),
             schedules=_cnt(f"SELECT count(*) FROM provisions WHERE kind='schedule'{cs_filter}"),

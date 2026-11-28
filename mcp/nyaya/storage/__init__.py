@@ -311,16 +311,20 @@ def enrich_corpus_status(
             datasets = getattr(manifest, "datasets", None) if manifest is not None else None
             if isinstance(datasets, dict):
                 trib_ds = datasets.get("tribunal")
-                if trib_ds is not None and (not cs_only or getattr(trib_ds, "commercial_safe", True)):
-                    pop_trib = len(
-                        {
-                            p.forum_code
-                            for p in getattr(trib_ds, "partitions", [])
-                            if getattr(p, "rows", 0) > 0 and getattr(p, "forum_code", None)
-                        }
-                    )
-                    if pop_trib > int(getattr(resp.counts, "populated_tribunals", 0)):
-                        resp.counts.populated_tribunals = pop_trib
+                if trib_ds is not None:
+                    trib_parts = getattr(trib_ds, "partitions", [])
+                    has_forum_parts = any(getattr(p, "forum_code", None) for p in trib_parts)
+                    if cs_only and not getattr(trib_ds, "commercial_safe", True):
+                        if has_forum_parts:
+                            resp.counts.populated_tribunals = 0
+                    elif has_forum_parts:
+                        resp.counts.populated_tribunals = len(
+                            {
+                                p.forum_code
+                                for p in trib_parts
+                                if getattr(p, "rows", 0) > 0 and getattr(p, "forum_code", None)
+                            }
+                        )
             gen_at = getattr(manifest, "generated_at", None) if manifest is not None else None
             if gen_at:
                 m_date = Date.fromisoformat(str(gen_at)[:10])

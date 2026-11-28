@@ -60,8 +60,8 @@ def test_settings_zero_env_vars_succeeds(monkeypatch: pytest.MonkeyPatch) -> Non
     assert isinstance(s.cache_dir, Path)
     assert not hasattr(s, "database_url")
     assert not hasattr(s, "nvidia_api_key")
-    assert s.enable_ocr is False
-    assert s.hybrid_search is False
+    assert s.enable_ocr is True
+    assert s.hybrid_search is True
     assert s.embedding_endpoint is None
     assert s.embedding_model is None
     assert s.live_docket_api_url is None
@@ -229,3 +229,19 @@ def test_pillar_settings_env_and_redaction(monkeypatch: pytest.MonkeyPatch) -> N
     assert d["live_docket_api_url"] == "https://docket.example.com/api"
     assert d["live_docket_api_key"] == "***"
     assert "secret-docket-token" not in str(d)
+
+
+@pytest.mark.parametrize("falsy_val", ["false", "0", "no", "off", " FALSE "])
+def test_enable_ocr_and_hybrid_search_explicit_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+    falsy_val: str,
+) -> None:
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("NYAYA_ENABLE_OCR", falsy_val)
+    monkeypatch.setenv("NYAYA_HYBRID_SEARCH", falsy_val)
+    s = config.get_settings()
+    assert s.enable_ocr is False
+    assert s.hybrid_search is False
+    d = s.as_dict()
+    assert d["enable_ocr"] is False
+    assert d["hybrid_search"] is False

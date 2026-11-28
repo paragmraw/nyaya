@@ -61,7 +61,8 @@ def test_real_checked_in_sources_lockfile_is_valid() -> None:
 
     assert "ildc" in by_id
     ildc = by_id["ildc"]
-    assert ildc.license_spdx == "CC-BY-NC-4.0"
+    assert ildc.uri == "https://huggingface.co/datasets/Exploration-Lab/IL-TUR"
+    assert ildc.license_spdx == "CC-BY-NC-SA-4.0"
     assert ildc.commercial_safe is False
     assert ildc.terms_status == "non_commercial_only"
 

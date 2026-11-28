@@ -20,6 +20,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..retrieval.hybrid import (
+    DEFAULT_FASTEMBED_MODEL,
+    EmbeddingProvider,
+    FastEmbedEmbeddingProvider,
+    HashedNgramEmbeddingProvider,
+)
 from .builders.citation_graph import (
     _load_sqlite_corpus_inputs,
     _merge_edges_into_sqlite,
@@ -37,6 +43,7 @@ from .fetchers.http import ChecksumMismatchError, SafeHttpFetcher, SecurityError
 from .fetchers.official_statutes import OFFICIAL_SOURCE_IDS, OfficialStatutesFetcher
 from .fetchers.research_packs import RESEARCH_SOURCE_IDS, ResearchPacksFetcher
 from .fetchers.s3_dattam import DattamS3Fetcher
+from .fetchers.tribunal_backfill import TribunalBackfillFetcher
 from .fetchers.vaquill import VaquillFetcher
 from .gate import run_quality_gate
 from .loader import load_staged_ingest_bundle
@@ -122,12 +129,29 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # 4. build-lance / build-lance-fts
     for cmd_name in ("build-lance", "build-lance-fts"):
-        p_lance = sub.add_parser(cmd_name, help="Build 3 LanceDB native Rust BM25 FTS tables.")
+        p_lance = sub.add_parser(cmd_name, help="Build 6 LanceDB native Rust BM25 FTS tables (+ optional vectors).")
         p_lance.add_argument("--work-dir", type=Path, default=Path("build/work"))
         p_lance.add_argument("--out", type=Path, default=Path("build/lancedb"))
         p_lance.add_argument("--hot-hc-limit", type=int, default=200_000)
+        p_lance.add_argument("--with-embeddings", action="store_true")
+        p_lance.add_argument("--embedding-model", default=None)
         p_lance.add_argument("--commercial-safe-only", action="store_true")
         p_lance.add_argument("--fixture", action="store_true")
+
+    # 4b. build-embeddings
+    p_emb = sub.add_parser(
+        "build-embeddings",
+        help="Build or backfill float16/float32 dense embeddings on LanceDB tables.",
+    )
+    p_emb.add_argument("--work-dir", type=Path, default=Path("build/work"))
+    p_emb.add_argument("--out", "--lancedb", dest="out", type=Path, default=Path("build/lancedb"))
+    p_emb.add_argument("--hot-hc-limit", type=int, default=200_000)
+    p_emb.add_argument("--embedding-model", default=None)
+    p_emb.add_argument("--vector-dtype", choices=["float16", "float32"], default="float16")
+    p_emb.add_argument("--batch-size", type=int, default=256)
+    p_emb.add_argument("--tables", default=None, help="Optional comma-separated LanceDB table names.")
+    p_emb.add_argument("--commercial-safe-only", action="store_true")
+    p_emb.add_argument("--fixture", action="store_true")
 
     # 5. build-parquet / compact-parquet
     for cmd_name in ("build-parquet", "compact-parquet"):
@@ -470,7 +494,7 @@ def _cmd_sync(
             )
 
         for sid in RESEARCH_SOURCE_IDS:
-            if sid == "ddl_81m":
+            if sid in ("ddl_81m", "ildc"):
                 continue
             if sid in selected_ids:
                 _sync_auxiliary_source(
@@ -481,6 +505,54 @@ def _cmd_sync(
                     fixture=fixture,
                     bulk_sync=bulk_sync,
                 )
+
+        backfill_fetcher = TribunalBackfillFetcher(
+            transport=getattr(http_fetcher, "_transport", None) if http_fetcher is not None else None
+        )
+
+        if "nclat_orders" in selected_ids:
+            _run_auxiliary_sync(
+                "nclat_orders",
+                lambda: backfill_fetcher.sync_nclat_orders(
+                    work_dir,
+                    dry_run=dry_run,
+                    fixture=fixture,
+                ),
+                bulk_sync=bulk_sync,
+            )
+
+        if "overthelex_decisions" in selected_ids:
+            _run_auxiliary_sync(
+                "overthelex_decisions",
+                lambda: backfill_fetcher.sync_overthelex_decisions(
+                    work_dir,
+                    dry_run=dry_run,
+                    fixture=fixture,
+                ),
+                bulk_sync=bulk_sync,
+            )
+
+        if "ildc" in selected_ids and not commercial_safe_only:
+            _run_auxiliary_sync(
+                "ildc",
+                lambda: backfill_fetcher.sync_iltur_and_nyayaanumana(
+                    work_dir,
+                    dry_run=dry_run,
+                    fixture=fixture,
+                ),
+                bulk_sync=bulk_sync,
+            )
+
+        if "opennyai_legal_nlp" in selected_ids:
+            _run_auxiliary_sync(
+                "opennyai_legal_nlp",
+                lambda: backfill_fetcher.sync_opennyai_enrichment(
+                    work_dir,
+                    dry_run=dry_run,
+                    fixture=fixture,
+                ),
+                bulk_sync=bulk_sync,
+            )
 
         if "ddl_81m" in selected_ids:
             _run_auxiliary_sync(
@@ -619,12 +691,108 @@ def main(argv: Sequence[str] | None = None) -> int:
                 include_ddl=False,
             )
         )
+        with_embeddings = bool(args.with_embeddings) or bool(args.embedding_model)
+        eff_embedder: EmbeddingProvider | None = None
+        if with_embeddings:
+            fe = FastEmbedEmbeddingProvider(
+                model_name=str(args.embedding_model or DEFAULT_FASTEMBED_MODEL),
+            )
+            eff_embedder = fe if fe.is_available() else HashedNgramEmbeddingProvider()
         build_lance_fts_tables(
             args.out,
             input_data=bundle,
             commercial_safe_only=bool(args.commercial_safe_only),
             hot_hc_limit=int(args.hot_hc_limit),
+            embedding_provider=eff_embedder,
+            compute_embeddings=with_embeddings,
+            vector_dtype="float16",
         )
+        return 0
+
+    if cmd == "build-embeddings":
+        import lancedb
+        import pyarrow as pa
+
+        fe = FastEmbedEmbeddingProvider(
+            model_name=str(args.embedding_model or DEFAULT_FASTEMBED_MODEL),
+        )
+        embedder: EmbeddingProvider = fe if fe.is_available() else HashedNgramEmbeddingProvider()
+        out_dir = Path(args.out)
+        existing_tables: list[str] = []
+        if not args.fixture and out_dir.is_dir():
+            db = lancedb.connect(str(out_dir))
+            if hasattr(db, "list_tables"):
+                tbl_listing = db.list_tables()
+                existing_tables = list(getattr(tbl_listing, "tables", tbl_listing))
+            else:
+                existing_tables = list(db.table_names())
+        else:
+            db = None
+
+        if existing_tables and db is not None:
+            requested = (
+                [t.strip() for t in str(args.tables).split(",") if t.strip()]
+                if args.tables
+                else existing_tables
+            )
+            batch_sz = max(1, int(args.batch_size))
+            arrow_dtype = pa.float16() if args.vector_dtype == "float16" else pa.float32()
+            summary_counts: dict[str, int] = {}
+            for tbl_name in requested:
+                if tbl_name not in existing_tables:
+                    continue
+                tbl = db.open_table(tbl_name)
+                rows = tbl.to_arrow().to_pylist()
+                base_fields = [f for f in tbl.schema if f.name != "vector"]
+                vec_schema = pa.schema([*base_fields, pa.field("vector", pa.list_(arrow_dtype, embedder.dim))])
+                if not rows:
+                    db.create_table(
+                        tbl_name,
+                        data=pa.Table.from_pylist([], schema=vec_schema),
+                        mode="overwrite",
+                    )
+                    summary_counts[tbl_name] = 0
+                    continue
+                new_tbl = None
+                for start in range(0, len(rows), batch_sz):
+                    chunk = rows[start : start + batch_sz]
+                    texts = [
+                        (f"{str(r.get('title') or '').strip()}\n{str(r.get('text') or '').strip()}").strip()
+                        for r in chunk
+                    ]
+                    vecs = embedder.embed(texts)
+                    for rec, vec in zip(chunk, vecs, strict=True):
+                        rec["vector"] = [float(x) for x in vec]
+                    pa_chunk = pa.Table.from_pylist(chunk, schema=vec_schema)
+                    if new_tbl is None:
+                        new_tbl = db.create_table(tbl_name, data=pa_chunk, mode="overwrite")
+                    else:
+                        new_tbl.add(pa_chunk)
+                if new_tbl is not None:
+                    new_tbl.create_fts_index("text", replace=True, with_position=True)
+                summary_counts[tbl_name] = len(rows)
+            print(json.dumps(summary_counts, indent=2))
+            return 0
+
+        bundle = (
+            create_mini_ingest_input()
+            if args.fixture
+            else load_staged_ingest_bundle(
+                args.work_dir,
+                commercial_safe_only=bool(args.commercial_safe_only),
+                include_ddl=False,
+            )
+        )
+        counts = build_lance_fts_tables(
+            out_dir,
+            input_data=bundle,
+            commercial_safe_only=bool(args.commercial_safe_only),
+            hot_hc_limit=int(args.hot_hc_limit),
+            embedding_provider=embedder,
+            compute_embeddings=True,
+            vector_dtype=args.vector_dtype,
+        )
+        print(json.dumps(counts, indent=2))
         return 0
 
     if cmd in ("build-parquet", "compact-parquet"):

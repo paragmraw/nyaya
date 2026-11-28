@@ -32,10 +32,22 @@ RATE_BODY_MAX_BYTES = 1_048_576
 
 DOTENV_ENV_VAR = "NYAYA_DOTENV"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 
 
 def _is_truthy(val: str | None) -> bool:
     return (val or "").strip().lower() in _TRUTHY
+
+
+def _is_truthy_default(val: str | None, *, default: bool = False) -> bool:
+    if val is None or not val.strip():
+        return default
+    cleaned = val.strip().lower()
+    if cleaned in _TRUTHY:
+        return True
+    if cleaned in _FALSY:
+        return False
+    return default
 
 
 def _default_data_dir() -> Path:
@@ -102,8 +114,8 @@ class Settings:
     port: int
     redis_url: str | None
     trusted_proxy_hops: int
-    enable_ocr: bool = False
-    hybrid_search: bool = False
+    enable_ocr: bool = True
+    hybrid_search: bool = True
     embedding_endpoint: str | None = None
     embedding_model: str | None = None
     live_docket_api_url: str | None = None
@@ -197,8 +209,8 @@ def get_settings() -> Settings:
         port=port,
         redis_url=os.environ.get("REDIS_URL", REDIS_URL) or None,
         trusted_proxy_hops=trusted_proxy_hops,
-        enable_ocr=_is_truthy(os.environ.get("NYAYA_ENABLE_OCR")),
-        hybrid_search=_is_truthy(os.environ.get("NYAYA_HYBRID_SEARCH")),
+        enable_ocr=_is_truthy_default(os.environ.get("NYAYA_ENABLE_OCR"), default=True),
+        hybrid_search=_is_truthy_default(os.environ.get("NYAYA_HYBRID_SEARCH"), default=True),
         embedding_endpoint=(os.environ.get("NYAYA_EMBEDDING_ENDPOINT") or "").strip() or None,
         embedding_model=(os.environ.get("NYAYA_EMBEDDING_MODEL") or "").strip() or None,
         live_docket_api_url=(

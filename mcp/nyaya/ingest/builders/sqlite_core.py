@@ -1691,17 +1691,18 @@ def build_sqlite_core(
             seat_city = c.get("seat_city")
             juris = c.get("hc_jurisdiction") or []
             juris_csv = ",".join(str(x) for x in juris) if isinstance(juris, list) else str(juris)
-            court_tuples.append((c_code, c_name, c_tier, b_code, b_name, state_ut, seat_city, juris_csv))
+            d_status = str(c.get("data_status") or "populated")
+            court_tuples.append((c_code, c_name, c_tier, b_code, b_name, state_ut, seat_city, juris_csv, d_status))
             dattam_code = c.get("dattam_code")
             if dattam_code and str(dattam_code) != c_code:
                 court_tuples.append(
-                    (str(dattam_code), c_name, c_tier, str(dattam_code), b_name, state_ut, seat_city, juris_csv)
+                    (str(dattam_code), c_name, c_tier, str(dattam_code), b_name, state_ut, seat_city, juris_csv, d_status)
                 )
         _flush_batches(
             con,
             "INSERT OR REPLACE INTO courts "
-            "(court_code, court_name, tier, bench_code, bench_name, state_ut, seat_city, hc_jurisdiction) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "(court_code, court_name, tier, bench_code, bench_name, state_ut, seat_city, hc_jurisdiction, data_status) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             court_tuples,
         )
 
