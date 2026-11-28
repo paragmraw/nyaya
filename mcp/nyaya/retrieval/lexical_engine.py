@@ -27,6 +27,7 @@ from ..models import (
 from ..storage.duckdb_store import DuckDBStore
 from ..storage.lance_store import (
     CAD_DEBATES_TABLE,
+    CORE_PROVISIONS_TABLE,
     HC_HOT_CHUNKS_TABLE,
     SC_CHUNKS_TABLE,
     STATE_ACTS_REGULATORS_TABLE,
@@ -43,7 +44,7 @@ from ..storage.sqlite_store import (
     _multitoken_min_required,
     _token_matches_boundary,
 )
-from .hybrid import HashedNgramEmbeddingProvider, OpenAICompatibleEmbeddingProvider
+from .hybrid import get_default_embedding_provider
 from .query_analyzer import analyze_query
 from .ranking import (
     apply_definition_promotion,
@@ -138,7 +139,7 @@ def decode_cursor(cursor: str | None, default_offset: int = 0) -> int:
 
 
 def _lance_row_to_statute_hit(row: dict[str, Any]) -> StatuteHit:
-    score = float(row.get("_score") or 1.0)
+    score = float(row.get("_score") or row.get("_rrf_score") or 1.0)
     eff_date = str(row.get("effective_date") or "2026-11-22")[:10]
     try:
         as_of = Date.fromisoformat(eff_date)
@@ -377,14 +378,9 @@ class LexicalRetrievalEngine:
             return self.embedder
         lance_ep = getattr(self.lance, "embedding_provider", None) if self.lance is not None else None
         if lance_ep is not None:
+            self.embedder = lance_ep
             return lance_ep
-        if self.settings.embedding_endpoint:
-            self.embedder = OpenAICompatibleEmbeddingProvider(
-                endpoint=self.settings.embedding_endpoint,
-                model=self.settings.embedding_model or "BAAI/bge-m3",
-            )
-        else:
-            self.embedder = HashedNgramEmbeddingProvider()
+        self.embedder = get_default_embedding_provider(self.settings)
         return self.embedder
 
     def _effective_cs(self, commercial_safe_only: bool | None) -> bool:
@@ -475,8 +471,10 @@ class LexicalRetrievalEngine:
                     limit=max(50, offset + limit),
                 )
 
-        # 3. LanceDB State Acts & Regulators (+ optional Constituent Assembly Debates & hybrid RRF)
+        # 3. LanceDB State Acts & Regulators (+ Core Provisions, CAD Debates & hybrid RRF)
         lance_hits: list[StatuteHit] = []
+        core_hybrid_hits: list[StatuteHit] = []
+        hybrid_rrf_doc_ids: set[str] = set()
         hybrid_provider = self._resolve_embedding_provider()
         if self.lance is not None:
             if not cad_only:
@@ -512,9 +510,47 @@ class LexicalRetrievalEngine:
                             commercial_safe_only=cs_only,
                             limit=max(25, offset + limit),
                         )
-                    lance_hits = [_lance_row_to_statute_hit(r) for r in l_rows]
+                    for r in l_rows:
+                        hit = _lance_row_to_statute_hit(r)
+                        if r.get("_rrf_score") is not None:
+                            hybrid_rrf_doc_ids.add(hit.doc_id)
+                        lance_hits.append(hit)
                 except StorageUnavailable:
                     degraded.append("lance_fts")
+
+                include_core_provisions = (
+                    hybrid_provider is not None
+                    and hasattr(self.lance, "hybrid_search")
+                    and (not q.category or q.category in ("central_act", "constitution"))
+                    and (not q.jurisdiction or q.jurisdiction.strip().lower() == "central")
+                )
+                if include_core_provisions:
+                    try:
+                        core_clauses: list[str] = []
+                        if cs_only:
+                            core_clauses.append("commercial_safe = true")
+                        if q.act:
+                            core_clauses.append(f"short_name = {_sql_str(q.act.strip())}")
+                        if q.category:
+                            core_clauses.append(f"category = {_sql_str(q.category.strip())}")
+                        if q.status and q.status != "all":
+                            core_clauses.append(f"status = {_sql_str(q.status.strip())}")
+                        core_rows = self.lance.hybrid_search(
+                            CORE_PROVISIONS_TABLE,
+                            q.query,
+                            filters=core_clauses,
+                            embedding_provider=hybrid_provider,
+                            commercial_safe_only=cs_only,
+                            limit=max(25, offset + limit),
+                        )
+                        for r in core_rows:
+                            hit = _lance_row_to_statute_hit(r)
+                            if r.get("_rrf_score") is not None:
+                                hybrid_rrf_doc_ids.add(hit.doc_id)
+                            core_hybrid_hits.append(hit)
+                    except StorageUnavailable as exc:
+                        if "could not be opened" not in str(exc):
+                            degraded.append("lance_fts")
 
             if include_cad and hasattr(self.lance, "search_cad_debates"):
                 cad_query = expand_cad_article_query(q.query)
@@ -536,12 +572,17 @@ class LexicalRetrievalEngine:
                             commercial_safe_only=cs_only,
                             limit=cad_limit,
                         )
-                    lance_hits.extend(_cad_row_to_statute_hit(r) for r in cad_rows)
+                    for r in cad_rows:
+                        hit = _cad_row_to_statute_hit(r)
+                        if r.get("_rrf_score") is not None:
+                            hybrid_rrf_doc_ids.add(hit.doc_id)
+                        lance_hits.append(hit)
                 except StorageUnavailable as exc:
                     if "could not be opened" not in str(exc):
                         degraded.append("lance_fts")
 
         # Stopword-aware multi-token word-boundary overlap guard to suppress LanceDB OR-noise
+        # (preserve dense-vector RRF semantic matches so concept-only queries survive)
         if lance_hits and q.query_mode != "exact_phrase" and not exact_hits and not q.act and not cad_only:
             _, raw_content_tokens = _extract_fts_tokens(q.query)
             content_tokens = _distinct_lower(raw_content_tokens)
@@ -550,7 +591,8 @@ class LexicalRetrievalEngine:
                 lance_hits = [
                     lh
                     for lh in lance_hits
-                    if sum(
+                    if lh.doc_id in hybrid_rrf_doc_ids
+                    or sum(
                         1
                         for tok in content_tokens
                         if _token_matches_boundary(
@@ -633,12 +675,14 @@ class LexicalRetrievalEngine:
         # 4. Weighted RRF (k=60) + definition promotion + exact-citation top-3 floor
         sql_w = 1.2 if (q.category is None and q.jurisdiction is None) else 1.0
         lance_w = 0.75 if (q.category is None and q.jurisdiction is None) else 0.95
+        core_w = 1.1 if (q.category is None and q.jurisdiction is None) else 1.0
         fused_pairs = reciprocal_rank_fusion(
             [
                 (1.5, exact_hits),
                 (1.15, lance_promoted),
                 (1.1, equiv_hits),
                 (sql_w, sqlite_hits),
+                (core_w, core_hybrid_hits),
                 (lance_w, lance_hits),
             ],
             key_fn=lambda h: h.doc_id,
@@ -748,6 +792,7 @@ class LexicalRetrievalEngine:
         # 3. LanceDB SC, HC & Tribunal full-text BM25 (+ optional hybrid RRF & pari-materia expansion)
         lance_direct: list[JudgmentCard] = []
         lance_equiv: list[JudgmentCard] = []
+        hybrid_rrf_case_ids: set[str] = set()
         hybrid_provider = self._resolve_embedding_provider()
         if self.lance is not None and (q.query or analyzed.exact_statute_refs or analyzed.equivalent_statute_refs):
             base_q = (q.query or "").strip()
@@ -794,6 +839,8 @@ class LexicalRetrievalEngine:
                             limit=30,
                         )
                     for r in sc_rows:
+                        if r.get("_rrf_score") is not None:
+                            hybrid_rrf_case_ids.add(str(r["case_id"]))
                         lance_direct.append(_lance_row_to_judgment_card(r, tier="supreme_court", matched_via="direct"))
                 if base_q and tier in ("all", "high_court"):
                     hc_limit = 150 if (tier == "high_court" and q.court is None) else 30
@@ -834,6 +881,8 @@ class LexicalRetrievalEngine:
                             limit=hc_limit,
                         )
                     for r in hc_rows:
+                        if r.get("_rrf_score") is not None:
+                            hybrid_rrf_case_ids.add(str(r["case_id"]))
                         lance_direct.append(_lance_row_to_judgment_card(r, tier="high_court", matched_via="direct"))
 
                 if base_q and tier in ("all", "tribunal") and hasattr(self.lance, "search_tribunals"):
@@ -870,6 +919,8 @@ class LexicalRetrievalEngine:
                                 limit=25,
                             )
                         for r in trib_rows:
+                            if r.get("_rrf_score") is not None:
+                                hybrid_rrf_case_ids.add(str(r["case_id"]))
                             lance_direct.append(_lance_row_to_judgment_card(r, tier="tribunal", matched_via="direct"))
                     except StorageUnavailable as exc:
                         if "could not be opened" not in str(exc):
@@ -905,6 +956,7 @@ class LexicalRetrievalEngine:
                 degraded.append("lance_fts")
 
         # Multi-token word-boundary precision guard for LanceDB direct judgment hits
+        # (preserve dense-vector RRF semantic matches so concept-only queries survive)
         if lance_direct and q.query and not exact_cards:
             _, raw_j_tokens = _extract_fts_tokens(q.query)
             j_tokens = _distinct_lower(raw_j_tokens)
@@ -913,7 +965,8 @@ class LexicalRetrievalEngine:
                 lance_direct = [
                     card
                     for card in lance_direct
-                    if sum(
+                    if card.case_id in hybrid_rrf_case_ids
+                    or sum(
                         1
                         for tok in j_tokens
                         if _token_matches_boundary(tok, _card_search_haystack(card))

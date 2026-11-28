@@ -5,14 +5,19 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import lancedb
 import pyarrow as pa
 
-from ...retrieval.hybrid import EmbeddingProvider
+from ...retrieval.hybrid import (
+    EmbeddingProvider,
+    FastEmbedEmbeddingProvider,
+    HashedNgramEmbeddingProvider,
+)
 from ...storage.lance_store import (
     CAD_DEBATES_TABLE,
+    CORE_PROVISIONS_TABLE,
     HC_HOT_CHUNKS_TABLE,
     SC_CHUNKS_TABLE,
     STATE_ACTS_REGULATORS_TABLE,
@@ -133,13 +138,21 @@ _CAD_DEBATES_SCHEMA = pa.schema(
 )
 
 
+_CORE_PROVISIONS_SCHEMA = _STATE_ACTS_REGULATORS_SCHEMA
+
+
 def _schema_with_optional_vector(
     base_schema: pa.Schema,
     embedding_provider: EmbeddingProvider | None,
+    *,
+    vector_dtype: Literal["float16", "float32"] = "float16",
 ) -> pa.Schema:
     if embedding_provider is None:
         return base_schema
-    return pa.schema([*base_schema, pa.field("vector", pa.list_(pa.float32(), embedding_provider.dim))])
+    if vector_dtype not in ("float16", "float32"):
+        raise ValueError(f"Unsupported vector_dtype {vector_dtype!r}; expected 'float16' or 'float32'.")
+    arrow_dtype = pa.float16() if vector_dtype == "float16" else pa.float32()
+    return pa.schema([*base_schema, pa.field("vector", pa.list_(arrow_dtype, embedding_provider.dim))])
 
 
 def _attach_embeddings(
@@ -148,7 +161,12 @@ def _attach_embeddings(
 ) -> None:
     if embedding_provider is None or not batch:
         return
-    vecs = embedding_provider.embed([str(rec.get("text") or "") for rec in batch])
+    texts: list[str] = []
+    for rec in batch:
+        title = str(rec.get("title") or "").strip()
+        body = str(rec.get("text") or "").strip()
+        texts.append(f"{title}\n{body}".strip() if title else body)
+    vecs = embedding_provider.embed(texts)
     for rec, vec in zip(batch, vecs, strict=True):
         rec["vector"] = [float(x) for x in vec]
 
@@ -161,8 +179,13 @@ def _write_lance_table_batched(
     *,
     batch_size: int = 10_000,
     embedding_provider: EmbeddingProvider | None = None,
+    vector_dtype: Literal["float16", "float32"] = "float16",
 ) -> int:
-    eff_schema = _schema_with_optional_vector(schema, embedding_provider)
+    eff_schema = _schema_with_optional_vector(
+        schema,
+        embedding_provider,
+        vector_dtype=vector_dtype,
+    )
     tbl: Any = None
     batch: list[dict[str, Any]] = []
     total = 0
@@ -497,6 +520,48 @@ def _iter_cad_records(
             state.mark_doc_indexed(debate_id, norm.text_sha256)
 
 
+def _iter_core_provisions_records(
+    bundle: IngestInputBundle,
+    *,
+    commercial_safe_only: bool,
+) -> Iterator[dict[str, Any]]:
+    for p in bundle.provisions:
+        comm_safe = bool(p.get("commercial_safe", True))
+        if commercial_safe_only and not comm_safe:
+            continue
+        doc_id = str(p["doc_id"])
+        norm = normalize_legal_record(str(p.get("text") or p.get("title") or ""), doc_id=doc_id, metadata=p)
+        if norm.blocked_by_publication_ban or not norm.cleaned_text:
+            continue
+        short_name = str(p.get("short_name") or p.get("act_short") or p.get("act_id") or "")
+        category = str(
+            p.get("category")
+            or ("constitution" if short_name.lower() == "constitution" else "central_act")
+        )
+        yield {
+            "doc_id": doc_id,
+            "act_id": str(p["act_id"]),
+            "short_name": short_name,
+            "jurisdiction": str(p.get("jurisdiction") or "Central"),
+            "category": category,
+            "kind": str(p.get("kind") or "section"),
+            "ref": str(p["ref"]),
+            "title": str(p.get("title") or ""),
+            "status": str(p.get("status") or "in_force"),
+            "effective_date": str(p.get("effective_date") or p.get("commencement_date") or ""),
+            "text": norm.cleaned_text,
+            "commercial_safe": comm_safe,
+            "terms_status": str(p.get("terms_status") or "cleared"),
+            "license_spdx": str(p.get("license_spdx") or "CC-BY-4.0"),
+            "source_id": str(p.get("source_id") or "vaquill_central_legislation"),
+            "source_url": str(
+                p.get("source_url")
+                or "https://oss-data-in.vaquill.ai/v2026.08.1/in_central_legislation.parquet"
+            ),
+            "text_sha256": norm.text_sha256,
+        }
+
+
 def build_lance_fts_tables(
     lance_dir: Path | str,
     *,
@@ -508,14 +573,24 @@ def build_lance_fts_tables(
     tribunal_rows: Iterable[Mapping[str, Any]] | None = None,
     cad_debates: Iterable[Mapping[str, Any]] | None = None,
     embedding_provider: EmbeddingProvider | None = None,
+    compute_embeddings: bool = False,
+    vector_dtype: Literal["float16", "float32"] = "float16",
 ) -> dict[str, int]:
-    """Build the 5 canonical LanceDB tables (SC, HC, State/Regulators, Tribunals, CAD Debates)
-    with native Rust FTS indexes (``with_position=True``) and optional vector embeddings.
+    """Build the 6 canonical LanceDB tables (SC, HC, State/Regulators, Core Provisions, Tribunals,
+    CAD Debates) with native Rust FTS indexes (``with_position=True``) and optional float16/float32 vectors.
     """
+    if vector_dtype not in ("float16", "float32"):
+        raise ValueError(f"Unsupported vector_dtype {vector_dtype!r}; expected 'float16' or 'float32'.")
+
     bundle = input_data or create_mini_ingest_input()
     out_dir = Path(lance_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     db = lancedb.connect(str(out_dir))
+
+    eff_embedder = embedding_provider
+    if eff_embedder is None and compute_embeddings:
+        fe = FastEmbedEmbeddingProvider()
+        eff_embedder = fe if fe.is_available() else HashedNgramEmbeddingProvider()
 
     eff_tribunals = bundle.tribunal_rows if tribunal_rows is None else tribunal_rows
     eff_cad = (
@@ -530,7 +605,8 @@ def build_lance_fts_tables(
         _iter_sc_records(bundle, commercial_safe_only=commercial_safe_only, state=state),
         _SC_CHUNKS_SCHEMA,
         batch_size=batch_size,
-        embedding_provider=embedding_provider,
+        embedding_provider=eff_embedder,
+        vector_dtype=vector_dtype,
     )
     hc_count = _write_lance_table_batched(
         db,
@@ -543,7 +619,8 @@ def build_lance_fts_tables(
         ),
         _HC_HOT_CHUNKS_SCHEMA,
         batch_size=batch_size,
-        embedding_provider=embedding_provider,
+        embedding_provider=eff_embedder,
+        vector_dtype=vector_dtype,
     )
     sr_count = _write_lance_table_batched(
         db,
@@ -551,7 +628,17 @@ def build_lance_fts_tables(
         _iter_state_reg_records(bundle, commercial_safe_only=commercial_safe_only),
         _STATE_ACTS_REGULATORS_SCHEMA,
         batch_size=batch_size,
-        embedding_provider=embedding_provider,
+        embedding_provider=eff_embedder,
+        vector_dtype=vector_dtype,
+    )
+    core_count = _write_lance_table_batched(
+        db,
+        CORE_PROVISIONS_TABLE,
+        _iter_core_provisions_records(bundle, commercial_safe_only=commercial_safe_only),
+        _CORE_PROVISIONS_SCHEMA,
+        batch_size=batch_size,
+        embedding_provider=eff_embedder,
+        vector_dtype=vector_dtype,
     )
     trib_count = _write_lance_table_batched(
         db,
@@ -563,7 +650,8 @@ def build_lance_fts_tables(
         ),
         _TRIBUNAL_CHUNKS_SCHEMA,
         batch_size=batch_size,
-        embedding_provider=embedding_provider,
+        embedding_provider=eff_embedder,
+        vector_dtype=vector_dtype,
     )
     cad_count = _write_lance_table_batched(
         db,
@@ -575,13 +663,15 @@ def build_lance_fts_tables(
         ),
         _CAD_DEBATES_SCHEMA,
         batch_size=batch_size,
-        embedding_provider=embedding_provider,
+        embedding_provider=eff_embedder,
+        vector_dtype=vector_dtype,
     )
 
     return {
         SC_CHUNKS_TABLE: sc_count,
         HC_HOT_CHUNKS_TABLE: hc_count,
         STATE_ACTS_REGULATORS_TABLE: sr_count,
+        CORE_PROVISIONS_TABLE: core_count,
         TRIBUNAL_CHUNKS_TABLE: trib_count,
         CAD_DEBATES_TABLE: cad_count,
     }

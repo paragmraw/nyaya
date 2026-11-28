@@ -5,12 +5,25 @@ HTTP embeddings, and lexical + vector Reciprocal Rank Fusion (RRF).
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
+import os
 import re
+import tempfile
+import threading
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_FASTEMBED_MODEL = "BAAI/bge-small-en-v1.5"
+DEFAULT_FASTEMBED_DIM = 384
+
+_FASTEMBED_LOCK = threading.Lock()
+_FASTEMBED_SINGLETONS: dict[tuple[str, str | None], Any] = {}
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -176,6 +189,145 @@ class OpenAICompatibleEmbeddingProvider:
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
+
+
+def _normalize_vector(vec: Sequence[float]) -> list[float]:
+    norm = math.sqrt(sum(float(x) * float(x) for x in vec))
+    if norm == 0.0:
+        return [0.0] * len(vec)
+    return [float(x) / norm for x in vec]
+
+
+class FastEmbedEmbeddingProvider:
+    """Lazy-loading, thread-safe ONNX embedding provider backed by ``fastembed``."""
+
+    def __init__(
+        self,
+        model_name: str = DEFAULT_FASTEMBED_MODEL,
+        cache_dir: Path | str | None = None,
+        dim: int = DEFAULT_FASTEMBED_DIM,
+        *,
+        offline_only: bool = False,
+    ) -> None:
+        clean_model = (model_name or DEFAULT_FASTEMBED_MODEL).strip()
+        if not clean_model:
+            raise ValueError("FastEmbed model_name must be non-empty.")
+        self.model_name = clean_model
+        raw_cache = cache_dir if cache_dir is not None else os.environ.get("FASTEMBED_CACHE_PATH")
+        self.cache_dir: Path | None = Path(raw_cache) if raw_cache else None
+        self.dim = int(dim)
+        self.offline_only = bool(offline_only)
+
+    def _cache_roots(self) -> list[Path]:
+        if self.cache_dir is not None:
+            return [self.cache_dir]
+        env_path = os.environ.get("FASTEMBED_CACHE_PATH")
+        if env_path:
+            return [Path(env_path)]
+        return [Path(tempfile.gettempdir()) / "fastembed_cache"]
+
+    def _has_cached_model(self) -> bool:
+        model_leaf = self.model_name.split("/")[-1].lower()
+        for root in self._cache_roots():
+            if not root.is_dir():
+                continue
+            for path in root.rglob("*.onnx"):
+                if model_leaf in str(path).lower():
+                    return True
+        return False
+
+    def _get_model(self) -> Any:
+        cache_key = (self.model_name, str(self.cache_dir) if self.cache_dir is not None else None)
+        with _FASTEMBED_LOCK:
+            cached = _FASTEMBED_SINGLETONS.get(cache_key)
+            if cached is not None:
+                return cached
+            try:
+                from fastembed import TextEmbedding
+            except Exception:
+                return None
+
+            if self.offline_only and not self._has_cached_model():
+                return None
+
+            kwargs: dict[str, Any] = {"model_name": self.model_name}
+            if self.cache_dir is not None:
+                kwargs["cache_dir"] = str(self.cache_dir)
+            try:
+                model = TextEmbedding(**kwargs)
+            except Exception:
+                logger.warning("Failed to initialize FastEmbed model %s", self.model_name, exc_info=True)
+                return None
+            _FASTEMBED_SINGLETONS[cache_key] = model
+            return model
+
+    def is_available(self) -> bool:
+        """Return True if ``fastembed`` is importable and the model can be loaded."""
+        return self._get_model() is not None
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        items = [str(t or "") for t in texts]
+        if not items:
+            return []
+        model = self._get_model()
+        if model is None:
+            raise RuntimeError(f"FastEmbed model {self.model_name!r} is unavailable.")
+
+        non_empty_indices = [idx for idx, item in enumerate(items) if item.strip()]
+        out: list[list[float]] = [[0.0] * self.dim for _ in items]
+        if not non_empty_indices:
+            return out
+
+        non_empty_texts = [items[idx] for idx in non_empty_indices]
+        raw_vecs = list(model.embed(non_empty_texts))
+        for idx, raw_vec in zip(non_empty_indices, raw_vecs, strict=True):
+            normed = _normalize_vector([float(x) for x in raw_vec])
+            if normed:
+                self.dim = len(normed)
+            out[idx] = normed
+        if any(len(v) != self.dim for v in out):
+            out = [v if len(v) == self.dim else [0.0] * self.dim for v in out]
+        return out
+
+    def embed_query(self, text: str) -> list[float]:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return [0.0] * self.dim
+        model = self._get_model()
+        if model is None:
+            raise RuntimeError(f"FastEmbed model {self.model_name!r} is unavailable.")
+        if hasattr(model, "query_embed"):
+            raw_vecs = list(model.query_embed(cleaned))
+        else:
+            raw_vecs = list(model.embed([cleaned]))
+        if not raw_vecs:
+            return [0.0] * self.dim
+        normed = _normalize_vector([float(x) for x in raw_vecs[0]])
+        if normed:
+            self.dim = len(normed)
+        return normed
+
+
+def get_default_embedding_provider(settings: Any) -> EmbeddingProvider:
+    """Resolve the default embedding provider from runtime settings with clean fallback."""
+    endpoint = getattr(settings, "embedding_endpoint", None)
+    if endpoint:
+        return OpenAICompatibleEmbeddingProvider(
+            endpoint=str(endpoint),
+            model=str(getattr(settings, "embedding_model", None) or "BAAI/bge-m3"),
+        )
+
+    model_name = str(getattr(settings, "embedding_model", None) or DEFAULT_FASTEMBED_MODEL)
+    offline_only = bool(getattr(settings, "offline_only", False))
+    env_cache = os.environ.get("FASTEMBED_CACHE_PATH")
+    provider = FastEmbedEmbeddingProvider(
+        model_name=model_name,
+        cache_dir=env_cache if env_cache else None,
+        offline_only=offline_only,
+    )
+    if provider.is_available():
+        return provider
+    return HashedNgramEmbeddingProvider()
 
 
 def fuse_lexical_and_vector_rrf(

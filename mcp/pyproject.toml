@@ -23,6 +23,7 @@ dependencies = [
     "pypdfium2>=4.30,<6",
     "zstandard>=0.23,<1",
     "pyyaml>=6.0,<7",
+    "fastembed>=0.6,<1",
 ]
 
 [project.optional-dependencies]
@@ -102,6 +103,7 @@ omit = ["*/tests/*"]
 constraint-dependencies = [
     "authlib>=1.9.1",
     "certifi>=2026.10.18",
+    "charset-normalizer==3.5.2",
     "dnspython>=2.9.2",
     "fastmcp>=3.4.10,<4",
     "joserfc>=1.7.6",

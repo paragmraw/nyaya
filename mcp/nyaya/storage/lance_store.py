@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 SC_CHUNKS_TABLE = "sc_chunks"
 HC_HOT_CHUNKS_TABLE = "hc_hot_chunks"
 STATE_ACTS_REGULATORS_TABLE = "state_acts_regulators"
+CORE_PROVISIONS_TABLE = "core_provisions"
 TRIBUNAL_CHUNKS_TABLE = "tribunal_chunks"
 CAD_DEBATES_TABLE = "cad_debates"
 
@@ -213,6 +214,31 @@ class LanceStore:
             clauses.append(f"status = {_sql_str(status.strip())}")
         return self._fts_query(STATE_ACTS_REGULATORS_TABLE, query, filters=clauses, limit=limit)
 
+    def search_core_provisions(
+        self,
+        query: str,
+        *,
+        act: str | None = None,
+        jurisdiction: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        commercial_safe_only: bool | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        if self._effective_cs(commercial_safe_only):
+            clauses.append("commercial_safe = true")
+        if act:
+            clauses.append(f"short_name = {_sql_str(act.strip())}")
+        norm_juris = normalize_jurisdiction(jurisdiction)
+        if norm_juris:
+            clauses.append(f"jurisdiction = {_sql_str(norm_juris)}")
+        if category:
+            clauses.append(f"category = {_sql_str(category.strip())}")
+        if status and status != "all":
+            clauses.append(f"status = {_sql_str(status.strip())}")
+        return self._fts_query(CORE_PROVISIONS_TABLE, query, filters=clauses, limit=limit)
+
     def search_tribunals(
         self,
         query: str,
@@ -321,7 +347,11 @@ class LanceStore:
 
         from ..retrieval.hybrid import fuse_lexical_and_vector_rrf
 
-        id_key = "doc_id" if table_name == STATE_ACTS_REGULATORS_TABLE else "chunk_id"
+        id_key = (
+            "doc_id"
+            if table_name in (STATE_ACTS_REGULATORS_TABLE, CORE_PROVISIONS_TABLE)
+            else "chunk_id"
+        )
         return fuse_lexical_and_vector_rrf(
             lex_hits,
             vec_hits,

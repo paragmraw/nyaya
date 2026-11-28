@@ -73,20 +73,9 @@ def _build_lance(settings: Settings) -> LanceStore:
     bucket_uri = f"s3://{settings.bucket_name}/lancedb" if settings.has_bucket_config else None
     storage_opts = build_lance_storage_options(settings)
     if settings.hybrid_search:
-        from ..retrieval.hybrid import (
-            EmbeddingProvider,
-            HashedNgramEmbeddingProvider,
-            OpenAICompatibleEmbeddingProvider,
-        )
+        from ..retrieval.hybrid import EmbeddingProvider, get_default_embedding_provider
 
-        embedder: EmbeddingProvider | None = None
-        if settings.embedding_endpoint:
-            embedder = OpenAICompatibleEmbeddingProvider(
-                endpoint=settings.embedding_endpoint,
-                model=settings.embedding_model or "BAAI/bge-m3",
-            )
-        else:
-            embedder = HashedNgramEmbeddingProvider()
+        embedder: EmbeddingProvider | None = get_default_embedding_provider(settings)
     else:
         embedder = None
     return LanceStore(

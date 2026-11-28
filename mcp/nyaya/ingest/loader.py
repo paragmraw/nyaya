@@ -547,6 +547,36 @@ _CANONICAL_LANDMARKS: tuple[dict[str, Any], ...] = (
             "maximizing asset value and revival of the corporate debtor."
         ),
     },
+    {
+        "match_cnr": None,
+        "match_insc": "2018 INSC 215",
+        "match_title": "common cause",
+        "case_id": "sc:2018:common-cause",
+        "neutral_citation": "2018 INSC 215",
+        "air_citation": None,
+        "scc_citation": "(2018) 5 SCC 1",
+        "scr_citation": None,
+        "title": "Common Cause (A Regd. Society) v. Union of India",
+        "petitioner": "Common Cause (A Regd. Society)",
+        "respondent": "Union of India",
+        "decision_date": "2018-03-09",
+        "year": 2018,
+        "judge_coram": "Dipak Misra; A.K. Sikri; A.M. Khanwilkar; D.Y. Chandrachud; Ashok Bhushan",
+        "author_judge": "Dipak Misra",
+        "bench_strength": 5,
+        "disposal_nature": "Allowed",
+        "case_type": "Writ Petition (Civil)",
+        "acts_cited": ["Constitution"],
+        "pdf_s3_key": None,
+        "cited_by_count": 410,
+        "doctrine_summary": (
+            "5-Judge Constitution Bench recognized the right to die with dignity as an intrinsic "
+            "facet of the fundamental right to life and personal liberty under Article 21 of the "
+            "Constitution, legalized passive euthanasia (withdrawal of artificial life-sustaining "
+            "medical treatment for terminally ill patients or those in a persistent vegetative "
+            "state), and laid down safeguards and guidelines for Advance Medical Directives (living wills)."
+        ),
+    },
 )
 
 
