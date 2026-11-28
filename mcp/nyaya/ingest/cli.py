@@ -9,18 +9,30 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 import sys
-from collections.abc import Sequence
+import zipfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
+from .builders.citation_graph import (
+    _load_sqlite_corpus_inputs,
+    _merge_edges_into_sqlite,
+    _write_edges_parquet,
+    extract_sc_s3_pdf_citations,
+    load_lecnet_edges,
+)
 from .builders.lance_fts import build_lance_fts_tables
 from .builders.parquet_compact import build_compacted_parquets
 from .builders.sqlite_core import build_sqlite_core, create_mini_ingest_input
 from .extract.pdf import extract_pdf_file
+from .fetchers.cad_official import CadOfficialFetcher
+from .fetchers.cause_lists import CauseListPortalFetcher, publish_cause_lists_to_bucket
 from .fetchers.http import ChecksumMismatchError, SafeHttpFetcher, SecurityError
 from .fetchers.official_statutes import OFFICIAL_SOURCE_IDS, OfficialStatutesFetcher
 from .fetchers.research_packs import RESEARCH_SOURCE_IDS, ResearchPacksFetcher
@@ -162,6 +174,31 @@ def _build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--fixture", "--fixture-mode", dest="fixture", action="store_true")
     p_all.add_argument("--dry-run", action="store_true")
 
+    # 9. build-citations
+    p_cit = sub.add_parser(
+        "build-citations",
+        help="Extract SC S3 PDF citations and/or merge Zenodo LeCNet citation edges.",
+    )
+    p_cit.add_argument("--sqlite", type=Path, default=Path("build/nyaya-core.sqlite"))
+    p_cit.add_argument("--work-dir", type=Path, default=Path("build/work"))
+    p_cit.add_argument("--out", type=Path, default=None)
+    p_cit.add_argument("--max-workers", type=int, default=8)
+    p_cit.add_argument("--limit", type=int, default=None)
+    p_cit.add_argument("--skip-lecnet", action="store_true")
+    p_cit.add_argument("--skip-s3", action="store_true")
+    p_cit.add_argument("--fixture", action="store_true")
+
+    # 10. sync-cause-lists
+    p_cl = sub.add_parser(
+        "sync-cause-lists",
+        help="Sync CAPTCHA-free daily cause lists from official portals and optionally publish to bucket.",
+    )
+    p_cl.add_argument("--work-dir", type=Path, default=Path("build/work"))
+    p_cl.add_argument("--out", type=Path, default=None)
+    p_cl.add_argument("--publish-bucket", action="store_true")
+    p_cl.add_argument("--fixture", action="store_true")
+    p_cl.add_argument("--dry-run", action="store_true")
+
     return parser
 
 
@@ -179,22 +216,14 @@ _SAMPLE_FIXTURE_HC_S3_XML = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def _sync_auxiliary_source(
-    fetcher: _SyncSourceFetcher,
+def _run_auxiliary_sync(
     source_id: str,
+    sync_fn: Callable[[], object],
     *,
-    work_dir: Path,
-    dry_run: bool,
-    fixture: bool,
     bulk_sync: bool,
 ) -> None:
     try:
-        fetcher.sync_source(
-            source_id,
-            work_dir=work_dir,
-            dry_run=dry_run,
-            fixture=fixture,
-        )
+        sync_fn()
     except ChecksumMismatchError as exc:
         if not bulk_sync:
             raise
@@ -220,6 +249,89 @@ def _sync_auxiliary_source(
             source_id,
             exc,
         )
+
+
+def _sync_auxiliary_source(
+    fetcher: _SyncSourceFetcher,
+    source_id: str,
+    *,
+    work_dir: Path,
+    dry_run: bool,
+    fixture: bool,
+    bulk_sync: bool,
+) -> None:
+    _run_auxiliary_sync(
+        source_id,
+        lambda: fetcher.sync_source(
+            source_id,
+            work_dir=work_dir,
+            dry_run=dry_run,
+            fixture=fixture,
+        ),
+        bulk_sync=bulk_sync,
+    )
+
+
+def _sync_lecnet_citations(
+    *,
+    http_fetcher: SafeHttpFetcher,
+    uri: str,
+    work_dir: Path,
+    dry_run: bool,
+    fixture: bool,
+) -> None:
+    raw_dir = work_dir / "raw" / "lecnet_citations"
+    if dry_run:
+        return
+    if fixture:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        fixture_edges = [
+            {
+                "from_id": "2017 INSC 801",
+                "to_id": "AIR 1973 SC 1461",
+                "para_ref": "para 142",
+                "quoting_excerpt": "Basic structure doctrine affirmed in Kesavananda Bharati.",
+            },
+            {
+                "from_id": "2015 INSC 254",
+                "to_id": "AIR 1973 SC 1461",
+                "para_ref": "para 15",
+                "quoting_excerpt": "Constitutional speech guarantees anchored in basic structure.",
+            },
+        ]
+        (raw_dir / "lecnet_fixture.json").write_text(
+            json.dumps(fixture_edges, indent=2),
+            encoding="utf-8",
+        )
+        return
+
+    m = re.search(r"zenodo\.org/records/(\d+)", uri)
+    if m is not None:
+        api_url = f"https://zenodo.org/api/records/{m.group(1)}"
+        meta = json.loads(http_fetcher.fetch_bytes(api_url).decode("utf-8"))
+        files = meta.get("files") if isinstance(meta, dict) else None
+        if isinstance(files, list) and files:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            for f_obj in files:
+                if not isinstance(f_obj, dict):
+                    continue
+                fname = Path(str(f_obj.get("key") or f_obj.get("filename") or "")).name
+                raw_links = f_obj.get("links")
+                links: dict[str, Any] = raw_links if isinstance(raw_links, dict) else {}
+                dl_url = str(links.get("self") or links.get("download") or "").strip()
+                if not fname or not dl_url:
+                    continue
+                dest = raw_dir / fname
+                http_fetcher.download_to_file(dl_url, dest)
+                if dest.suffix.lower() == ".zip" and zipfile.is_zipfile(dest):
+                    ResearchPacksFetcher._safe_extract_zip(dest, raw_dir)
+            return
+
+    fname = Path(urlsplit(uri).path).name or "lecnet_citations.json"
+    dest = raw_dir / fname
+    http_fetcher.download_to_file(uri, dest)
+    if dest.suffix.lower() == ".zip" and zipfile.is_zipfile(dest):
+        ResearchPacksFetcher._safe_extract_zip(dest, raw_dir)
 
 
 def _cmd_sync(
@@ -329,6 +441,8 @@ def _cmd_sync(
                 )
 
         for sid in OFFICIAL_SOURCE_IDS:
+            if sid == "cad_debates":
+                continue
             if sid in selected_ids:
                 _sync_auxiliary_source(
                     official_fetcher,
@@ -339,7 +453,25 @@ def _cmd_sync(
                     bulk_sync=bulk_sync,
                 )
 
+        if "cad_debates" in selected_ids:
+            cad_fetcher = (
+                CadOfficialFetcher(http_fetcher=http_fetcher)
+                if http_fetcher is not None
+                else CadOfficialFetcher()
+            )
+            _run_auxiliary_sync(
+                "cad_debates",
+                lambda: cad_fetcher.sync_all_volumes(
+                    work_dir,
+                    fixture=fixture,
+                    dry_run=dry_run,
+                ),
+                bulk_sync=bulk_sync,
+            )
+
         for sid in RESEARCH_SOURCE_IDS:
+            if sid == "ddl_81m":
+                continue
             if sid in selected_ids:
                 _sync_auxiliary_source(
                     research_fetcher,
@@ -349,6 +481,42 @@ def _cmd_sync(
                     fixture=fixture,
                     bulk_sync=bulk_sync,
                 )
+
+        if "ddl_81m" in selected_ids:
+            _run_auxiliary_sync(
+                "ddl_81m",
+                lambda: research_fetcher.sync_ddl_archive(
+                    work_dir=work_dir,
+                    dry_run=dry_run,
+                    fixture=fixture,
+                ),
+                bulk_sync=bulk_sync,
+            )
+
+        if "india_public_courts" in selected_ids:
+            _run_auxiliary_sync(
+                "india_public_courts",
+                lambda: research_fetcher.sync_india_public_courts(
+                    work_dir=work_dir,
+                    dry_run=dry_run,
+                    fixture=fixture,
+                ),
+                bulk_sync=bulk_sync,
+            )
+
+        if "lecnet_citations" in selected_ids:
+            lecnet_uri = lock.get_source("lecnet_citations").uri
+            _run_auxiliary_sync(
+                "lecnet_citations",
+                lambda: _sync_lecnet_citations(
+                    http_fetcher=resolved_http,
+                    uri=lecnet_uri,
+                    work_dir=work_dir,
+                    dry_run=dry_run,
+                    fixture=fixture,
+                ),
+                bulk_sync=bulk_sync,
+            )
     finally:
         state.close()
     return 0
@@ -430,6 +598,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.work_dir,
                 commercial_safe_only=bool(args.commercial_safe_only),
                 include_hc=False,
+                include_ddl=False,
             )
         )
         build_sqlite_core(
@@ -447,6 +616,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else load_staged_ingest_bundle(
                 args.work_dir,
                 commercial_safe_only=bool(args.commercial_safe_only),
+                include_ddl=False,
             )
         )
         build_lance_fts_tables(
@@ -458,12 +628,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if cmd in ("build-parquet", "compact-parquet"):
+        raw_dir = Path(args.work_dir) / "raw"
+        ddl_cand = raw_dir / "ddl_81m"
+        hc_cand = raw_dir / "indian-high-court-judgments"
+        ddl_staged_dir = (
+            ddl_cand
+            if (not args.fixture and not args.commercial_safe_only and ddl_cand.is_dir())
+            else None
+        )
+        hc_staged_dir = hc_cand if (not args.fixture and hc_cand.is_dir()) else None
         bundle = (
             create_mini_ingest_input()
             if args.fixture
             else load_staged_ingest_bundle(
                 args.work_dir,
                 commercial_safe_only=bool(args.commercial_safe_only),
+                include_hc=hc_staged_dir is None,
+                include_ddl=ddl_staged_dir is None,
             )
         )
         out_root = Path(args.out)
@@ -473,7 +654,87 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_root,
             input_data=bundle,
             commercial_safe_only=bool(args.commercial_safe_only),
+            ddl_staged_dir=ddl_staged_dir,
+            hc_staged_dir=hc_staged_dir,
         )
+        return 0
+
+    if cmd == "build-citations":
+        sqlite_path = Path(args.sqlite)
+        work_dir = Path(args.work_dir)
+        summary: dict[str, Any] = {}
+        if not args.skip_s3:
+            summary["s3_extraction"] = extract_sc_s3_pdf_citations(
+                sqlite_path,
+                work_dir,
+                max_workers=int(args.max_workers),
+                limit=args.limit,
+                fixture=bool(args.fixture),
+            )
+        lecnet_dir = work_dir / "raw" / "lecnet_citations"
+        lecnet_edges: list[dict[str, Any]] = []
+        if not args.skip_lecnet and lecnet_dir.is_dir():
+            sc_rows: list[dict[str, Any]] = []
+            if sqlite_path.is_file():
+                all_j, _, _ = _load_sqlite_corpus_inputs(sqlite_path)
+                sc_rows = [j for j in all_j if j.get("tier") == "sc"]
+            lecnet_edges = load_lecnet_edges(lecnet_dir, sc_rows)
+            inserted_lecnet = 0
+            updated_lecnet = 0
+            if lecnet_edges and sqlite_path.is_file():
+                inserted_lecnet, updated_lecnet = _merge_edges_into_sqlite(
+                    sqlite_path,
+                    lecnet_edges,
+                )
+            summary["lecnet"] = {
+                "loaded_edges": len(lecnet_edges),
+                "inserted_edges": inserted_lecnet,
+                "updated_cited_by": updated_lecnet,
+            }
+        if args.out is not None:
+            out_path = Path(args.out)
+            pq_target = out_path if out_path.suffix.lower() == ".parquet" else (out_path / "extracted_edges.parquet")
+            default_pq = work_dir / "citations" / "extracted_edges.parquet"
+            if default_pq.is_file() and not lecnet_edges:
+                pq_target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(default_pq, pq_target)
+            elif lecnet_edges or not default_pq.is_file():
+                combined: list[dict[str, Any]] = []
+                if default_pq.is_file():
+                    import pyarrow.parquet as pq
+
+                    combined.extend(pq.read_table(default_pq).to_pylist())
+                combined.extend(lecnet_edges)
+                _write_edges_parquet(combined, pq_target)
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if cmd == "sync-cause-lists":
+        cl_fetcher = CauseListPortalFetcher()
+        cl_summary = cl_fetcher.sync_all(
+            args.work_dir,
+            fixture=bool(args.fixture),
+            dry_run=bool(args.dry_run),
+        )
+        if args.out is not None and not args.dry_run and cl_summary.output_path.is_file():
+            out_path = Path(args.out)
+            dest = out_path if out_path.suffix.lower() == ".jsonl" else (out_path / "cause_lists.jsonl")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cl_summary.output_path, dest)
+        pub_res = None
+        if args.publish_bucket:
+            pub_res = publish_cause_lists_to_bucket(
+                cl_summary.output_path,
+                dry_run=bool(args.dry_run),
+            )
+        payload = {
+            "total_entries": cl_summary.total_entries,
+            "by_forum": cl_summary.by_forum,
+            "errors": cl_summary.errors,
+            "output_path": str(cl_summary.output_path),
+            "published": pub_res.published if pub_res is not None else False,
+        }
+        print(json.dumps(payload, indent=2))
         return 0
 
     if cmd in ("gate", "verify-gate"):
@@ -518,12 +779,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             fixture=bool(args.fixture),
             dry_run=bool(args.dry_run),
         )
+        raw_dir = Path(args.work_dir) / "raw"
+        ddl_cand = raw_dir / "ddl_81m"
+        hc_cand = raw_dir / "indian-high-court-judgments"
+        ddl_staged_dir = (
+            ddl_cand
+            if (not args.fixture and not args.commercial_safe_only and ddl_cand.is_dir())
+            else None
+        )
+        hc_staged_dir = hc_cand if (not args.fixture and hc_cand.is_dir()) else None
         bundle = (
             create_mini_ingest_input()
             if args.fixture
             else load_staged_ingest_bundle(
                 args.work_dir,
                 commercial_safe_only=bool(args.commercial_safe_only),
+                include_ddl=ddl_staged_dir is None,
             )
         )
         build_dir = Path(args.build_dir)
@@ -542,6 +813,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             build_dir,
             input_data=bundle,
             commercial_safe_only=bool(args.commercial_safe_only),
+            ddl_staged_dir=ddl_staged_dir,
+            hc_staged_dir=hc_staged_dir,
         )
         report = run_quality_gate(build_dir, write_gate_pass=True)
         if not report.passed:

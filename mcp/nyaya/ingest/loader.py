@@ -14,6 +14,8 @@ from typing import Any
 
 import duckdb
 
+from ..storage.cause_list_store import CauseListStore
+from .builders.citation_graph import load_lecnet_edges
 from .builders.sqlite_core import (
     VAQUILL_CENTRAL_LEGISLATION_URL,
     IngestInputBundle,
@@ -766,6 +768,7 @@ def load_staged_ingest_bundle(
     *,
     commercial_safe_only: bool = False,
     include_hc: bool = True,
+    include_ddl: bool = True,
 ) -> IngestInputBundle:
     """Assemble an `IngestInputBundle` from real staged Vaquill, Dattam, Official & Research packs in `work_dir/raw`."""
     wdir = Path(work_dir)
@@ -1494,6 +1497,7 @@ def load_staged_ingest_bundle(
             )
 
     # 1c-ii. Load Constituent Assembly Debates (`raw/cad_debates/`)
+    cad_debates_rows: list[dict[str, Any]] = []
     cad_dir = raw_dir / "cad_debates"
     if cad_dir.is_dir():
         for cad_row in official_fetcher.load_cad_debates(cad_dir):
@@ -1501,6 +1505,9 @@ def load_staged_ingest_bundle(
             cleaned = _clean_text_or_none(str(cad_row.get("text") or ""), doc_id=doc_id)
             if not cleaned:
                 continue
+            clean_cad = dict(cad_row)
+            clean_cad["text"] = cleaned
+            cad_debates_rows.append(clean_cad)
             cad_aid = str(cad_row["act_id"])
             cad_short = str(cad_row["short_name"])
             if cad_aid not in acts_by_id:
@@ -2189,7 +2196,7 @@ def load_staged_ingest_bundle(
     # 4. Load Research Packs (DDL 81M & ILDC) when commercial_safe_only is False
     ddl_district_rows: list[dict[str, Any]] = []
     ddl_dir = raw_dir / "ddl_81m"
-    if not commercial_safe_only and ddl_dir.is_dir():
+    if include_ddl and not commercial_safe_only and ddl_dir.is_dir():
         ddl_district_rows = research_fetcher.load_ddl_district_rows(ddl_dir)
 
     ildc_rows: list[dict[str, Any]] = []
@@ -2325,6 +2332,50 @@ def load_staged_ingest_bundle(
         },
     ]
 
+    # 5. Load daily cause lists (`raw/cause_lists/*.jsonl`)
+    cause_list_rows: list[dict[str, Any]] = []
+    cause_lists_dir = raw_dir / "cause_lists"
+    if cause_lists_dir.is_dir():
+        cl_jsonl_files = sorted(cause_lists_dir.rglob("*.jsonl"))
+        if cl_jsonl_files:
+            cl_store = CauseListStore(jsonl_paths=cl_jsonl_files)
+            cause_list_rows = [
+                entry.model_dump(mode="json") for entry in cl_store._all_entries()
+            ]
+
+    # 6. Merge pre-built SC PDF citation edges & LeCNet edges (deduplicated after curated seeds)
+    seen_edge_keys: set[tuple[str, str, str]] = {
+        (str(e["from_id"]).strip(), str(e["to_id"]).strip(), str(e["relation"]).strip())
+        for e in edges
+    }
+    extracted_edges_pq = wdir / "citations" / "extracted_edges.parquet"
+    if extracted_edges_pq.is_file():
+        for erow in _iter_parquet_dicts(extracted_edges_pq):
+            from_id = str(erow.get("from_id") or "").strip()
+            to_id = str(erow.get("to_id") or "").strip()
+            relation = str(erow.get("relation") or "").strip()
+            if not from_id or not to_id or not relation or from_id == to_id:
+                continue
+            ekey = (from_id, to_id, relation)
+            if ekey in seen_edge_keys:
+                continue
+            seen_edge_keys.add(ekey)
+            edges.append(erow)
+
+    lecnet_dir = raw_dir / "lecnet_citations"
+    if lecnet_dir.is_dir():
+        for lrow in load_lecnet_edges(lecnet_dir, sc_by_id.values()):
+            from_id = str(lrow.get("from_id") or "").strip()
+            to_id = str(lrow.get("to_id") or "").strip()
+            relation = str(lrow.get("relation") or "").strip()
+            if not from_id or not to_id or not relation or from_id == to_id:
+                continue
+            ekey = (from_id, to_id, relation)
+            if ekey in seen_edge_keys:
+                continue
+            seen_edge_keys.add(ekey)
+            edges.append(lrow)
+
     return IngestInputBundle(
         acts=list(acts_by_id.values()),
         aliases=sorted(aliases.items()),
@@ -2339,4 +2390,6 @@ def load_staged_ingest_bundle(
         ildc_rows=ildc_rows,
         citation_edges=edges,
         hc_row_count=hc_row_count if not include_hc else len(hc_web_rows),
+        cad_debates=cad_debates_rows,
+        cause_lists=cause_list_rows,
     )

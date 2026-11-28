@@ -496,7 +496,13 @@ async def get_judgment(
     has_more: bool
     next_para: int | None
     next_page: int | None
-    extraction_method: Literal["indexed_text", "pypdfium2_s3_pdf", "metadata_only"]
+    extraction_method: Literal[
+        "indexed_text",
+        "pypdfium2_s3_pdf",
+        "tesseract_ocr",
+        "rapidocr_ocr",
+        "metadata_only",
+    ]
     chars_per_page: float | None
 
     if meta.pdf_s3_bucket and meta.pdf_s3_key:

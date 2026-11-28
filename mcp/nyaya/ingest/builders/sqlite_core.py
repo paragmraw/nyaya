@@ -1664,6 +1664,7 @@ def build_sqlite_core(
                 e.get("from_year"),
                 e.get("from_bench_str"),
                 str(e.get("precedent_status") or "unverified_automated"),
+                str(e.get("treatment") or "referred"),
             )
             for e in edge_rows
             if str(e.get("from_id") or "").strip()
@@ -1673,8 +1674,8 @@ def build_sqlite_core(
         _flush_batches(
             con,
             "INSERT OR IGNORE INTO citation_edges "
-            "(from_id, from_kind, to_id, to_kind, relation, para_ref, quoting_excerpt, from_year, from_bench_str, precedent_status) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "(from_id, from_kind, to_id, to_kind, relation, para_ref, quoting_excerpt, from_year, from_bench_str, precedent_status, treatment) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             edge_tuples,
         )
 

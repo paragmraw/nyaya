@@ -48,6 +48,8 @@ Every upstream dataset in [`mcp/nyaya/ingest/data/sources.lock.yaml`](mcp/nyaya/
 | `nclat_orders` | National Company Law Appellate Tribunal (NCLAT) Official Orders | `IN-S52-1-q` | `true` | Copyright Act 1957 s. 52(1)(q)(iv) official appellate orders |
 | `egazette_rules` | The Gazette of India (e-Gazette) Central Rules, Regulations & Notifications | `IN-S52-1-q` | `true` | Copyright Act 1957 s. 52(1)(q)(i)-(ii) official Gazette notifications |
 | `sci_cause_lists` | Supreme Court of India Official Daily & Weekly Cause Lists | `CC0-1.0` | `true` | Copyright Act 1957 s. 52(1)(q)(iv) official court cause list schedules |
+| `lecnet_citations` | LeCNet Indian Supreme Court Citation Graph (Zenodo) | `CC-BY-4.0` | `true` | Open academic citation graph benchmark (Harde et al., ACL JUST-NLP) |
+| `india_public_courts` | India Public Courts Directory (HuggingFace) | `CC-BY-4.0` | `true` | Open Indian court complex directory metadata (`therajasekhar/india-public-courts`) |
 
 ---
 

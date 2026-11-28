@@ -29,6 +29,22 @@ allowed_domains:
   - sci.gov.in
   - www.sci.gov.in
   - cdnbbsr.s3waas.gov.in
+  - www.dropbox.com
+  - dl.dropboxusercontent.com
+  - zenodo.org
+  - archive.org
+  - ia600000.us.archive.org
+  - ia800000.us.archive.org
+  - delhihighcourt.nic.in
+  - bombayhighcourt.gov.in
+  - judiciary.karnataka.gov.in
+  - nclt.gov.in
+  - www.greentribunal.gov.in
+  - greentribunal.gov.in
+  - itat.gov.in
+  - cdn-lfs.hf.co
+  - cdn-lfs-us-1.hf.co
+  - cas-bridge.xethub.hf.co
 
 sources:
   - id: dattam_sc_judgments
@@ -338,3 +354,31 @@ sources:
     target_store: "sqlite_core"
     tier: "daily"
     update_cadence: "daily"
+
+  - id: lecnet_citations
+    name: "LeCNet Indian Supreme Court Citation Graph (Zenodo)"
+    domain: supreme_court
+    access_method: https_archive
+    uri: "https://zenodo.org/records/16490538"
+    license_spdx: "CC-BY-4.0"
+    commercial_safe: true
+    terms_status: "attribution_required"
+    copyright_basis: "Open academic citation graph benchmark (LeCNet)"
+    attribution: "Harde et al., LeCNet (ACL JUST-NLP)"
+    target_store: "sqlite_core"
+    tier: "static"
+    update_cadence: "static"
+
+  - id: india_public_courts
+    name: "India Public Courts Directory (HuggingFace)"
+    domain: district_courts
+    access_method: https_parquet
+    uri: "https://huggingface.co/datasets/therajasekhar/india-public-courts/resolve/main/data/courts.parquet"
+    license_spdx: "CC-BY-4.0"
+    commercial_safe: true
+    terms_status: "attribution_required"
+    copyright_basis: "Open Indian court complex directory metadata"
+    attribution: "therajasekhar/india-public-courts"
+    target_store: "sqlite_core"
+    tier: "static"
+    update_cadence: "static"
