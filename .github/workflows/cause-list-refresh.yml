@@ -1,0 +1,65 @@
+name: Daily Cause List Refresh
+
+on:
+  schedule:
+    - cron: "30 0 * * 1-6"  # 06:00 IST (00:30 UTC) Mon-Sat
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run cause-list sync in dry-run mode without publishing to bucket"
+        type: boolean
+        default: false
+      fixture:
+        description: "Use hermetic fixture entries instead of fetching live portals"
+        type: boolean
+        default: false
+
+concurrency:
+  group: cause-list-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh-cause-lists:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.25"
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install ingestion dependencies
+        run: uv sync --extra ingest --locked
+
+      - name: Sync CAPTCHA-free daily cause lists & publish to Railway Bucket
+        env:
+          NYAYA_BUCKET_ENDPOINT: ${{ secrets.NYAYA_BUCKET_ENDPOINT }}
+          NYAYA_BUCKET_NAME: ${{ secrets.NYAYA_BUCKET_NAME }}
+          NYAYA_BUCKET_ACCESS_KEY_ID: ${{ secrets.NYAYA_BUCKET_ACCESS_KEY_ID }}
+          NYAYA_BUCKET_SECRET_ACCESS_KEY: ${{ secrets.NYAYA_BUCKET_SECRET_ACCESS_KEY }}
+          NYAYA_BUCKET_REGION: auto
+          NYAYA_BUCKET_URL_STYLE: vhost
+        run: |
+          WORK_DIR="${{ runner.temp }}/nyaya-cause-lists/work"
+          mkdir -p "$WORK_DIR"
+          EXTRA_ARGS=()
+          if [ "${{ inputs.fixture }}" = "true" ]; then
+            EXTRA_ARGS+=(--fixture)
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ] || [ -z "${NYAYA_BUCKET_ACCESS_KEY_ID:-}" ]; then
+            echo "::notice::Dry-run or NYAYA_BUCKET_ACCESS_KEY_ID not configured; syncing locally without bucket upload."
+            uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" "${EXTRA_ARGS[@]}"
+            exit 0
+          fi
+          uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" --publish-bucket "${EXTRA_ARGS[@]}"
