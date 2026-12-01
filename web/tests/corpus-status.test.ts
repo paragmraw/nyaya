@@ -1,4 +1,4 @@
-// Unit tests for Nyaya v2.1 CorpusStatusResponse, CURATED metadata,
+// Unit tests for Nyaya v2.2 CorpusStatusResponse, CURATED metadata,
 // category/commercial-safe filtering, and API client endpoints.
 // Run with:  npm test
 
@@ -32,6 +32,9 @@ const CANONICAL_COUNTS_KEYS = [
   "tribunal_orders",
   "district_court_records",
   "citation_edges",
+  "cad_debates",
+  "cause_lists",
+  "populated_tribunals",
 ] as const;
 
 test("corpus-stats.json snapshots match canonical CorpusStatusResponse counts keys", () => {
@@ -84,10 +87,10 @@ test("API client exposes all v2 REST fetchers", () => {
   assert.equal(typeof api.healthSummary, "function");
 });
 
-test("v2.1 MCP tools, resources, prompts, and baseline counts match backend", () => {
+test("v2.2 MCP tools, resources, prompts, and baseline counts match backend", () => {
   assert.equal(MCP_TOOLS_FALLBACK.total, 15);
   assert.equal(MCP_TOOLS_FALLBACK.items.length, 15);
-  assert.equal(MCP_RESOURCES.length, 8);
+  assert.equal(MCP_RESOURCES.length, 9);
   assert.equal(MCP_PROMPTS.length, 4);
   assert.equal(BASELINE_COUNTS.tribunals, 24);
   assert.equal(BASELINE_COUNTS.concordance_mappings, 181);

@@ -776,7 +776,7 @@ class SourceStatusEntry(BaseModel):
 
 
 class CorpusStatusResponse(BaseModel):
-    service_version: str = "2.1.0"
+    service_version: str = "2.2.0"
     as_of: Date | None = None
     retrieval_mode: Literal["lexical_metadata_graph", "hybrid_rrf_graph"] = "lexical_metadata_graph"
     commercial_safe_locked: bool = False

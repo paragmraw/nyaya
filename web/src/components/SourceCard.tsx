@@ -30,7 +30,7 @@ const SOURCES: Source[] = [
     ref: "2024:DHC:1234",
     badge: "CC-BY-4.0 · 25 HCs",
     commercialSafe: true,
-    desc: "Resolved across 20.7M+ High Court Parquet rows + on-demand AWS S3 PDFs extracted via pypdfium2.",
+    desc: "Resolved across 20.85M+ High Court Parquet rows + on-demand AWS S3 PDFs extracted via pypdfium2.",
     url: "https://registry.opendata.aws/indian-high-court-judgments/",
     urlLabel: "Dattam Labs AWS Open Data → HC Parquet & PDFs",
   },

@@ -93,9 +93,9 @@ export default function PrivacyPage() {
           </div>
           <div className="stack">
             <p>
-              The application itself builds no profile: corpus retrieval is
-              purely lexical lookups over a read-only, locally indexed
-              database: no LLM, no history. But like any web request,
+              The application itself builds no profile: corpus retrieval uses
+              local BM25 + quantized ONNX vector lookups over a read-only
+              indexed corpus: no LLM, no history. But like any web request,
               the search terms you enter are sent to the same-origin API as
               URL query strings, and standard HTTP access logging (described
               under <a href="#server-logs">Server logs</a> below)

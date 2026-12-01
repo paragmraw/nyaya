@@ -918,7 +918,7 @@ def test_server_json_and_release_workflow():
     assert schema_url.hostname == "static.modelcontextprotocol.io"
     assert schema_url.path.startswith("/schemas/")
     assert data["name"] == "io.github.paragmraw/nyaya-mcp"
-    assert data["version"] in {"2.0.0", "2.1.0"}
+    assert data["version"] == "2.2.0"
     assert len(data["description"]) <= 100
     assert any(
         p.get("registryType") == "pypi"

@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-01
+
+Default hybrid ONNX semantic search, 15-page bounded OCR by default, `80.9M+` DDL District Court streaming compaction, `363,448`-edge precedent citation graph, automated daily CAPTCHA-free cause lists, full 12-volume Constituent Assembly Debates (`45,022` chunks), tribunal backfill, and dual-licensing clarity (**Nyaya MCP v2.2**, `corpus-v2026.12.01-v22`).
+
+### Added
+- **Hydrated & Verified Corpus Release (`corpus-v2026.12.01-v22`):**
+  - `nyaya-core.sqlite.zst` (`75,766,402` bytes, SHA-256 `e4eafcf380e49d7b303d1d98b790ac50775487e82237dbe703eec94fe9cfec43`; raw SQLite `349,552,640` bytes, SHA-256 `f5796e4e7021aa2f31925e589982c76fa91ffd0de5d42df0258df00d4ec69564`): `23` sources, `22,279` acts, `41,190` provisions (`provisions_fts`: `41,190`), `106` amendments, `181` concordances, `9` invalidations, `48,131` SC judgments (`judgments_meta_fts`: `48,131`), `363,448` citation edges, `89` courts (`80` populated, `9` `directory_only_upstream_captcha`), and `43` cause-list entries (`KAR`: `12`, `NCLAT`: `31`).
+  - Railway Bucket LanceDB (`2,277,037` chunks across 6 tables): `sc_chunks` (`115,486`), `hc_hot_chunks` (`200,000`), `core_provisions` (`40,939`), `cad_debates` (`45,022`), `tribunal_chunks` (`813,250`) with 384-dim `BAAI/bge-small-en-v1.5` float16 embeddings + native BM25 FTS, and `state_acts_regulators` (`1,062,340`, BM25 FTS).
+  - Railway Bucket ZSTD Parquet (`102,663,418` rows across `442` partitions): `high_court` (`20,853,976` rows, `127` partitions), `district_court` (`80,935,944` rows, `287` partitions, `0` demographic columns), `tribunal` (`813,215` rows, `15` partitions incl. `NCLAT`), `supreme_court` (`48,131` rows, `1` partition), and `regulator` (`12,152` rows, `12` partitions), verified across all 8 `--strict` Legal Integrity Gate suites.
+- **Default Hybrid Semantic Search (`NYAYA_HYBRID_SEARCH=true`):**
+  - Added `FastEmbedEmbeddingProvider` (`BAAI/bge-small-en-v1.5`, 384-dim quantized ONNX via `fastembed>=0.6,<1`, thread-safe lazy singleton, `FASTEMBED_CACHE_PATH` support) and `get_default_embedding_provider(settings)` in `mcp/nyaya/retrieval/hybrid.py` with clean fallback to `HashedNgramEmbeddingProvider` when offline without a cached model.
+  - Added `CORE_PROVISIONS_TABLE = "core_provisions"` and `vector_dtype="float16"` (`pa.float16()`) support in `mcp/nyaya/ingest/builders/lance_fts.py` and `mcp/nyaya/storage/lance_store.py` (6 total LanceDB tables), plus `build-lance-fts --with-embeddings` and standalone `build-embeddings` in `mcp/nyaya/ingest/cli.py`.
+  - Added 30-query zero/low-overlap Indian legal concept benchmark (`mcp/tests/eval_hybrid_benchmark.py`) and *Common Cause (A Regd. Society) v. Union of India* (`2018 INSC 215` / `(2018) 5 SCC 1`) to `_CANONICAL_LANDMARKS`.
+  - Pre-baked `BAAI/bge-small-en-v1.5` into `/app/models` in `Dockerfile` (`FASTEMBED_CACHE_PATH=/app/models`) for offline read-only runtime execution.
+- **15-Page Bounded Scanned PDF OCR by Default (`NYAYA_ENABLE_OCR=true`):**
+  - Bounded `_extract_pdf_sync()` in `mcp/nyaya/storage/pdf_fetcher.py` to `MAX_OCR_PAGES_PER_REQUEST = 15` (first 10 + last 5 pages when >15 pages requested, emitting `ocr_truncated=True` and `page_start`/`page_end` warning hint).
+  - Isolated `_DiskZstdLru` cache keys by `enable_ocr`, OCR engine hint, and requested `(page_start, page_end)` slice; widened `extraction_method` to include `"tesseract_ocr"` and `"rapidocr_ocr"`; added `tesseract-ocr` + `tesseract-ocr-eng` to `Dockerfile` runtime.
+- **DDL 81M Streaming Compaction, CNR Deep-Link, FIR Extraction & 9th MCP Resource:**
+  - Added zero-OOM DuckDB streaming compactors `compact_ddl_streaming` (dropping all `DDL_BANNED_DEMOGRAPHIC_COLUMNS` and writing `parquet/district_court/state=*/year=*.parquet`) and `compact_hc_streaming` in `mcp/nyaya/ingest/builders/parquet_compact.py`, plus `ResearchPacksFetcher` sync helpers (`ddl_81m`, `india_public_courts`, DAKSH CSVs).
+  - Added `parse_cnr()` (16-char validation + `ecourts_url` deep-link) and `extract_fir_references()` in `mcp/nyaya/citations.py`, wired onto `CaseDocket` in `mcp/nyaya/tools/get_judgment.py`.
+  - Added 9th MCP resource `nyaya://directories/fir-portals` (`mcp/nyaya/ingest/data/fir_portals_directory.yaml`, all 36 Indian States & UTs CCTNS portals with *Youth Bar Association of India* (2016) 9 SCC 473 and DPDP Act 2023 notice).
+- **Precedent Citation Graph Scaling & Treatment Signals:**
+  - Added `classify_citation_treatment()` (`referred`, `relied_on`, `distinguished`, `overruled`) and `known_title_year_map` resolution in `mcp/nyaya/ingest/extract/citations.py`, persisted in SQLite `citation_edges.treatment`.
+  - Added `load_lecnet_edges()` (Zenodo LeCNet `10.5281/zenodo.16490538`), resumable `extract_sc_s3_pdf_citations()` (`pypdfium2` over S3 SC PDFs), and `nyaya-ingest build-citations`.
+- **Automated Daily CAPTCHA-Free Cause Lists:**
+  - Added `CauseListPortalFetcher` (`mcp/nyaya/ingest/fetchers/cause_lists.py`) covering SC, Karnataka HC, Delhi HC, Bombay HC, NCLAT, NCLT, and NGT with per-portal fault isolation, `publish_cause_lists_to_bucket`, `nyaya-ingest sync-cause-lists`, `.github/workflows/cause-list-refresh.yml` (06:00 IST Mon–Sat), and 15-min TTL Railway Bucket cache in `mcp/nyaya/storage/cause_list_store.py`.
+- **Full 12-Volume Constituent Assembly Debates & Tribunal Backfill:**
+  - Added `CadOfficialFetcher` (`mcp/nyaya/ingest/fetchers/cad_official.py`) with `DRAFT_TO_FINAL_ARTICLE_MAP` and `cad_debates` search expansion in `mcp/nyaya/retrieval/lexical_engine.py`.
+  - Added `TribunalBackfillFetcher` (`mcp/nyaya/ingest/fetchers/tribunal_backfill.py`) for NCLAT official orders, `overthelex_decisions` (`CC-BY-4.0`), `Exploration-Lab/IL-TUR` (`CC-BY-NC-SA-4.0`), and `opennyai_legal_nlp` (`MIT`/`Apache-2.0`); added `efiling.nclat.gov.in` to `ALLOWED_PDF_HTTPS_HOSTS`; added `data_status` (`populated` vs `directory_only_upstream_captcha`) across all 24 tribunals in `courts_directory.yaml`.
+- **Dual Licensing (`DATA_LICENSE.md`) & Status Enrichment:**
+  - Added [`DATA_LICENSE.md`](DATA_LICENSE.md) documenting `Apache-2.0` code vs. `CC-BY-NC-SA-4.0` hosted `nyaya-corpus` bundle vs. `CC-BY-4.0` commercial-safe subset (`NYAYA_COMMERCIAL_SAFE_ONLY=1`); expanded `sources.lock.yaml` to 23 pinned entries; added `cad_debates`, `cause_lists`, `populated_tribunals`, `retrieval_mode`, and `licensing` metadata to `CorpusStatusResponse` (`mcp/nyaya/models.py`, `sqlite_store.py`, `storage/__init__.py`).
+
+### Changed
+- **Version Standardization (`2.2.0`):** Bumped version `2.1.0` -> `2.2.0` across `mcp/nyaya/__init__.py`, `chat/nyaya_chat/__init__.py`, `web/package.json`, `web/package-lock.json`, `server.json`, `mcp/nyaya/models.py`, and `web/src/lib/site.ts`, and synced `web/` to `corpus-v2026.12.01-v22`.
+- **Default Runtime & Infra Config:** Flipped `Settings.enable_ocr` and `Settings.hybrid_search` defaults to `True` in `mcp/nyaya/config.py`, `Dockerfile`, `.railway/railway.ts`, and `.env.example` (documenting `FASTEMBED_CACHE_PATH`).
+- **CI & Release Workflows:** Hardened `license-hygiene` in `.github/workflows/security.yml` (`DATA_LICENSE.md` + `sources.lock.yaml` NC checks) and split `publish-pypi` / `publish-mcp-registry` jobs with `server.json` version verification and `workflow_dispatch` in `.github/workflows/release-pypi.yml`.
+
 ## [2.1.0] - 2026-11-26
 
 Coverage, statutory-depth, retrieval, and practitioner-workflow expansion (**Nyaya MCP v2.1**), including the `corpus-v2026.11.25-p1` retrieval and corpus quality overhaul (`1,569` central acts, `8,544` state acts, `12,152` regulator instruments, `40,353` core provisions, `38,292` SC judgments, `20,696,054` HC judgments, `813,168+` tribunal orders, `615+` citation edges).

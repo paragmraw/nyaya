@@ -171,8 +171,8 @@ test("the phantom /og-default.svg and bare /logo.svg OG refs are gone from layou
   assert.ok(!layout.includes('"/logo.svg"'), "OG images must not be the 30px logo");
 });
 
-test("API_VERSION is 2.1.0 and single-sourced into architectureSchema", () => {
-  assert.equal(API_VERSION, "2.1.0");
+test("API_VERSION is 2.2.0 and single-sourced into architectureSchema", () => {
+  assert.equal(API_VERSION, "2.2.0");
   assert.equal((architectureSchema as { softwareVersion: string }).softwareVersion, API_VERSION);
 });
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Build-time script to generate corpus-stats.json (Nyaya v2.1 CorpusStatusResponse).
+// Build-time script to generate corpus-stats.json (Nyaya v2.2 CorpusStatusResponse).
 //
 // Run via:  npm run generate:corpus-stats  (also runs as part of `npm run build`)
 // Optional: tsx scripts/generate-corpus-stats.ts --from-manifest path/to/corpus-status.json
@@ -70,18 +70,20 @@ const sources = CURATED.map((c) => ({
 const statusPayload: CorpusStatusResponse & { acts: typeof acts } = {
   version: API_VERSION,
   service_version: API_VERSION,
-  retrieval_mode: "lexical_metadata_graph",
+  retrieval_mode: override?.retrieval_mode ?? "hybrid_rrf_graph",
   commercial_safe_locked: override?.commercial_safe_locked ?? false,
   as_of: override?.as_of ?? new Date().toISOString().slice(0, 10),
   tiers: override?.tiers ?? {
     sqlite_core: "baked_readonly_fts5",
-    lance_fts: "railway_bucket_rust_bm25",
+    lance_fts: "railway_bucket_hybrid_rrf",
     parquet_cold: "duckdb_zstd_parquet",
-    s3_pdf: "aws_opendata_pypdfium2",
+    s3_pdf: "aws_opendata_pypdfium2_ocr",
   },
   counts,
   licensing: override?.licensing ?? {
     code_license: "Apache-2.0",
+    corpus_license: "CC-BY-NC-SA-4.0",
+    data_license_doc: "DATA_LICENSE.md",
     commercial_safe_default: false,
     nc_datasets: ["ddl_district_courts", "ildc_research"],
   },

@@ -1,4 +1,4 @@
-"""Contract and behavioural tests for Nyaya MCP v2.1 9 resources and 4 prompts."""
+"""Contract and behavioural tests for Nyaya MCP v2.2 9 resources and 4 prompts."""
 
 from __future__ import annotations
 
@@ -112,7 +112,7 @@ async def test_resources_resolve_and_frame_corpus_text():
     storage.set_pdf_fetcher(_FakePdf())
 
     status_json = json.loads(resources_pkg.read_corpus_status())
-    assert status_json["service_version"] == "2.1.0"
+    assert status_json["service_version"] == "2.2.0"
 
     statutes_json = json.loads(resources_pkg.read_statutes())
     assert len(statutes_json["acts"]) >= 2

@@ -33,7 +33,7 @@ def test_corpus_status_and_alias_shape():
             r = client.get(path)
             assert r.status_code == 200
             body = r.json()
-            assert body["service_version"] == "2.1.0"
+            assert body["service_version"] == "2.2.0"
             assert "counts" in body
             assert body["counts"]["central_acts"] >= 2
             assert body["counts"]["provisions"] >= 2
@@ -171,7 +171,7 @@ def test_internal_error_is_500_without_leaked_details(monkeypatch):
 
 
 def test_tools_endpoint_lists_15_tools_9_resources_4_prompts():
-    """GET /api/tools introspects the MCP v2.1 surface (15 tools, 9 resources, 4 prompts)."""
+    """GET /api/tools introspects the MCP v2.2 surface (15 tools, 9 resources, 4 prompts)."""
     app = _setup_test_app()
     with TestClient(app) as client:
         r = client.get("/api/tools")
@@ -293,7 +293,7 @@ def test_openapi_json_and_self_contained_docs():
         assert r_spec.status_code == 200
         spec = r_spec.json()
         assert spec["openapi"] == "3.1.0"
-        assert spec["info"]["version"] == "2.1.0"
+        assert spec["info"]["version"] == "2.2.0"
         paths = spec["paths"]
         for required_path in (
             "/health",
@@ -313,5 +313,5 @@ def test_openapi_json_and_self_contained_docs():
         assert "text/html" in r_docs.headers.get("content-type", "")
         html = r_docs.text
         assert "/openapi.json" in html
-        assert "2.1.0" in html
+        assert "2.2.0" in html
         assert "https://" not in html and "http://" not in html

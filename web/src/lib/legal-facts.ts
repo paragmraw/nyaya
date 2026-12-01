@@ -49,5 +49,5 @@ export const HISTORY_TURNS = 8;
  *  with a 4000-char cap (ChatComposer.tsx:5-10). */
 export const MESSAGE_MAX_CHARS = 4000;
 
-/** CHANGELOG.md:10 / mcp/README.md:28: latest published corpus release. */
-export const CORPUS_BASELINE = "corpus-v2026.11.25-p1";
+/** CHANGELOG.md / mcp/README.md: latest published corpus release. */
+export const CORPUS_BASELINE = "corpus-v2026.12.01-v22";

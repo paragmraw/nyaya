@@ -1,14 +1,14 @@
 {
-  "version": "2.1.0",
-  "service_version": "2.1.0",
-  "retrieval_mode": "lexical_metadata_graph",
+  "version": "2.2.0",
+  "service_version": "2.2.0",
+  "retrieval_mode": "hybrid_rrf_graph",
   "commercial_safe_locked": false,
-  "as_of": "2026-11-26",
+  "as_of": "2026-12-01",
   "tiers": {
     "sqlite_core": "baked_readonly_fts5",
-    "lance_fts": "railway_bucket_rust_bm25",
+    "lance_fts": "railway_bucket_hybrid_rrf",
     "parquet_cold": "duckdb_zstd_parquet",
-    "s3_pdf": "aws_opendata_pypdfium2"
+    "s3_pdf": "aws_opendata_pypdfium2_ocr"
   },
   "counts": {
     "legislation_jurisdictions": 37,
@@ -16,20 +16,25 @@
     "state_acts": 8544,
     "regulators": 12,
     "tribunals": 24,
-    "provisions": 40353,
+    "provisions": 41190,
     "articles": 0,
     "schedules": 12,
     "amendments": 106,
     "concordance_mappings": 181,
     "judicial_invalidations": 9,
-    "sc_judgments": 38292,
-    "hc_judgments": 20696054,
-    "tribunal_orders": 813168,
-    "district_court_records": 0,
-    "citation_edges": 615
+    "sc_judgments": 48131,
+    "hc_judgments": 20853976,
+    "tribunal_orders": 813215,
+    "district_court_records": 80935944,
+    "citation_edges": 363448,
+    "cad_debates": 45022,
+    "cause_lists": 43,
+    "populated_tribunals": 15
   },
   "licensing": {
     "code_license": "Apache-2.0",
+    "corpus_license": "CC-BY-NC-SA-4.0",
+    "data_license_doc": "DATA_LICENSE.md",
     "commercial_safe_default": false,
     "nc_datasets": [
       "ddl_district_courts",
@@ -202,10 +207,10 @@
       "short_name": "CAD",
       "name": "Constituent Assembly Debates (12 Volumes)",
       "category": "legislation",
-      "coverage": "12 volumes of framing debates (CC0-1.0, cad_debates LanceDB table)",
+      "coverage": "45,022 chunks across 12 volumes with Draft-to-Final Article mapping (CC0-1.0, cad_debates LanceDB table)",
       "license_spdx": "CC0-1.0",
       "commercial_safe": true,
-      "as_of": "2026-11-22"
+      "as_of": "2026-12-01"
     },
     {
       "source_id": "regulators",
@@ -215,37 +220,37 @@
       "coverage": "12,152 instruments (RBI, SEBI, MCA, CBIC, TRAI, IRDAI, MOEFCC, CPCB, DGFT, DFS…)",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
-      "as_of": "2026-11-25"
+      "as_of": "2026-12-01"
     },
     {
       "source_id": "sc",
       "short_name": "SC",
       "name": "Supreme Court of India Judgments",
       "category": "judiciary",
-      "coverage": "38,292 judgments, citation graph, daily cause lists & S3 PDFs",
+      "coverage": "48,131 judgments, 363,448 citation edges, daily cause lists & S3 PDFs",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
-      "as_of": "2026-11-25"
+      "as_of": "2026-12-01"
     },
     {
       "source_id": "hc",
       "short_name": "HC",
       "name": "25 Indian High Courts (45 Benches)",
       "category": "judiciary",
-      "coverage": "20,696,054 orders/metadata + 500k hot reportable chunks + 25 HC neutral citations",
+      "coverage": "20,853,976 orders/metadata + 200k hot reportable chunks + 25 HC neutral citations",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
-      "as_of": "2026-11-25"
+      "as_of": "2026-12-01"
     },
     {
       "source_id": "tribunals",
       "short_name": "Tribunals",
       "name": "24 Indian Tribunals & Consumer Commissions",
       "category": "tribunals",
-      "coverage": "813,168+ matters (NCDRC/SCDRC/DCDRC, DRAT, AFT, GSTAT, RCT, CIC, SEBI_ADJ, NCLT/NCLAT, ITAT, NGT, SAT…)",
+      "coverage": "813,215 Parquet / 813,250 LanceDB matters across 15 populated forums (NCLAT, NCLT, ITAT, NGT, SAT…); 9 CAPTCHA-walled forums directory-only",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
-      "as_of": "2026-11-25"
+      "as_of": "2026-12-01"
     },
     {
       "source_id": "egazette",
@@ -282,7 +287,7 @@
       "short_name": "DDL",
       "name": "DDL Indian Judicial District Court Dataset (2010–2018, Non-Commercial)",
       "category": "judiciary",
-      "coverage": "District court docket metadata (2010–2018; ML prediction cols stripped; schema-supported)",
+      "coverage": "80,935,944 district court docket metadata (2010–2018; ML demographic cols stripped)",
       "license_spdx": "CC-BY-NC-SA-4.0",
       "commercial_safe": false,
       "as_of": "2018-12-31"
@@ -564,13 +569,13 @@
       "name": "Constituent Assembly Debates (12 Volumes)",
       "type": "Constitutional History",
       "category": "legislation",
-      "tier": "LanceDB BM25 (cad_debates)",
-      "coverage": "12 volumes of framing debates (CC0-1.0, cad_debates LanceDB table)",
+      "tier": "LanceDB Hybrid RRF (cad_debates)",
+      "coverage": "45,022 chunks across 12 volumes with Draft-to-Final Article mapping (CC0-1.0, cad_debates LanceDB table)",
       "status": "live",
       "license_spdx": "CC0-1.0",
       "commercial_safe": true,
-      "source": "eparlib.sansad.in",
-      "fallback_date": "2026-11-22"
+      "source": "eparlib.sansad.in / Archive.org",
+      "fallback_date": "2026-12-01"
     },
     {
       "short_name": "Regulators",
@@ -592,7 +597,7 @@
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
       "source": "Vaquill v2026.08.1 + Official Portals",
-      "fallback_date": "2026-11-25"
+      "fallback_date": "2026-12-01"
     },
     {
       "short_name": "SC",
@@ -605,12 +610,12 @@
       "type": "Apex Judiciary",
       "category": "judiciary",
       "tier": "SQLite + LanceDB (sc_chunks) + AWS S3 PDF",
-      "coverage": "38,292 judgments, citation graph, daily cause lists & S3 PDFs",
+      "coverage": "48,131 judgments, 363,448 citation edges, daily cause lists & S3 PDFs",
       "status": "live",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
-      "source": "Dattam Labs AWS Open Data + e-SCR + SCI",
-      "fallback_date": "2026-11-25"
+      "source": "Dattam Labs AWS Open Data + OverTheLex + LeCNet",
+      "fallback_date": "2026-12-01"
     },
     {
       "short_name": "HC",
@@ -625,13 +630,13 @@
       "name": "25 Indian High Courts (45 Benches)",
       "type": "High Court Judiciary",
       "category": "judiciary",
-      "tier": "DuckDB Parquet + LanceDB Hot (500k cap) + S3 PDF",
-      "coverage": "20,696,054 orders/metadata + 500k hot reportable chunks + 25 HC neutral citations",
+      "tier": "DuckDB Parquet + LanceDB Hot (200k cap) + S3 PDF",
+      "coverage": "20,853,976 orders/metadata + 200k hot reportable chunks + 25 HC neutral citations",
       "status": "live",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
       "source": "Dattam Labs AWS Open Data + Vaquill",
-      "fallback_date": "2026-11-25"
+      "fallback_date": "2026-12-01"
     },
     {
       "short_name": "Tribunals",
@@ -660,12 +665,12 @@
       "type": "Tribunals",
       "category": "tribunals",
       "tier": "LanceDB (tribunal_chunks) + DuckDB ZSTD Parquet",
-      "coverage": "813,168+ matters (NCDRC/SCDRC/DCDRC, DRAT, AFT, GSTAT, RCT, CIC, SEBI_ADJ, NCLT/NCLAT, ITAT, NGT, SAT…)",
+      "coverage": "813,215 Parquet / 813,250 LanceDB matters across 15 populated forums (NCLAT, NCLT, ITAT, NGT, SAT…); 9 CAPTCHA-walled forums directory-only",
       "status": "live",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
-      "source": "Vaquill v2026.08.1 + NCDRC + NCLAT",
-      "fallback_date": "2026-11-25"
+      "source": "Vaquill v2026.08.1 + NCLAT Official Orders",
+      "fallback_date": "2026-12-01"
     },
     {
       "short_name": "eGazette",
@@ -724,9 +729,9 @@
       "name": "DDL Indian Judicial District Court Dataset (2010–2018, Non-Commercial)",
       "type": "District Court Metadata",
       "category": "judiciary",
-      "tier": "DuckDB ZSTD Parquet (sources.lock.yaml)",
-      "coverage": "District court docket metadata (2010–2018; ML prediction cols stripped; schema-supported)",
-      "status": "coming",
+      "tier": "DuckDB ZSTD Parquet (287 state/year partitions)",
+      "coverage": "80,935,944 district court docket metadata (2010–2018; ML demographic cols stripped)",
+      "status": "live",
       "license_spdx": "CC-BY-NC-SA-4.0",
       "commercial_safe": false,
       "source": "Development Data Lab (DDL)",

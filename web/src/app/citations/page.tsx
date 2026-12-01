@@ -8,7 +8,7 @@ import { pageOpenGraph } from "@/lib/site";
 export const metadata: Metadata = {
   title: "Citations",
   description:
-    "How Nyaya v2.1 parses, resolves, and audits Indian legal citations: 2017 INSC 801, 25 High Court neutral codes (e.g. 2024:DHC:1234), 16-char CNR, 58 CPC Orders, IEA s.65B(4), ITAct2025, statutory validity, and honest limits.",
+    "How Nyaya v2.2 parses, resolves, and audits Indian legal citations: 2017 INSC 801, 25 High Court neutral codes (e.g. 2024:DHC:1234), 16-char CNR, 58 CPC Orders, IEA s.65B(4), ITAct2025, statutory validity, and honest limits.",
   openGraph: pageOpenGraph({
     title: "Nyaya Citations - Deterministic Legal Verification",
     description:

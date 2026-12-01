@@ -6,8 +6,8 @@
 
 export const SITE = "https://nyaya.parag.tech";
 
-// API/server version displayed in UI copy (mirrors Nyaya v2.1.0 release).
-export const API_VERSION = "2.1.0";
+// API/server version displayed in UI copy (mirrors Nyaya v2.2.0 release).
+export const API_VERSION = "2.2.0";
 
 export const OG_IMAGE = "/og-default.png";
 

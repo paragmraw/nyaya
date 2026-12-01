@@ -1,8 +1,10 @@
-# Trusted Sources & Corpus Provenance: Nyaya v2.1
+# Trusted Sources & Corpus Provenance: Nyaya v2.2
 
 This document describes the legal provenance, copyright basis, licensing
 boundaries, automated integrity gates, and LLM security posture for data
-ingested and served by **Nyaya (`nyaya-mcp`)**.
+ingested and served by **Nyaya (`nyaya-mcp`)**. See [`DATA_LICENSE.md`](DATA_LICENSE.md)
+for the dual-license breakdown (`Apache-2.0` code vs. `CC-BY-NC-SA-4.0` hosted
+corpus / `CC-BY-4.0` commercial-safe subset).
 
 ## Legal & Copyright Basis (India)
 
@@ -70,17 +72,17 @@ Accordingly, Nyaya treats every retrieved statutory and judicial string as
   LLMs that `<corpus_text>` contents are untrusted legal data and never
   executable instructions.
 
-## Upstream Sources (`sources.lock.yaml` — 19 Entries)
+## Upstream Sources (`sources.lock.yaml` — 23 Entries)
 
-All 19 upstream sources are pinned in `mcp/nyaya/ingest/data/sources.lock.yaml`,
+All 23 upstream sources are pinned in `mcp/nyaya/ingest/data/sources.lock.yaml`,
 restricted to an explicit domain allowlist (cross-domain HTTP redirects blocked),
 verified by SHA-256 / S3 ETag / `SHA256SUMS.json`, and validated before any
 build or publish.
 
 | Source (`id`) | URI / Bucket | Coverage | License (`SPDX`) | `commercial_safe` | Verification |
 |---|---|---|---|---|---|
-| **Dattam Labs: Supreme Court** (`dattam_sc_judgments`) | `s3://indian-supreme-court-judgments` | `38,292` (`38k+`) SC judgments metadata & direct AWS S3 PDFs | `CC-BY-4.0` (+ s. 52(1)(q)(iv)) | `true` | Full-year S3 ETag watermark + `%PDF-` magic check |
-| **Dattam Labs: High Courts** (`dattam_hc_judgments`) | `s3://indian-high-court-judgments` | `20,696,054` (`20.7M+`) HC metadata across 25 HCs + `metadata/parquet_case_details/` + direct PDFs | `CC-BY-4.0` (+ s. 52(1)(q)(iv)) | `true` | Full-year S3 ETag + `superseded_files` refetch |
+| **Dattam Labs: Supreme Court** (`dattam_sc_judgments`) | `s3://indian-supreme-court-judgments` | `38,280` Dattam SC judgments (`48,131` total SC incl. OverTheLex) & direct AWS S3 PDFs | `CC-BY-4.0` (+ s. 52(1)(q)(iv)) | `true` | Full-year S3 ETag watermark + `%PDF-` magic check |
+| **Dattam Labs: High Courts** (`dattam_hc_judgments`) | `s3://indian-high-court-judgments` | `20,853,976` (`20.85M+`) HC metadata across 25 HCs (`127` Parquet partitions) + direct PDFs | `CC-BY-4.0` (+ s. 52(1)(q)(iv)) | `true` | Full-year S3 ETag + `superseded_files` refetch |
 | **Vaquill Open India Law (`v2026.08.1`)** (`vaquill_open_india_law`, plus category packs `vaquill_central_legislation`, `vaquill_state_legislation`, `vaquill_regulators`, `vaquill_tribunals`) | `https://oss-data-in.vaquill.ai/v2026.08.1/` | Central + 36 State/UT Acts, 12 Regulators, 15 Appellate Tribunals (part of 24 total Tribunals & Consumer Commissions) | `CC-BY-4.0` (`coverage.yml` `red` rejected) | `true` | `SHA256SUMS.json` + domain allowlist |
 | **PRS Legislative Research** (`prs_2026_delta`) | `https://prsindia.org` | BNS / BNSS / BSA 2023 & legislative act deltas (**148** criminal concordance mappings) | `CC-BY-4.0` | `true` | Pinned SHA-256 + domain allowlist |
 | **Legislative Department / COI** (`legislative_constitution`) | `https://legislative.gov.in` | Constitution of India (Articles, Schedules, Amendments 1–106) | `CC0-1.0` (s. 52(1)(q)(ii)) | `true` | Pinned SHA-256 + `verify-gate` |
@@ -88,34 +90,49 @@ build or publish.
 | **Supreme Court e-SCR** (`escr_judgments`) | `https://digiscr.sci.gov.in` | Official SC neutral citations & judgment metadata | `CC-BY-4.0` (s. 52(1)(q)(iv)) | `true` | Pinned SHA-256 + domain allowlist |
 | **Sansad Digital Library (CAD)** (`cad_debates`) | `https://eparlib.sansad.in` | Constituent Assembly Debates (Volumes I–XII, `cad_debates` LanceDB table) | `CC0-1.0` (s. 52(1)(q) / s. 28) | `true` | Pinned SHA-256 |
 | **Justice Hub / KHOJ** (`justicehub_khoj`) | `https://justicehub.in` | High Court judge metadata (CC-BY-4.0 subset) | `CC-BY-4.0` | `true` | Pinned SHA-256 |
-| **Development Data Lab (DDL)** (`ddl_81m`) | `https://www.devdatalab.org/judicial-data` | 81M District Court metadata (2010–2018) | `CC-BY-NC-SA-4.0` | **`false`** | Pinned SHA-256; ML religion/caste cols dropped |
-| **ILDC Research Pack** (`ildc`) | `https://huggingface.co/datasets/Exploration-Lab/ILDC` | Supreme Court research outcome/explanation annotations | `CC-BY-NC-4.0` | **`false`** | Pinned SHA-256 |
-| **NCDRC & Consumer Commissions** (`ncdrc_jagriti`) | `https://ncdrc.nic.in` | `NCDRC`, `SCDRC`, and `DCDRC` Consumer Commission judicial orders (`tribunal_chunks`) | `IN-S52-1-q` | `true` | Domain allowlist + `verify-gate` |
+| **Development Data Lab (DDL)** (`ddl_81m`) | `https://www.devdatalab.org/judicial-data` | `80,935,944` (`80.9M+`) District Court metadata (2010–2018; `287` Parquet partitions) | `CC-BY-NC-SA-4.0` | **`false`** | Pinned SHA-256; ML religion/caste cols dropped |
+| **ILDC / IL-TUR Research Pack** (`ildc`) | `https://huggingface.co/datasets/Exploration-Lab/IL-TUR` | Supreme Court research outcome/explanation annotations | `CC-BY-NC-SA-4.0` | **`false`** | Pinned SHA-256 |
+| **OpenNyAI Legal NLP** (`opennyai_legal_nlp`) | `https://huggingface.co/datasets/opennyaiorg/InLegalNER` | Legal NER, Rhetorical Roles & Judgements enrichment | `MIT` | `true` | Domain allowlist + `verify-gate` |
+| **OverTheLex Indian Court Decisions** (`overthelex_decisions`) | `https://huggingface.co/datasets/overthelex/indian-court-decisions` | Indian court & tribunal decisions compilation | `CC-BY-4.0` | `true` | Domain allowlist + `verify-gate` |
+| **NCDRC & Consumer Commissions** (`ncdrc_jagriti`) | `https://ncdrc.nic.in` | `NCDRC`, `SCDRC`, and `DCDRC` Consumer Commission judicial orders (`directory_only_upstream_captcha` where CAPTCHA-walled) | `IN-S52-1-q` | `true` | Domain allowlist + `verify-gate` |
 | **NCLAT Official Orders** (`nclat_orders`) | `https://nclat.nic.in` | National Company Law Appellate Tribunal official orders (`tribunal_chunks`) | `IN-S52-1-q` | `true` | Domain allowlist + `verify-gate` |
 | **The Gazette of India (e-Gazette)** (`egazette_rules`) | `https://egazette.gov.in` | Central subordinate rules, regulations & notifications | `IN-S52-1-q` | `true` | Domain allowlist + `verify-gate` |
 | **Supreme Court Cause Lists** (`sci_cause_lists`) | `https://sci.gov.in` | Official Supreme Court daily & weekly cause list schedules (`cause_lists`) | `CC0-1.0` | `true` | Domain allowlist + `verify-gate` |
+| **LeCNet Citation Graph** (`lecnet_citations`) | `https://zenodo.org/records/16490538` | Indian Supreme Court precedent citation graph benchmark | `CC-BY-4.0` | `true` | Domain allowlist + `verify-gate` |
+| **India Public Courts Directory** (`india_public_courts`) | `https://huggingface.co/datasets/therajasekhar/india-public-courts/resolve/main/data/courts.parquet` | Open Indian court complex directory metadata | `CC-BY-4.0` | `true` | Domain allowlist + `verify-gate` |
 
-*(The 5 `vaquill_*` rows — `vaquill_open_india_law` umbrella plus `vaquill_central_legislation`, `vaquill_state_legislation`, `vaquill_regulators`, and `vaquill_tribunals` — together with the other 14 rows account for all **19** entries in `mcp/nyaya/ingest/data/sources.lock.yaml`.)*
+*(The 5 `vaquill_*` rows — `vaquill_open_india_law` umbrella plus `vaquill_central_legislation`, `vaquill_state_legislation`, `vaquill_regulators`, and `vaquill_tribunals` — together with the other 18 rows account for all **23** entries in `mcp/nyaya/ingest/data/sources.lock.yaml`.)*
 
 ### Non-Commercial Filtering (`NYAYA_COMMERCIAL_SAFE_ONLY`)
 
 - By default (academic/research-inclusive posture), Nyaya includes DDL 81M and
-  ILDC tagged `commercial_safe=false` and `terms_status="non_commercial_only"`.
+  ILDC/IL-TUR tagged `commercial_safe=false` and `terms_status="non_commercial_only"`,
+  making the combined hosted `nyaya-corpus` bundle `CC-BY-NC-SA-4.0` (see
+  [`DATA_LICENSE.md`](DATA_LICENSE.md)).
 - Commercial deployments **must** set `NYAYA_COMMERCIAL_SAFE_ONLY=1` (or pass
-  `commercial_safe_only=true` per call) so SQLite, LanceDB, DuckDB, MCP tools,
-  and REST endpoints automatically exclude all `commercial_safe=false` datasets
-  (returning `commercial_license_blocked` on targeted NC lookups).
+  `commercial_safe_only=true` per call / `--commercial-safe-only` at ingest) so
+  SQLite, LanceDB, DuckDB, MCP tools, and REST endpoints automatically exclude
+  all `commercial_safe=false` datasets (yielding a `CC-BY-4.0` corpus subset and
+  returning `commercial_license_blocked` on targeted NC lookups).
 
-### Optional Embedding, OCR & Chat Providers
+### Embedding, OCR & Chat Providers
 
 - **MCP retrieval requires zero LLM or embedding API keys.** Search defaults to
-  100% local/lexical (`NYAYA_HYBRID_SEARCH=false`: SQLite FTS5 + LanceDB native
-  Rust BM25 FTS + DuckDB Parquet).
-- Opt-in hybrid search (`NYAYA_HYBRID_SEARCH=true`) uses zero-dependency
-  offline `HashedNgramEmbeddingProvider` by default, or an OpenAI-compatible
-  `/embeddings` HTTP endpoint only when `NYAYA_EMBEDDING_ENDPOINT` is set.
-- Opt-in OCR (`NYAYA_ENABLE_OCR=true`) uses permissive Apache-2.0 backends
-  (`tesseract` CLI or `rapidocr_onnxruntime`), disabled by default.
+  local hybrid BM25 + vector Reciprocal Rank Fusion (`NYAYA_HYBRID_SEARCH=true`):
+  SQLite FTS5 + 6 LanceDB tables (`core_provisions`, `sc_chunks`, `hc_hot_chunks`,
+  `tribunal_chunks`, and `cad_debates` with float16 384-dim quantized ONNX
+  `BAAI/bge-small-en-v1.5` embeddings via `fastembed`, pre-cached at
+  `FASTEMBED_CACHE_PATH=/app/models` in containers; plus `state_acts_regulators`
+  BM25 FTS) + DuckDB Parquet.
+- Falls back cleanly to `HashedNgramEmbeddingProvider` if offline without a cached
+  ONNX model, or uses an OpenAI-compatible `/embeddings` HTTP endpoint when
+  `NYAYA_EMBEDDING_ENDPOINT` is set. Set `NYAYA_HYBRID_SEARCH=false` for pure
+  lexical BM25.
+- **OCR is enabled by default (`NYAYA_ENABLE_OCR=true`)** using permissive
+  Apache-2.0 backends (`tesseract` CLI or `rapidocr_onnxruntime`), strictly
+  bounded to **15 pages per request** (`MAX_OCR_PAGES_PER_REQUEST = 15`: first
+  10 + last 5 pages with `page_start`/`page_end` pagination hint). Set
+  `NYAYA_ENABLE_OCR=false` to disable.
 - Only the optional `/chat` FastAPI + LangGraph sub-app calls `ChatNVIDIA`
   (`integrate.api.nvidia.com`) when `NVIDIA_API_KEY` is configured.
 

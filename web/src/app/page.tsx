@@ -12,11 +12,11 @@ const CHAT_ENABLED = process.env.NEXT_PUBLIC_CHAT_ENABLED === "true";
 export const metadata: Metadata = {
   title: "Home",
   description:
-    "Database-free Indian law MCP server & assistant. Search 37 legislatures, 12 regulators, 24 tribunals & Consumer Commissions, 38k+ Supreme Court judgments, and 20.7M+ High Court orders.",
+    "Database-free Indian law MCP server & assistant. Search 37 legislatures, 12 regulators, 24 tribunals & Consumer Commissions, 48k+ Supreme Court judgments, 20.85M+ High Court orders, and 80.9M+ DDL District records.",
   openGraph: pageOpenGraph({
-    title: "Nyaya v2.1 - Indian Law MCP & Legal Research Assistant",
+    title: "Nyaya v2.2 - Indian Law MCP & Legal Research Assistant",
     description:
-      "Pure-lexical & citation-graph legal MCP server covering Constitution, BNS/BNSS/BSA, IT Act 1961/2025, 58 CPC Orders, Regulators, 24 Tribunals, SC, and 25 High Courts.",
+      "Hybrid BM25 + ONNX RRF & citation-graph legal MCP server covering Constitution, CAD, BNS/BNSS/BSA, IT Act 1961/2025, 58 CPC Orders, Regulators, 24 Tribunals, SC, 25 High Courts, and DDL District Courts.",
   }),
 };
 
@@ -26,7 +26,7 @@ function HomePageContent() {
       {/* LEFT: capabilities & local/remote MCP setup */}
       <section className="pane-left">
         <div className="left-head">
-          <p className="eyebrow">INDIAN LAW MCP v{API_VERSION} · PURE LEXICAL &amp; CITATION GRAPH</p>
+          <p className="eyebrow">INDIAN LAW MCP v{API_VERSION} · HYBRID RRF &amp; CITATION GRAPH</p>
           <h1>Verify Indian statutes, transitions &amp; case law.</h1>
           <p className="lead">
             A database-free legal MCP server and research assistant. Every reply resolves to numbered articles, sections, neutral citations, or judgments with license and validity metadata.

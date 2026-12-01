@@ -9,11 +9,11 @@ import { API_VERSION, pageOpenGraph } from "@/lib/site";
 export const metadata: Metadata = {
   title: "Corpus",
   description:
-    "Explore Nyaya's v2.1 Open-India-Law corpus: Constitution & Amendments 1–106, CAD debates, 37 Central & State/UT legislatures, 58 CPC Orders, 12 regulators, 24 tribunals & Consumer Commissions, 38k+ SC judgments, and 20.7M+ HC orders.",
+    "Explore Nyaya's v2.2 Open-India-Law corpus: Constitution & Amendments 1–106, 12-vol CAD debates (45,022 chunks), 37 Central & State/UT legislatures, 58 CPC Orders, 12 regulators, 24 tribunals & Consumer Commissions, 48k+ SC judgments, 20.85M+ HC orders, and 80.9M+ DDL District records.",
   openGraph: pageOpenGraph({
     title: "Nyaya Corpus - Open-India-Law Pack & Licensing",
     description:
-      "19 trusted sources across 37 legislatures, 12 regulators, 24 tribunals & Consumer Commissions, 38k+ SC, and 20.7M+ HC records with explicit SPDX provenance.",
+      "23 trusted sources across 37 legislatures, 12 regulators, 24 tribunals & Consumer Commissions, 48k+ SC, 20.85M+ HC, and 80.9M+ DDL District records with explicit SPDX provenance.",
   }),
 };
 
@@ -34,7 +34,7 @@ export default function CorpusPage() {
             <p className="eyebrow">Corpus · v{API_VERSION}</p>
             <h1>Open-India-Law Pack</h1>
             <p className="lead lead-wide">
-              Three judicial tiers, 37 legislative jurisdictions, 58 CPC Orders, 12 financial and sectoral regulators, and 24 tribunals &amp; Consumer Commissions across 19 sources in <code>sources.lock.yaml</code>; stored in baked SQLite FTS5, 5 LanceDB BM25 tables (incl. <code>tribunal_chunks</code>, <code>cad_debates</code>, and <code>hot_hc_limit=500,000</code>), DuckDB ZSTD Parquet, and on-demand AWS Open Data PDFs.
+              Four judicial tiers (SC, 25 High Courts, 24 Tribunals, and 80.9M+ DDL District Courts), 37 legislative jurisdictions, 58 CPC Orders, and 12 financial/sectoral regulators across 23 sources in <code>sources.lock.yaml</code>; stored in baked SQLite FTS5, 6 LanceDB tables (2.27M+ chunks across <code>core_provisions</code>, <code>sc_chunks</code>, <code>hc_hot_chunks</code> [<code>hot_hc_limit=200,000</code>], <code>tribunal_chunks</code>, <code>cad_debates</code> with float16 ONNX + BM25, plus <code>state_acts_regulators</code> BM25 FTS), DuckDB ZSTD Parquet (102.66M+ rows), and on-demand AWS Open Data &amp; NCLAT PDFs.
             </p>
           </section>
 
@@ -84,19 +84,19 @@ export default function CorpusPage() {
               <div className="cadence-row">
                 <span className="cad-when">Daily (--tier daily)</span>
                 <span className="cad-what">
-                  Scheduled GitHub Actions workflow polls AWS Open Data SC &amp; HC S3 ETags (<code>s3://indian-supreme-court-judgments</code>, <code>s3://indian-high-court-judgments</code>), inspects <code>data.index.json</code> <code>superseded_files</code>, pulls PRS CC-BY-4.0 statutory deltas, NCDRC/NCLAT orders, e-Gazette rules, and SCI cause lists, runs <code>nyaya-ingest verify-gate</code>, and atomically swaps <code>current/manifest.json</code> on the Railway Storage Bucket and GitHub Releases.
+                  Scheduled GitHub Actions workflows poll AWS Open Data SC &amp; HC S3 ETags (<code>s3://indian-supreme-court-judgments</code>, <code>s3://indian-high-court-judgments</code>), inspect <code>data.index.json</code> <code>superseded_files</code>, pull PRS CC-BY-4.0 statutory deltas, NCDRC/NCLAT orders, e-Gazette rules, and daily CAPTCHA-free cause lists (<code>cause-list-refresh.yml</code> at 06:00 IST Mon–Sat), run <code>nyaya-ingest verify-gate</code>, and atomically swap <code>current/manifest.json</code> and <code>current/cause_lists.jsonl</code> on the Railway Storage Bucket and GitHub Releases.
                 </span>
               </div>
               <div className="cadence-row">
                 <span className="cad-when">Static (--tier static)</span>
                 <span className="cad-what">
-                  19 sources in <code>sources.lock.yaml</code>: Vaquill Open India Law <code>v2026.08.1</code> (Central, 36 States/UTs, 12 Regulators, appellate tribunals) plus Consumer Commissions (<code>NCDRC</code>/<code>SCDRC</code>/<code>DCDRC</code>), <code>DRAT</code>, <code>AFT</code>, <code>GSTAT</code>, <code>RCT</code>, <code>CIC</code>, <code>SEBI_ADJ</code> (24 total tribunals), 58 CPC Orders, 148 criminal &amp; 33 Income-tax 1961↔2025 concordances, Constitution + Amendments 1–106, Constituent Assembly Debates (<code>cad_debates</code>), DDL 81M (2010–2018), and ILDC verified against pinned SHA-256 manifests.
+                  23 sources in <code>sources.lock.yaml</code>: Vaquill Open India Law <code>v2026.08.1</code> (Central, 36 States/UTs, 12 Regulators, 15 populated appellate tribunals) plus 9 CAPTCHA-walled tribunal directories (<code>directory_only_upstream_captcha</code>), 58 CPC Orders, 148 criminal &amp; 33 Income-tax 1961↔2025 concordances, Constitution + Amendments 1–106, 12-volume Constituent Assembly Debates (<code>cad_debates</code>, 45,022 chunks), LeCNet &amp; S3 citation graph (363,448 edges), DDL 81M (80,935,944 rows, 2010–2018), OpenNyAI, OverTheLex, and IL-TUR/ILDC verified against pinned SHA-256 manifests.
                 </span>
               </div>
               <div className="cadence-row">
                 <span className="cad-when">On-demand PDFs</span>
                 <span className="cad-what">
-                  Full judgment text for uncached SC/HC decisions streams directly over anonymous HTTPS from AWS Open Data (<code>ap-south-1</code>) via <code>pypdfium2</code> with <code>%PDF-</code> validation, 15 MB / 500-page caps, a 256 MB disk zstd LRU cache, and opt-in Apache-2.0 OCR (<code>NYAYA_ENABLE_OCR=1</code>).
+                  Full judgment text for uncached SC/HC &amp; NCLAT decisions streams directly over anonymous HTTPS via <code>pypdfium2</code> with <code>%PDF-</code> validation, 15 MB / 500-page caps, a slice/OCR-aware 256 MB disk zstd LRU cache, and 15-page bounded Apache-2.0 OCR enabled by default (<code>NYAYA_ENABLE_OCR=true</code>).
                 </span>
               </div>
             </div>
@@ -106,18 +106,18 @@ export default function CorpusPage() {
           <section className="section">
             <div className="section-head">
               <h2>Capabilities &amp; Roadmap</h2>
-              <p className="sec-desc">Opt-in retrieval upgrades live in v2.1 alongside post-v2.1 historical and curation additions.</p>
+              <p className="sec-desc">Default retrieval capabilities live in v2.2 alongside planned historical additions.</p>
             </div>
             <div className="roadmap">
               <div className="roadmap-item">
-                <div className="ri-name">Opt-in hybrid BM25 + vector RRF</div>
-                <div className="ri-desc">Pluggable <code>RetrievalEngine</code> supporting hashed legal n-gram or OpenAI-compatible dense embeddings fused via RRF when <code>NYAYA_HYBRID_SEARCH=1</code>.</div>
-                <div className="ri-eta">Opt-in (v2.1)</div>
+                <div className="ri-name">Default hybrid BM25 + float16 ONNX RRF</div>
+                <div className="ri-desc">Local 384-dim quantized <code>BAAI/bge-small-en-v1.5</code> ONNX embeddings via <code>fastembed</code> fused with native BM25 RRF across 6 LanceDB tables (<code>NYAYA_HYBRID_SEARCH=true</code> default; set <code>false</code> for pure lexical).</div>
+                <div className="ri-eta">Default (v2.2)</div>
               </div>
               <div className="roadmap-item">
-                <div className="ri-name">Opt-in Apache-2.0 scanned PDF OCR</div>
-                <div className="ri-desc">Tesseract &amp; RapidOCR adapters for legacy High Court image-only PDFs when <code>NYAYA_ENABLE_OCR=1</code> (flagged as <code>scanned_image_only</code> by default).</div>
-                <div className="ri-eta">Opt-in (v2.1)</div>
+                <div className="ri-name">15-page bounded Apache-2.0 PDF OCR</div>
+                <div className="ri-desc">Tesseract &amp; RapidOCR adapters enabled by default (<code>NYAYA_ENABLE_OCR=true</code>) for legacy image-only PDFs, bounded to 15 pages per request (first 10 + last 5) with <code>page_start</code>/<code>page_end</code> slicing.</div>
+                <div className="ri-eta">Default (v2.2)</div>
               </div>
               <div className="roadmap-item">
                 <div className="ri-name">Pre-1950 Privy Council &amp; Federal Court</div>

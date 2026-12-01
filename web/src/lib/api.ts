@@ -1,4 +1,4 @@
-// API client + types for the Nyaya v2.1 SPA.
+// API client + types for the Nyaya v2.2 SPA.
 //
 // All data is fetched client-side against same-origin REST endpoints (see
 // mcp/nyaya/rest.py). In dev, next.config.mjs rewrites /api/* to localhost:8000;
@@ -23,10 +23,15 @@ export type CorpusCounts = {
   tribunal_orders: number;
   district_court_records: number;
   citation_edges: number;
+  cad_debates?: number;
+  cause_lists?: number;
+  populated_tribunals?: number;
 };
 
 export type CorpusLicensing = {
   code_license: string;
+  corpus_license?: string;
+  data_license_doc?: string;
   commercial_safe_default: boolean;
   nc_datasets: string[];
 };

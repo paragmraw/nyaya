@@ -28,7 +28,7 @@ export const siteSchema = {
       url: SITE,
       name: "Nyaya",
       description:
-        "Pure-lexical and citation-graph legal research MCP server and assistant for Indian law.",
+        "Hybrid semantic + lexical (BAAI/bge-small-en-v1.5 ONNX + BM25 RRF) and citation-graph legal research MCP server and assistant for Indian law.",
       publisher: { "@id": ORG_ID },
     },
   ],
@@ -40,7 +40,7 @@ export const homeSchema = {
   "@type": ["SoftwareApplication", "WebApplication"],
   name: "Nyaya",
   description:
-    "Pure-lexical Indian legal MCP server and assistant covering 37 legislatures, 12 regulators, 24 tribunals and Consumer Commissions, 38k+ SC judgments, and 20.7M+ High Court records.",
+    "Hybrid BM25 + ONNX RRF Indian legal MCP server and assistant covering 37 legislatures, 12 regulators, 24 tribunals and Consumer Commissions, 48k+ SC judgments, 20.85M+ High Court records, and 80.9M+ DDL District records.",
   url: `${SITE}/`,
   applicationCategory: "LegalApplication",
   operatingSystem: "Linux, macOS, Windows, Web",
@@ -56,12 +56,12 @@ export const homeSchema = {
     "@id": ORG_ID,
   },
   featureList: [
-    "Constitution of India (articles, 12 schedules, CAD debates, Amendments 1–106)",
+    "Constitution of India (articles, 12 schedules, 45,022 CAD debate chunks, Amendments 1–106)",
     "148 criminal (IPC/CrPC/IEA ↔ BNS/BNSS/BSA) & 33 Income-tax 1961↔2025 concordances",
     "37 Central & State/UT Legislation jurisdictions (58 CPC Orders) + 12 Regulators",
-    "Judiciary & Tribunals (38k+ SC, 20.7M+ HC, 24 Tribunals & Consumer Commissions)",
+    "Judiciary & Tribunals (48k+ SC, 20.85M+ HC, 80.9M+ DDL District, 24 Tribunals & Consumer Commissions)",
     "Deterministic citation parsing & verification across 25 High Court neutral citations",
-    "15 MCP tools, 8 nyaya:// resources, and 4 practitioner prompts via uvx stdio or HTTP",
+    "15 MCP tools, 9 nyaya:// resources (incl. fir-portals), and 4 practitioner prompts via uvx stdio or HTTP",
   ],
   screenshot: `${SITE}${OG_IMAGE}`,
 };
@@ -71,7 +71,7 @@ export const corpusSchema = {
   "@type": "DataCatalog",
   name: "Nyaya Legal Corpus",
   description:
-    "Open-India-Law Pack across 19 sources in sources.lock.yaml, indexed with SQLite FTS5, 5 LanceDB BM25 tables (incl. tribunal_chunks & cad_debates), DuckDB ZSTD Parquet, and on-demand S3 PDFs.",
+    "Open-India-Law Pack across 23 sources in sources.lock.yaml, indexed with SQLite FTS5, 6 LanceDB tables (2.27M+ chunks; 5 with float16 ONNX + BM25, state_acts_regulators BM25 FTS), DuckDB ZSTD Parquet (102.66M+ rows), and on-demand S3/NCLAT PDFs.",
   url: `${SITE}/corpus/`,
   publisher: { "@id": ORG_ID },
   dataset: [
@@ -105,7 +105,7 @@ export const corpusSchema = {
     {
       "@type": "Dataset",
       name: "Supreme Court of India Judgments & Cause Lists",
-      description: "38,292 Supreme Court judgments, citation graph edges, daily cause lists, and AWS Open Data PDFs",
+      description: "48,131 Supreme Court judgments, 363,448 citation graph edges, daily cause lists, and AWS Open Data PDFs",
       url: `${SITE}/corpus/`,
       keywords: ["Supreme Court", "INSC", "AIR", "SCC", "Cause Lists", "Case Law"],
       license: "CC-BY-4.0",
@@ -114,7 +114,7 @@ export const corpusSchema = {
     {
       "@type": "Dataset",
       name: "25 High Courts Judgments & Orders",
-      description: "20.7M+ High Court orders/metadata in DuckDB ZSTD Parquet plus hot_hc_limit=500,000 reportable full-text chunks, 25 HC neutral citations, and on-demand PDFs",
+      description: "20.85M+ High Court orders/metadata in DuckDB ZSTD Parquet plus hot_hc_limit=200,000 reportable full-text chunks, 25 HC neutral citations, and on-demand PDFs",
       url: `${SITE}/corpus/`,
       keywords: ["High Court", "Neutral Citation", "CNR", "eCourts"],
       license: "CC-BY-4.0",
@@ -123,7 +123,7 @@ export const corpusSchema = {
     {
       "@type": "Dataset",
       name: "24 Indian Tribunals & Consumer Commissions",
-      description: "813,168+ matters across NCDRC/SCDRC/DCDRC, DRAT, AFT, GSTAT, RCT, CIC, SEBI_ADJ, ITAT, NCLT/NCLAT, NGT, SAT, CAT, CESTAT, DRT, CCI, and IBBI",
+      description: "813,215 Parquet / 813,250 LanceDB matters across 15 populated forums (NCLAT, NCLT, ITAT, NGT, SAT, CAT, CESTAT, DRT, CCI, IBBI…) plus 9 CAPTCHA-walled directories",
       url: `${SITE}/corpus/`,
       keywords: ["Tribunals", "NCDRC", "NCLT", "ITAT", "NGT", "SAT", "GSTAT"],
       license: "CC-BY-4.0",
@@ -212,7 +212,7 @@ export const architectureSchema = {
   "@type": ["SoftwareApplication", "APIReference"],
   name: "Nyaya Architecture",
   description:
-    "Database-free legal MCP pipeline: SQLite FTS5, 5 LanceDB BM25 tables (with opt-in hybrid RRF), DuckDB ZSTD Parquet, direct S3 pypdfium2 (with opt-in OCR), 15 MCP tools, 8 resources, 4 prompts, and optional /chat.",
+    "Database-free legal MCP pipeline: SQLite FTS5, 6 LanceDB float16 BAAI/bge-small-en-v1.5 ONNX + BM25 RRF tables, DuckDB ZSTD Parquet, direct S3/NCLAT pypdfium2 (with 15-page bounded OCR), 15 MCP tools, 9 resources, 4 prompts, and optional /chat.",
   url: `${SITE}/architecture/`,
   publisher: { "@id": ORG_ID },
   applicationCategory: "DeveloperApplication",
@@ -220,10 +220,10 @@ export const architectureSchema = {
   featureList: [
     "QueryAnalyzer with Indian statute aliases, 148 criminal & 33 Income-tax 1961↔2025 concordances",
     "Baked read-only SQLite FTS5 + Citation Graph + 58 CPC Orders + point-in-time as_of + CauseListStore",
-    "5 LanceDB native Rust BM25 FTS tables (incl. tribunal_chunks & cad_debates; hot_hc_limit=500,000) and DuckDB ZSTD Parquet",
-    "Direct AWS Open Data S3 PDF extraction via Apache-2.0 pypdfium2 + 256 MB disk zstd LRU cache + opt-in OCR",
-    "OWASP LLM01 <corpus_text> framing, s. 228A / BNS s. 72 exclusions, and BYO live-docket adapter",
-    "15 read-only MCP tools, 8 nyaya:// resources, and 4 prompts over uvx stdio or HTTP /mcp",
+    "6 LanceDB tables (2.27M+ chunks: core_provisions, sc_chunks, hc_hot_chunks [hot_hc_limit=200,000], tribunal_chunks, cad_debates with float16 ONNX + BM25; state_acts_regulators BM25 FTS) and DuckDB ZSTD Parquet (102.66M+ rows)",
+    "Direct AWS Open Data S3 & NCLAT PDF extraction via Apache-2.0 pypdfium2 + 256 MB disk zstd LRU cache + 15-page bounded OCR",
+    "OWASP LLM01 <corpus_text> framing, s. 228A / BNS s. 72 exclusions, DPDP Act 2023 drops, and BYO live-docket adapter",
+    "15 read-only MCP tools, 9 nyaya:// resources (incl. fir-portals), and 4 prompts over uvx stdio or HTTP /mcp",
   ],
   provider: { "@id": ORG_ID },
   softwareVersion: API_VERSION,
@@ -247,7 +247,7 @@ export const faqSchema = {
       name: "How does Nyaya handle scanned or image-only court PDFs?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "Direct AWS Open Data PDFs are extracted on demand with Apache-2.0 pypdfium2. By default, documents yielding fewer than 50 characters per page (common in pre-2010 scanned High Court orders) are rejected as scanned_image_only (text_unavailable_metadata_only). Self-hosted deployments can opt into Apache-2.0 OCR (Tesseract or RapidOCR) via NYAYA_ENABLE_OCR=1.",
+        text: "Direct AWS Open Data and NCLAT PDFs are extracted on demand with Apache-2.0 pypdfium2. Documents yielding fewer than 50 characters per page (common in pre-2010 scanned High Court orders) are automatically transcribed via Apache-2.0 OCR (NYAYA_ENABLE_OCR=true default, bounded to 15 pages per request using the first 10 + last 5 pages; pass page_start/page_end for specific slices). Set NYAYA_ENABLE_OCR=false to return scanned_image_only without OCR.",
       },
     },
     {
@@ -279,7 +279,7 @@ export const faqSchema = {
       name: "How often is the corpus updated?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "The Supreme Court, High Court, NCDRC/NCLAT tribunal, e-Gazette, SCI cause-list, and central legislation delta feeds among the 19 sources in sources.lock.yaml follow a daily scheduled ingest; other packs refresh with their upstream releases. Updates ship as versioned corpus releases after an 8-suite verification gate. The current published baseline is corpus-v2026.11.25-p1. Coverage is a release snapshot, not a real-time feed (unless a user configures a BYO live docket endpoint).",
+        text: "The Supreme Court, High Court, NCDRC/NCLAT tribunal, e-Gazette, daily cause-list (Mon–Sat 06:00 IST via cause-list-refresh.yml), and central legislation delta feeds among the 23 sources in sources.lock.yaml follow a daily scheduled ingest; other packs refresh with their upstream releases. Updates ship as versioned corpus releases after an 8-suite verification gate. The current published baseline is corpus-v2026.12.01-v22. Coverage is a release snapshot, not a real-time feed (unless a user configures a BYO live docket endpoint).",
       },
     },
     {
@@ -287,7 +287,7 @@ export const faqSchema = {
       name: "Do I need an account or an API key to use Nyaya?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "No. There are no accounts or sign-in anywhere in the product, and local MCP use needs no LLM or embedding keys; default retrieval is purely lexical over local indexes (with optional opt-in hybrid BM25+vector RRF and BYO live-docket keys). The hosted chat uses the server's own model key; you never share credentials with the service.",
+        text: "No. There are no accounts or sign-in anywhere in the product, and local MCP use needs no LLM or embedding API keys; default retrieval runs hybrid BM25 + local 384-dim quantized ONNX embeddings (BAAI/bge-small-en-v1.5) completely locally (with NYAYA_HYBRID_SEARCH=false to opt out to pure lexical). The hosted chat uses the server's own model key; you never share credentials with the service.",
       },
     },
     {

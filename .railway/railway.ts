@@ -4,12 +4,16 @@ import { defineRailway, github, preserve, project, service } from "railway/iac";
 // for the deprecated railway.toml Config-as-Code, which Railway stops reading
 // on 2026-12-01.
 //
-// Single-service Railway architecture (database-free, sleep-on-idle):
+// Single-service Railway architecture (database-free, sleep-on-idle, v2.2.0):
 // - One service, one origin: the root multi-stage Dockerfile builds the Next.js
 //   SPA (Node 20 stage) and the Python 3.12 Debian-slim MCP runtime with a baked
-//   read-only SQLite core (~250 MB) + pre-installed DuckDB httpfs extension,
-//   then serves the SPA + REST + /mcp + optional /chat from a single uvicorn
-//   process (`nyaya.cli --transport http`).
+//   read-only SQLite core (corpus-v2026.12.01-v22: 363,448 citation edges,
+//   48,131 SC judgments, 41,190 provisions, 43 daily cause lists, 89 courts,
+//   9 nyaya:// resources incl. fir-portals), pre-installed DuckDB httpfs
+//   extension, tesseract-ocr, and pre-cached BAAI/bge-small-en-v1.5 ONNX
+//   embeddings in /app/models (`FASTEMBED_CACHE_PATH=/app/models`), then serves
+//   the SPA + REST + /mcp + optional /chat from a single uvicorn process
+//   (`nyaya.cli --transport http`).
 // - Attach a Railway Storage Bucket (Tigris S3, private) to this service and
 //   set the dashboard deployment region to `asia-southeast1` (Singapore) for
 //   minimal RTT to Indian users and AWS `ap-south-1` (Mumbai) Open Data PDFs.
@@ -37,12 +41,15 @@ export default defineRailway(() =>
         // Keep sleep-on-idle (sleepApplication) and IPv6 egress enabled.
         deploy: { sleepApplication: true, ipv6EgressEnabled: true },
         env: {
-          // Railway Storage Bucket (Tigris S3) cold tiers: 5 LanceDB native Rust
-          // BM25 FTS tables (`sc_chunks`, `hc_hot_chunks` with hot_hc_limit=500_000,
-          // `state_acts_regulators`, `tribunal_chunks`, `cad_debates`) + compacted
-          // ZSTD Parquet partitions (20.7M+ HC, 81M DDL District, 24 Tribunals &
-          // Consumer Commissions, 12 Regulators, SC mirror). preserve() keeps the live
-          // credentials configured in the Railway Variables tab.
+          // Railway Storage Bucket (Tigris S3) cold tiers: 6 LanceDB tables (2,277,037
+          // chunks total: `core_provisions` 40,939, `sc_chunks` 115,486,
+          // `hc_hot_chunks` 200,000, `cad_debates` 45,022, `tribunal_chunks` 813,250
+          // with float16 `BAAI/bge-small-en-v1.5` embeddings + native Rust BM25 FTS;
+          // `state_acts_regulators` 1,062,340 BM25 FTS only), compacted ZSTD Parquet
+          // partitions (102,663,418 rows / 442 partitions: 20,853,976 HC, 80,935,944
+          // DDL District, 813,215 Tribunals, 48,131 SC, 12,152 Regulators), and
+          // `current/cause_lists.jsonl` daily cache. preserve() keeps the live
+          // credentials configured in Railway Variables.
           NYAYA_BUCKET_ENDPOINT: preserve(),
           NYAYA_BUCKET_NAME: preserve(),
           NYAYA_BUCKET_ACCESS_KEY_ID: preserve(),
@@ -55,13 +62,15 @@ export default defineRailway(() =>
           NYAYA_CORE_SQLITE_SHA256: preserve(),
           // Right-most trusted proxy hop count (1 behind Railway edge).
           NYAYA_TRUSTED_PROXY_HOPS: "1",
-          // Academic/research-inclusive default (CC-BY-NC DDL 81M & ILDC tagged
-          // commercial_safe=false); set "true" for commercial-only lock.
+          // Academic/research-inclusive default (CC-BY-NC-SA-4.0 hosted corpus due to
+          // DDL 81M & ILDC/IL-TUR tagged commercial_safe=false); set "true" for
+          // commercial-only CC-BY-4.0 lock (see DATA_LICENSE.md).
           NYAYA_COMMERCIAL_SAFE_ONLY: "false",
-          // Optional v2.1 OCR & hybrid retrieval flags (disabled by default;
-          // pure lexical BM25 requires zero embedding keys or endpoints).
-          NYAYA_ENABLE_OCR: "false",
-          NYAYA_HYBRID_SEARCH: "false",
+          // v2.2.0 defaults: 15-page bounded Apache-2.0 OCR (`tesseract-ocr`) and
+          // hybrid BM25 + float16 `BAAI/bge-small-en-v1.5` ONNX RRF (pre-cached at
+          // `/app/models` via Dockerfile `FASTEMBED_CACHE_PATH`, zero API keys).
+          NYAYA_ENABLE_OCR: "true",
+          NYAYA_HYBRID_SEARCH: "true",
           NYAYA_EMBEDDING_ENDPOINT: preserve(),
           NYAYA_EMBEDDING_MODEL: preserve(),
           // Optional BYO official/licensed live docket adapter (get_cause_list live=true).

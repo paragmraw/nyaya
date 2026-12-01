@@ -1,10 +1,10 @@
 # nyaya-mcp
 
-An [MCP](https://modelcontextprotocol.io) server for Indian law (**v2.1.0**, package `nyaya-mcp`, Python `>=3.11.5`). Runs locally over `stdio` or as a stateless Railway HTTP server combining a baked SQLite FTS5 core, 5 LanceDB native Rust BM25 FTS tables (with optional opt-in hybrid vector RRF), DuckDB compacted ZSTD Parquet, and direct AWS Open Data PDF extraction (`pypdfium2`, plus opt-in Apache-2.0 OCR). Local/source (`uv run nyaya-mcp`), Docker, and hosted Streamable HTTP (`https://nyaya.parag.tech/mcp`) work immediately; PyPI (`nyaya-mcp`) and Official MCP Registry (`server.json`) artifacts publish via `.github/workflows/release-pypi.yml` on `v*` tags.
+An [MCP](https://modelcontextprotocol.io) server for Indian law (**v2.2.0**, package `nyaya-mcp`, Python `>=3.11.5`). Runs locally over `stdio` or as a stateless Railway HTTP server combining a baked SQLite FTS5 core, **6** LanceDB tables with float16 `BAAI/bge-small-en-v1.5` ONNX embeddings + native Rust BM25 RRF (`NYAYA_HYBRID_SEARCH=true` default), DuckDB compacted ZSTD Parquet, and direct AWS Open Data & NCLAT PDF extraction (`pypdfium2` + 15-page bounded Apache-2.0 OCR, `NYAYA_ENABLE_OCR=true` default). Local/source (`uv run nyaya-mcp`), Docker, and hosted Streamable HTTP (`https://nyaya.parag.tech/mcp`) work immediately; PyPI (`nyaya-mcp`) and Official MCP Registry (`server.json`) artifacts publish via `.github/workflows/release-pypi.yml` on `v*` tags or `workflow_dispatch`.
 
 > **Not legal advice.** `nyaya-mcp` is a legal research and citation-auditing tool. Always verify primary texts against the official Gazette and check subsequent judicial treatment before filing.
 
-## MCP v2.1 Surface (15 Tools · 8 Resources · 4 Prompts)
+## MCP v2.2 Surface (15 Tools · 9 Resources · 4 Prompts)
 
 ### 15 Tools
 
@@ -12,25 +12,25 @@ All 15 tools are read-only (`readOnlyHint=True`, `destructiveHint=False`, `idemp
 
 | Tool | Scope (`openWorldHint`) | Purpose |
 |---|---|---|
-| `search_statutes` | `True` (SQLite + Bucket LanceDB) | Lexical BM25 / exact-phrase search across Central Acts, Constitution, 36 State/UT Acts, CPC First Schedule, CAD debates, and 12 Regulators |
+| `search_statutes` | `True` (SQLite + Bucket LanceDB) | Hybrid BM25 + float16 ONNX RRF / exact-phrase search across Central Acts (`core_provisions`), Constitution, 36 State/UT Acts, CPC First Schedule, 12-vol CAD debates (`cad_debates`), and 12 Regulators |
 | `get_provision` | `True` | Verbatim section/article/schedule/order-rule + `StatutoryValidity` envelope + top cross-links; supports optional `as_of='YYYY-MM-DD'` point-in-time reconstruction |
 | `get_provisions_batch` | `False` (local SQLite core) | Partial-success batch fetch of up to 50 statutory provisions (`citations` or structured `requests`) with optional `as_of='YYYY-MM-DD'` reconstruction |
 | `browse_statute` | `True` | Search statute/regulator catalog, browse Act TOC, or paginate provisions |
 | `compare_provisions` | `False` (local SQLite core) | IPC↔BNS, CrPC↔BNSS, IEA↔BSA (**148** criminal mappings + BNSS `offence_classification`), and `ITAct1961↔ITAct2025` (**33** tax mappings + `ITAct2025 s.536` savings) with clause diffs & deltas |
 | `cross_reference` | `False` (local SQLite core) | Bidirectional statutory and judicial citation cross-references |
 | `get_provision_history` | `False` (local SQLite core) | Constitutional Amendments 1–106, statutory amendments, and judicial invalidation timelines |
-| `search_judgments` | `True` | Multi-facet search across SC (`38,292`), 25 High Courts (`20,696,054`), 24 Tribunals & Consumer Commissions, and DDL District Courts (`81M`) with `include_equivalent_provisions` and `binding_for_court` |
-| `get_judgment` | `True` | Windowed judgment reader (`overview`, `paragraphs`, `pages`, `search_within`, `docket`) with direct AWS S3 `pypdfium2` extraction |
+| `search_judgments` | `True` | Multi-facet hybrid BM25+vector RRF search across SC (`48,131`), 25 High Courts (`20,853,976`), 24 Tribunals & Consumer Commissions (`15` `populated`), and DDL District Courts (`80,935,944`) with `include_equivalent_provisions` and `binding_for_court` |
+| `get_judgment` | `True` | Windowed judgment reader (`overview`, `paragraphs`, `pages`, `search_within`, `docket` with `ecourts_url` & `fir_references`) with direct AWS S3 / NCLAT `pypdfium2` extraction and 15-page bounded Apache-2.0 OCR |
 | `get_judgments_batch` | `True` | Partial-success batch fetch of up to 20 judgments (`overview`, `paragraphs`, `pages`, `search_within`, `docket`), enforcing `check_publication_ban` and `<corpus_text>` framing |
-| `trace_precedent` | `False` (local SQLite core) | Citation graph (`cited_by` / `cites` / `both`), larger-bench filters, and quoting excerpts; always returns `precedent_status="unverified_automated"` |
-| `judgment_analytics` | `True` (DuckDB Parquet) | Closed-schema partition-guarded aggregations over SC, 20.7M+ HC, 81M DDL District, 24 Tribunals, and 12 Regulators (256 MB limit, 10s `con.interrupt()`) |
-| `get_cause_list` | `True` | Search Supreme Court & High Court daily cause lists locally (`cause_lists` SQLite table / `CauseListStore`) or via a configured BYO live docket endpoint (`live=True`) |
+| `trace_precedent` | `False` (local SQLite core) | Citation graph (`cited_by` / `cites` / `both`), larger-bench filters, quoting excerpts, and heuristic `treatment` (`referred`, `relied_on`, `distinguished`, `overruled`); always returns `precedent_status="unverified_automated"` |
+| `judgment_analytics` | `True` (DuckDB Parquet) | Closed-schema partition-guarded aggregations over `102,663,418` Parquet rows (`442` partitions): SC (`48,131`), HC (`20,853,976`), DDL District (`80,935,944`), Tribunals (`813,215`), and Regulators (`12,152`) (256 MB limit, 10s `con.interrupt()`) |
+| `get_cause_list` | `True` | Search daily cause lists across SQLite `cause_lists`, Railway Bucket `current/cause_lists.jsonl` (15-min TTL cache; `covered_forums`, `latest_date`), or a configured BYO live docket endpoint (`live=True`) |
 | `verify_citations` | `True` | Deterministic brief/citation audit (`VERIFIED`, `VERIFIED_REPEALED`, `VERIFIED_STRUCK_DOWN_OR_READ_DOWN`, `NOT_FOUND_IN_CORPUS`, `QUOTE_VERIFIED`, `QUOTE_MISMATCH`, etc.) |
-| `corpus_status` | `False` (local SQLite core) | Unified coverage matrix, backend health, and `commercial_safe` licensing metadata |
+| `corpus_status` | `False` (local SQLite core) | Unified coverage matrix (`cad_debates`, `cause_lists`, `populated_tribunals`), `retrieval_mode`, `COURTS` `data_status`, backend health, and dual-license `DATA_LICENSE.md` metadata |
 
-*Corpus & reference breadth (`v2.1.0` / `corpus-v2026.11.25-p1`): **63** entries in `courts_directory.yaml` (SC, 25 High Courts & 45 Benches, **24** Tribunals & Consumer Commissions including `NCDRC`/`SCDRC`/`DCDRC`, `DRAT`, `AFT`, `GSTAT`, `RCT`, `CIC`, `SEBI_ADJ`, 12 Regulators, and DDL District Courts), **58 CPC Orders** (`104` rules), **148** criminal concordance mappings, **33** `ITAct1961↔ITAct2025` mappings, **19** `sources.lock.yaml` entries, `1,569` central acts, `8,544` state acts, `12,152` regulator instruments, `40,353` core provisions, `38,292` SC judgments (`38k+`), `20,696,054` HC judgments (`20.7M+`), `813,168+` tribunal orders, `615` citation edges, and `9` judicial invalidations.*
+*Corpus & reference breadth (`v2.2.0` / `corpus-v2026.12.01-v22`): **89** `courts` rows in SQLite (**80** `populated`, **9** `directory_only_upstream_captcha`; **63** base entries in `courts_directory.yaml` covering SC, 25 High Courts & 45 Benches, **24** Tribunals & Consumer Commissions — 15 `populated` + 9 `directory_only_upstream_captcha` — 12 Regulators, and DDL District Courts), **36** State/UT CCTNS FIR portals in `fir_portals_directory.yaml`, **58 CPC Orders** (`104` rules), **148** criminal concordance mappings, **33** `ITAct1961↔ITAct2025` mappings, **23** `sources.lock.yaml` entries, `22,279` acts (`1,569` central, `8,544` state, `12,152` regulator instruments), `41,190` SQLite core provisions, `48,131` SC judgments (`48k+`), `20,853,976` HC judgments (`20.85M+`), `813,215` Parquet tribunal orders (`813,250` LanceDB chunks), `80,935,944` DDL District Court records (`80.9M+`), `45,022` `cad_debates` chunks, `363,448` citation edges, `43` daily cause-list entries (`KAR`: `12`, `NCLAT`: `31`), and `9` judicial invalidations.*
 
-### 8 `nyaya://` Resources
+### 9 `nyaya://` Resources
 
 - `nyaya://corpus/status`
 - `nyaya://statutes`
@@ -39,7 +39,8 @@ All 15 tools are read-only (`readOnlyHint=True`, `destructiveHint=False`, `idemp
 - `nyaya://amendment/{act}/{number}`
 - `nyaya://judgment/{identifier}`
 - `nyaya://judgment/{identifier}/paragraphs/{start}-{end}` *(capped at 30 paragraphs, 24,000 characters by default, 30,000-character maximum)*
-- `nyaya://courts` *(Supreme Court, 25 High Courts & 45 Benches, 24 Tribunals & Consumer Commissions, 12 Regulators, DDL state codes; 63 directory entries)*
+- `nyaya://courts` *(Supreme Court, 25 High Courts & 45 Benches, 24 Tribunals & Consumer Commissions with `data_status`, 12 Regulators, DDL state codes; 63 directory entries)*
+- `nyaya://directories/fir-portals` *(All 36 Indian States & UTs — 28 States + 8 UTs — official CCTNS police citizen FIR portals with *Youth Bar Association of India* (2016) 9 SCC 473 & DPDP Act 2023 legal notice)*
 
 ### 4 MCP Prompts
 
@@ -95,7 +96,7 @@ Optional `.env` loading: set `NYAYA_DOTENV=1` with the `dotenv` extra (`uv sync 
 | `/api/acts` | `GET` | Paginated statute & regulator catalog (`?jurisdiction=&category=&q=&limit=50&offset=0&commercial_safe_only=`, `limit` 1–200) |
 | `/api/judgments` | `GET` | Multi-tier judgment search (`?tier=sc\|hc\|tribunal\|district\|all&court=&year_from=&year_to=&q=&limit=50&offset=0&commercial_safe_only=`; `tier` defaults to `supreme_court`, `limit` clamped 1–100 with `JudgmentSearchQuery` returning up to 25 per page) |
 | `/api/analytics` | `GET` | Closed-schema DuckDB Parquet aggregations (`?dataset=sc\|hc\|district\|tribunal\|regulator&group_by=year\|disposal_nature\|court\|court_tier\|bench\|act\|case_type\|judge\|state\|district\|regulator&court=&state=&judge=&act=&year_from=&year_to=&top_n=25&commercial_safe_only=`; defaults `dataset=high_court`, `group_by=year`, `top_n` 1–100; 10s `con.interrupt()` timeout) |
-| `/api/tools` | `GET` | Introspected MCP surface (`total: 15`, `resources_count: 8`, `prompts_count: 4`) |
+| `/api/tools` | `GET` | Introspected MCP surface (`total: 15`, `resources_count: 9`, `prompts_count: 4`) |
 | `/api/health-summary` | `GET` | Always-200 health + corpus summary for frontend SWR hydration |
 
 When `NVIDIA_API_KEY` is set and `nyaya_chat` is installed, `http_app.py` also mounts the FastAPI chat sub-app at `/chat` (and serves the static Next.js SPA at `/` if `web/out` or `/app/web/out` exists).
@@ -118,9 +119,10 @@ All runtime settings are read lazily in `mcp/nyaya/config.py` (zero import-time 
 | `NYAYA_BUCKET_REGION`, `NYAYA_BUCKET_URL_STYLE` | `auto`, `vhost` (`vhost` \| `path`) | S3 region and addressing style (`vhost` for Railway/Tigris, `path` for MinIO) |
 | `PORT` | `8000` | HTTP server bind port |
 | `NYAYA_TRUSTED_PROXY_HOPS` | `1` | Right-most trusted proxy hop count for `X-Forwarded-For` / `X-Forwarded-Proto` |
-| `NYAYA_ENABLE_OCR` | `false` | Optional opt-in Apache-2.0 OCR fallback (`tesseract` CLI or `rapidocr_onnxruntime`) for scanned pre-2010 PDFs |
-| `NYAYA_HYBRID_SEARCH` | `false` | Optional opt-in hybrid BM25 + vector Reciprocal Rank Fusion (uses offline `HashedNgramEmbeddingProvider` when no endpoint is set) |
-| `NYAYA_EMBEDDING_ENDPOINT` | unset | Optional OpenAI-compatible `/embeddings` endpoint URL (used only when `NYAYA_HYBRID_SEARCH=true`) |
+| `NYAYA_ENABLE_OCR` | `true` | Apache-2.0 OCR fallback (`tesseract` CLI or `rapidocr_onnxruntime`), bounded to 15 pages per request (first 10 + last 5) for scanned pre-2010 PDFs; set `false` to disable |
+| `NYAYA_HYBRID_SEARCH` | `true` | Hybrid BM25 + float16 vector Reciprocal Rank Fusion via local `BAAI/bge-small-en-v1.5` ONNX (`fastembed`; falls back to `HashedNgramEmbeddingProvider` if offline without cache; set `false` for pure lexical BM25) |
+| `FASTEMBED_CACHE_PATH` | `/app/models` (in container) else fastembed default | Cache directory holding pre-downloaded `BAAI/bge-small-en-v1.5` ONNX weights for offline/read-only containers |
+| `NYAYA_EMBEDDING_ENDPOINT` | unset | Optional OpenAI-compatible `/embeddings` endpoint URL (overrides local FastEmbed when `NYAYA_HYBRID_SEARCH=true`) |
 | `NYAYA_EMBEDDING_MODEL` | unset | Optional embedding model name for `NYAYA_EMBEDDING_ENDPOINT` |
 | `NYAYA_LIVE_DOCKET_API_URL` | unset | Optional BYO official/licensed live docket & cause-list endpoint URL for `get_cause_list(live=True)` (also accepts `NYAYA_LIVE_DOCKET_URL` fallback) |
 | `NYAYA_LIVE_DOCKET_API_KEY` | unset | Optional bearer API key for `NYAYA_LIVE_DOCKET_API_URL` |
@@ -131,25 +133,28 @@ All runtime settings are read lazily in `mcp/nyaya/config.py` (zero import-time 
 ## Storage, PDF Fetcher & HTTP Security
 
 - **3-Tier Hybrid Corpus (`mcp/nyaya/storage/`):**
-  - `sqlite_store.py`: Read-only immutable SQLite FTS5 core (`nyaya-core.sqlite`) with statutes, Constitution Amendments 1–106, CPC First Schedule (58 Orders / 104 rules), 148 criminal (`IPC/CrPC/IEA ↔ BNS/BNSS/BSA`) + 33 tax (`ITAct1961 ↔ ITAct2025`) concordance mappings, judicial invalidations, point-in-time reconstruction (`point_in_time.py`), SC metadata, `cause_lists` table, citation edges, and 63-entry courts directory.
-  - `lance_store.py`: Lazy LanceDB native Rust BM25 FTS reader over **5** tables (`sc_chunks`, `hc_hot_chunks` with `hot_hc_limit=500_000`, `state_acts_regulators`, `tribunal_chunks`, `cad_debates`), local or on Railway Bucket (`s3://<bucket>/lancedb`), plus opt-in hybrid BM25 + vector RRF (`retrieval/hybrid.py` when `NYAYA_HYBRID_SEARCH=true`).
-  - `duckdb_store.py` & `manifest.py`: Partition-pruned DuckDB `httpfs` over compacted ZSTD Parquet (`256MB` memory limit, `192MB` temp spill cap, `10s` `con.interrupt()` timeout). HC scans require a narrowing filter (`court`, `cnr`, `judge`, `act`, `party`, or `<=5`-year window); DDL District scans require `state`, `court`, `cnr`, or `<=5`-year window.
-- **Direct AWS S3 PDF Fetcher (`mcp/nyaya/storage/pdf_fetcher.py`):** `DirectS3PdfFetcher` fetches judgment PDFs directly over anonymous HTTPS from strictly allowlisted buckets (`indian-supreme-court-judgments`, `indian-high-court-judgments` under `data/pdf/year=...`) and official tribunal portals, enforcing `15 MiB` / `500`-page limits, `%PDF-` magic checks, `pypdfium2` text extraction with SCR header stripping & ligature repair (plus opt-in Apache-2.0 OCR when `NYAYA_ENABLE_OCR=true`), and a `256 MiB` zstd disk LRU (`lru.sqlite`).
+  - `sqlite_store.py`: Read-only immutable SQLite FTS5 core (`nyaya-core.sqlite`) with statutes, Constitution Amendments 1–106, CPC First Schedule (58 Orders / 104 rules), 148 criminal (`IPC/CrPC/IEA ↔ BNS/BNSS/BSA`) + 33 tax (`ITAct1961 ↔ ITAct2025`) concordance mappings, judicial invalidations, point-in-time reconstruction (`point_in_time.py`), SC metadata, `cause_lists` table, citation edges (`treatment` column), and 63-entry courts directory (`data_status`).
+  - `lance_store.py`: Lazy LanceDB reader over **6** tables (`2,277,037` chunks: `core_provisions` `40,939`, `sc_chunks` `115,486`, `hc_hot_chunks` `200,000`, `tribunal_chunks` `813,250`, and `cad_debates` `45,022` with float16 384-dim `BAAI/bge-small-en-v1.5` vectors + native Rust BM25 FTS; `state_acts_regulators` `1,062,340` BM25 FTS), local or on Railway Bucket (`s3://<bucket>/lancedb`), supporting hybrid RRF (`retrieval/hybrid.py`, enabled by default via `NYAYA_HYBRID_SEARCH=true`).
+  - `duckdb_store.py` & `manifest.py`: Partition-pruned DuckDB `httpfs` over compacted ZSTD Parquet (`102,663,418` rows across `442` partitions; `256MB` memory limit, `192MB` temp spill cap, `10s` `con.interrupt()` timeout). HC scans require a narrowing filter (`court`, `cnr`, `judge`, `act`, `party`, or `<=5`-year window); DDL District scans (`state=*/year=*.parquet`, `287` partitions) require `state`, `court`, `cnr`, or `<=5`-year window.
+- **Direct AWS S3 & Portal PDF Fetcher (`mcp/nyaya/storage/pdf_fetcher.py`):** `DirectS3PdfFetcher` fetches judgment PDFs directly over anonymous HTTPS from strictly allowlisted buckets (`indian-supreme-court-judgments`, `indian-high-court-judgments` under `data/pdf/year=...`) and official tribunal portals (incl. `efiling.nclat.gov.in`, `nclat.nic.in`), enforcing `15 MiB` / `500`-page limits, `%PDF-` magic checks, `pypdfium2` text extraction with SCR header stripping & ligature repair, **15-page bounded Apache-2.0 OCR** by default (`NYAYA_ENABLE_OCR=true`: first 10 + last 5 pages with `page_start`/`page_end` hint), and a slice/OCR-aware `256 MiB` zstd disk LRU (`lru.sqlite`).
 - **HTTP Middleware (`mcp/nyaya/ratelimit.py`, `mcp/nyaya/security_headers.py`):** Per-IP fixed-window rate limits (`120` reads, `30` MCP `POST`, `20` analytics, `15` chat `POST` req/min/IP; `50k`-key LRU or Redis via `REDIS_URL`, right-most `X-Forwarded-For`, unproxied loopback bypass), `1 MiB` (`1,048,576` B) streaming body-size cap, `X-Request-ID`, and CSP/XFO/COOP/CORP/proxy-aware HSTS headers.
 
 ## Ingestion Pipeline (`nyaya-ingest`)
 
-`nyaya-ingest` (available via `uv sync --extra ingest`) builds and verifies SQLite, LanceDB, and Parquet corpus artifacts offline or in `.github/workflows/ingest-refresh.yml`:
+`nyaya-ingest` (available via `uv sync --extra ingest`) builds and verifies SQLite, LanceDB, and Parquet corpus artifacts offline or in `.github/workflows/ingest-refresh.yml` (daily cause lists also refresh via `.github/workflows/cause-list-refresh.yml`):
 
 ```bash
 cd mcp
 uv sync --extra ingest
-uv run nyaya-ingest sync --tier daily --work-dir ./work        # Dattam SC/HC + PRS deltas (or --tier static for Vaquill/DDL/ILDC/CAD)
-uv run nyaya-ingest build-sqlite --work-dir ./work --out ./build/nyaya-core.sqlite   # fast: skips loading HC rows (served from Parquet)
-uv run nyaya-ingest build-lance-fts --work-dir ./work --out ./build/lancedb
-uv run nyaya-ingest compact-parquet --work-dir ./work --out ./build
+uv run nyaya-ingest sync --tier daily --work-dir ./work        # Dattam SC/HC + PRS + NCLAT + cause lists (or --tier static for Vaquill/DDL/IL-TUR/CAD/LeCNet)
+uv run nyaya-ingest build-citations --sqlite ./build/nyaya-core.sqlite --work-dir ./work   # LeCNet + resumable S3 SC PDF citation extraction
+uv run nyaya-ingest sync-cause-lists --work-dir ./work --publish-bucket                   # Daily CAPTCHA-free cause lists -> Railway Bucket
+uv run nyaya-ingest build-sqlite --work-dir ./work --out ./build/nyaya-core.sqlite        # skips loading HC/DDL rows (served from Parquet)
+uv run nyaya-ingest build-lance-fts --with-embeddings --hot-hc-limit 200000 --work-dir ./work --out ./build/lancedb
+uv run nyaya-ingest build-embeddings --out ./build/lancedb --vector-dtype float16         # standalone embedding backfill
+uv run nyaya-ingest compact-parquet --work-dir ./work --out ./build                       # zero-OOM DuckDB streaming compaction (HC 20.85M + DDL 80.9M)
 uv run nyaya-ingest verify-gate --build-dir ./build --strict   # enforces 8 Legal Integrity Gate suites & emits gate-pass.json with SHA-256s
-uv run nyaya-ingest publish --build-dir ./build --target all --tag v2026.11.22   # atomic blue/green swap on Railway Bucket + GitHub Releases
+uv run nyaya-ingest publish --build-dir ./build --target all --tag corpus-v2026.12.01-v22   # atomic blue/green swap on Railway Bucket + GitHub Releases
 
 # Or run the full pipeline end-to-end (with --fixture and --dry-run for hermetic testing):
 uv run nyaya-ingest all --fixture --dry-run
@@ -262,8 +267,8 @@ mcp/
 │   ├── storage/                    # sqlite_store, lance_store, duckdb_store, pdf_fetcher, point_in_time, cause_list_store, live_docket, manifest, memory_backend
 │   ├── retrieval/                  # query_analyzer, lexical_engine, hybrid, paragraph_bm25, ranking (RRF)
 │   ├── ingest/                     # lockfile, state, fetchers/, extract/, builders/, gate, publish, data/
-│   ├── tools/                      # 15 v2.1 MCP tool modules + fail-fast registry
-│   ├── resources/                  # 8 nyaya:// resources
+│   ├── tools/                      # 15 v2.2 MCP tool modules + fail-fast registry
+│   ├── resources/                  # 9 nyaya:// resources (incl. fir-portals)
 │   └── prompts/                    # 4 practitioner/student MCP prompts
 └── tests/
     ├── fixtures/mini_corpus/       # Synthetic offline SQLite + LanceDB + Parquet + PDF builder
@@ -272,4 +277,4 @@ mcp/
 
 ## License
 
-Code is **Apache-2.0** (`../LICENSE`). Bundled legal datasets retain upstream licenses and statutory permissions under **Indian Copyright Act, 1957 s. 52(1)(q)** and ***Eastern Book Company v. D.B. Modak*, (2008) 1 SCC 1** (including CC-BY-4.0 core compilations and CC-BY-NC research datasets `DDL 81M` and `ILDC`, filterable via `NYAYA_COMMERCIAL_SAFE_ONLY`). See [`../NOTICE`](../NOTICE) and [`../TRUSTED_SOURCES.md`](../TRUSTED_SOURCES.md).
+Code is **Apache-2.0** (`../LICENSE`). The hosted `nyaya-corpus` bundle is **CC-BY-NC-SA-4.0** due to inclusion of `ddl_81m` (`CC-BY-NC-SA-4.0`) and `ILDC`/`IL-TUR` (`CC-BY-NC-SA-4.0` / `CC-BY-NC-4.0`); commercial operators can self-host a **`CC-BY-4.0`** commercial-safe subset via `NYAYA_COMMERCIAL_SAFE_ONLY=1` / `--commercial-safe-only`. See [`../DATA_LICENSE.md`](../DATA_LICENSE.md), [`../NOTICE`](../NOTICE), and [`../TRUSTED_SOURCES.md`](../TRUSTED_SOURCES.md).

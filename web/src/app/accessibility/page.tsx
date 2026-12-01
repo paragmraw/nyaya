@@ -103,12 +103,14 @@ export default function AccessibilityPage() {
               inconsistent with the rest of the interface.
             </p>
             <p>
-              <strong>Scanned, image-only court PDFs are not transcribed by
-              default.</strong> Documents that are effectively images are
-              rejected by the extractor unless opt-in Apache-2.0 OCR
-              (<code>NYAYA_ENABLE_OCR=1</code>) is enabled, so on the hosted
-              service their content is not text-accessible at all, an
-              accuracy-versus-availability trade-off, documented on the{" "}
+              <strong>Scanned, image-only court PDFs use bounded OCR.</strong>{" "}
+              Documents yielding fewer than 50 extracted characters per page
+              trigger Apache-2.0 OCR by default (<code>NYAYA_ENABLE_OCR=true</code>),
+              bounded to 15 pages per request (first 10 and last 5 pages; pass{" "}
+              <code>page_start</code>/<code>page_end</code> for specific page
+              ranges). OCR accuracy depends on scan legibility, and if disabled
+              via <code>NYAYA_ENABLE_OCR=false</code> those PDFs return{" "}
+              <code>scanned_image_only</code>, documented on the{" "}
               <a href="/disclaimer/">Disclaimer page</a>.
             </p>
             <p>

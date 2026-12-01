@@ -85,13 +85,15 @@ export default function DisclaimerPage() {
           </div>
           <div className="stack">
             <p>
-              <strong>Scanned, image-only PDFs are rejected by default, not
-              OCR-guessed.</strong> Court documents that yield fewer than 50
-              characters per page (common in pre-2010 scanned High Court
-              orders) are returned as unavailable-for-extraction by default
-              rather than garbled machine text (self-hosted instances can
-              opt into Apache-2.0 OCR via <code>NYAYA_ENABLE_OCR=1</code>).
-              That protects accuracy and creates gaps.
+              <strong>Scanned, image-only PDFs use bounded 15-page OCR by default.</strong>{" "}
+              Court documents yielding fewer than 50 characters per page (common
+              in pre-2010 scanned High Court orders) are transcribed via
+              Apache-2.0 OCR (<code>NYAYA_ENABLE_OCR=true</code>, capped at 15
+              pages per request using the first 10 and last 5 pages; use{" "}
+              <code>page_start</code>/<code>page_end</code> for targeted slices).
+              OCR quality depends on scan clarity, and disabling OCR
+              (<code>NYAYA_ENABLE_OCR=false</code>) returns{" "}
+              <code>scanned_image_only</code> rather than machine-guessed text.
             </p>
             <p>
               <strong>Post-cutoff and unreported decisions return
