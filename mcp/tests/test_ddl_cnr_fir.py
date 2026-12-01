@@ -654,5 +654,23 @@ def test_duckdb_store_district_court_state_year_filters_and_union_by_name(tmp_pa
                 state="MH",
                 commercial_safe_only=True,
             )
+
+        # 6. 16-char CNR lookup falls back to district_court pruned by state + year
+        dc_ds, dc_row = store.lookup_judgment_by_id(
+            "DLST010000032016",
+            commercial_safe_only=False,
+        )
+        assert dc_ds == "district_court"
+        assert dc_row is not None
+        assert dc_row["case_id"] == "ddl:dl:2016:3"
+        assert store.lookup_judgment_by_id("DLST010000032016", commercial_safe_only=True) == (None, None)
+
+        from nyaya.tools.get_judgment import _duckdb_row_to_meta
+
+        dc_meta = _duckdb_row_to_meta(
+            "district_court", dc_row, analytics=store, fallback_id="DLST010000032016"
+        )
+        assert dc_meta.court_tier == "district_court"
+        assert dc_meta.provenance.commercial_safe is False
     finally:
         store.close()

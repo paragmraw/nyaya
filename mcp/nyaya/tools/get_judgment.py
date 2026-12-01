@@ -196,17 +196,29 @@ def _duckdb_row_to_meta(
     analytics: Any,
     fallback_id: str,
 ) -> JudgmentMeta:
-    court_tier: CourtTier = "tribunal" if dataset_name == "tribunal" else "high_court"
+    court_tier: CourtTier = (
+        "tribunal"
+        if dataset_name == "tribunal"
+        else ("district_court" if dataset_name == "district_court" else "high_court")
+    )
     ds_key = dataset_name or court_tier
     court_code = str(
         row.get("court_code")
         or row.get("forum_code")
-        or ("TRIBUNAL" if court_tier == "tribunal" else "HC")
+        or (
+            "TRIBUNAL"
+            if court_tier == "tribunal"
+            else ("DISTRICT" if court_tier == "district_court" else "HC")
+        )
     )
     court_name = _resolve_court_name(
         row.get("court_name"),
         court_code,
-        fallback="Tribunal" if court_tier == "tribunal" else "High Court",
+        fallback=(
+            "Tribunal"
+            if court_tier == "tribunal"
+            else ("District Court" if court_tier == "district_court" else "High Court")
+        ),
     )
     d_val = _parse_iso_date(row.get("decision_date"))
     yr_raw = row.get("year")

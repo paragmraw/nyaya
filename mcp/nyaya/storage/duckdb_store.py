@@ -699,7 +699,24 @@ class DuckDBStore:
                 offline_only=self.offline_only,
             )
             row = _query_partitions(parts, "upper(cnr) = ?", [cnr_upper])
-            return ("high_court", row) if row is not None else (None, None)
+            if row is not None:
+                return ("high_court", row)
+            if not cs_only and "district_court" in self.manifest.datasets:
+                dc_parts = resolve_partitions(
+                    self.manifest,
+                    "district_court",
+                    state=cnr_upper[:2],
+                    year_from=y_filter,
+                    year_to=y_filter,
+                    commercial_safe_only=False,
+                    base_dir=self.base_dir,
+                    s3_bucket=s3_bucket,
+                    offline_only=self.offline_only,
+                )
+                dc_row = _query_partitions(dc_parts, "upper(cnr) = ?", [cnr_upper])
+                if dc_row is not None:
+                    return ("district_court", dc_row)
+            return None, None
 
         # 3. HC neutral citation (e.g. 2023:DHC:888)
         parsed = parse_single_citation(ident)
