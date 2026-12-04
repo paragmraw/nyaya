@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
+import tempfile
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import duckdb
 import lancedb
 import pyarrow as pa
 
@@ -139,6 +144,90 @@ _CAD_DEBATES_SCHEMA = pa.schema(
 
 
 _CORE_PROVISIONS_SCHEMA = _STATE_ACTS_REGULATORS_SCHEMA
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_OR_ERROR_PREFIX_RE = re.compile(
+    r"^\s*(?:<html\b|<!DOCTYPE\b|\{\s*\"error\"|404\s+Not\s+Found)",
+    re.IGNORECASE,
+)
+_COMMERCIAL_HEADNOTE_RE = re.compile(
+    r"\b(?:SCC\s+Online|Manupatra|AIR\s+Headnote)\b",
+    re.IGNORECASE,
+)
+
+
+def _sql_lit(val: str) -> str:
+    return "'" + val.replace("'", "''") + "'"
+
+
+def _sql_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _is_clean_hc_text(text: str) -> bool:
+    if not text or not text.strip():
+        return False
+    if _HTML_OR_ERROR_PREFIX_RE.search(text):
+        return False
+    if _COMMERCIAL_HEADNOTE_RE.search(text):
+        return False
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\n\r\t")
+    return (printable / len(text)) >= 0.90
+
+
+def _normalize_hc_date_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    raw = str(val).strip()
+    if not raw or raw.lower() in ("none", "null", "nat", "nan"):
+        return None
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        try:
+            date.fromisoformat(raw[:10])
+            return raw[:10]
+        except ValueError:
+            pass
+    m = re.match(r"^(\d{2})[-/](\d{2})[-/](\d{4})", raw)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            return date(y, mo, d).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _is_hc_mobile_parquet(path: Path, root: Path) -> bool:
+    parts_low = [part.lower() for part in path.relative_to(root).parts]
+    return any(
+        "case_details-mobile" in part
+        or "case_details_mobile" in part
+        or "parquet_case_details" in part
+        for part in parts_low
+    )
+
+
+def _discover_hc_parquets(hc_staged_dir: Path) -> tuple[list[Path], list[Path]]:
+    if not hc_staged_dir.is_dir():
+        return [], []
+    all_parquets = sorted(p for p in hc_staged_dir.rglob("*.parquet") if p.is_file())
+    mobile_files = [p for p in all_parquets if _is_hc_mobile_parquet(p, hc_staged_dir)]
+    mobile_set = set(mobile_files)
+
+    meta_pq_dir = hc_staged_dir / "metadata" / "parquet"
+    if meta_pq_dir.is_dir():
+        web_files = sorted(
+            p for p in meta_pq_dir.rglob("*.parquet") if p.is_file() and p not in mobile_set
+        )
+        if web_files:
+            return web_files, mobile_files
+
+    web_files = [p for p in all_parquets if p not in mobile_set]
+    return web_files, mobile_files
 
 
 def _schema_with_optional_vector(
@@ -369,6 +458,362 @@ def _iter_hc_records(
             state.mark_doc_indexed(case_id, norm.text_sha256)
 
 
+def _iter_hc_records_streaming(
+    hc_staged_dir: Path | str,
+    *,
+    commercial_safe_only: bool,
+    hot_hc_limit: int,
+    state: IngestState | None,
+    memory_limit: str = "512MB",
+    threads: int = 2,
+) -> Iterator[dict[str, Any]]:
+    """Zero-OOM DuckDB streaming selector for staged High Court Parquet files."""
+    if hot_hc_limit <= 0:
+        return
+    hc_root = Path(hc_staged_dir)
+    web_files, mobile_files = _discover_hc_parquets(hc_root)
+    if not web_files:
+        return
+
+    with tempfile.TemporaryDirectory(prefix="nyaya-lance-duckdb-") as tmp_dir:
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute(f"SET memory_limit={_sql_lit(memory_limit)}")
+            con.execute(f"SET threads={max(1, int(threads))}")
+            con.execute(f"SET temp_directory={_sql_lit(tmp_dir)}")
+            con.execute("SET preserve_insertion_order=false")
+
+            web_list = ", ".join(_sql_lit(str(p)) for p in web_files)
+            con.execute(
+                f"CREATE OR REPLACE TEMP VIEW hc_web_raw AS "
+                f"SELECT * FROM read_parquet([{web_list}], union_by_name=true)"
+            )
+            desc_rows = con.execute("DESCRIBE SELECT * FROM hc_web_raw").fetchall()
+            cols = {str(r[0]).lower(): _sql_ident(str(r[0])) for r in desc_rows}
+
+            def _str_col(name: str, default_sql: str = "''") -> str:
+                if name in cols:
+                    return f"coalesce(trim(CAST({cols[name]} AS VARCHAR)), {default_sql})"
+                return default_sql
+
+            if "court" in cols and "court_code" in cols:
+                court_expr = (
+                    f"replace(coalesce(nullif(trim(CAST({cols['court']} AS VARCHAR)), ''), "
+                    f"nullif(trim(CAST({cols['court_code']} AS VARCHAR)), ''), 'HC'), '~', '_')"
+                )
+            elif "court" in cols:
+                court_expr = f"replace(coalesce(nullif(trim(CAST({cols['court']} AS VARCHAR)), ''), 'HC'), '~', '_')"
+            elif "court_code" in cols:
+                court_expr = f"replace(coalesce(nullif(trim(CAST({cols['court_code']} AS VARCHAR)), ''), 'HC'), '~', '_')"
+            else:
+                court_expr = "'HC'"
+
+            title_expr = _str_col("title")
+            if "text" in cols and "description" in cols:
+                raw_text_expr = (
+                    f"coalesce(nullif(trim(CAST({cols['text']} AS VARCHAR)), ''), "
+                    f"trim(CAST({cols['description']} AS VARCHAR)), '')"
+                )
+            elif "text" in cols:
+                raw_text_expr = _str_col("text")
+            elif "description" in cols:
+                raw_text_expr = _str_col("description")
+            else:
+                raw_text_expr = "''"
+
+            cnr_expr = f"upper({_str_col('cnr')})"
+            pdf_link_expr = _str_col("pdf_link")
+            case_id_col_expr = _str_col("case_id")
+            year_expr = (
+                f"coalesce(try_cast({cols['year']} AS INTEGER), 2024)"
+                if "year" in cols
+                else "2024"
+            )
+            if "decision_date" in cols:
+                dd_str = f"trim(CAST({cols['decision_date']} AS VARCHAR))"
+                dd_norm_expr = (
+                    f"coalesce("
+                    f"strftime(try_strptime(substr({dd_str}, 1, 10), '%Y-%m-%d'), '%Y-%m-%d'), "
+                    f"strftime(try_strptime(substr({dd_str}, 1, 10), '%d-%m-%Y'), '%Y-%m-%d'), "
+                    f"strftime(try_strptime(substr({dd_str}, 1, 10), '%d/%m/%Y'), '%Y-%m-%d'), "
+                    f"coalesce({dd_str}, ''))"
+                )
+            else:
+                dd_norm_expr = "''"
+
+            is_rep_expr = (
+                f"CASE WHEN coalesce(try_cast({cols['is_reportable']} AS BOOLEAN), TRUE) THEN 1 ELSE 0 END"
+                if "is_reportable" in cols
+                else "1"
+            )
+            bench_str_expr = (
+                f"coalesce(try_cast({cols['bench_strength']} AS BIGINT), 1)"
+                if "bench_strength" in cols
+                else "1"
+            )
+            comm_safe_expr = (
+                f"coalesce(try_cast({cols['commercial_safe']} AS BOOLEAN), TRUE)"
+                if "commercial_safe" in cols
+                else "TRUE"
+            )
+            has_text_expr = f"CASE WHEN trim({raw_text_expr}) != '' THEN 1 ELSE 0 END"
+            dedupe_id_expr = (
+                f"CASE WHEN {cnr_expr} != '' THEN {cnr_expr} "
+                f"ELSE coalesce(nullif({case_id_col_expr}, ''), {title_expr} || '|' || {pdf_link_expr}) END"
+            )
+            order_key_expr = (
+                f"coalesce(nullif({_str_col('order_number')}, ''), nullif({pdf_link_expr}, ''), '1')"
+            )
+
+            judge_expr = _str_col("judge")
+            author_judge_expr = (
+                f"coalesce(nullif({_str_col('author_judge')}, ''), {judge_expr})"
+                if "author_judge" in cols
+                else judge_expr
+            )
+            acts_cited_expr = (
+                f"CAST({cols['acts_cited']} AS VARCHAR[])"
+                if "acts_cited" in cols
+                else "CAST([] AS VARCHAR[])"
+            )
+
+            where_clauses = [f"{title_expr} != ''"]
+            if commercial_safe_only and "commercial_safe" in cols:
+                where_clauses.append(f"{comm_safe_expr} = TRUE")
+            where_sql = " AND ".join(where_clauses)
+
+            con.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE hc_hot AS
+                WITH deduped AS (
+                    SELECT
+                        {court_expr} AS _court_norm,
+                        {title_expr} AS _title,
+                        {raw_text_expr} AS _raw_text,
+                        {cnr_expr} AS _cnr,
+                        {pdf_link_expr} AS _pdf_link,
+                        {case_id_col_expr} AS _raw_case_id,
+                        {year_expr} AS _year,
+                        {dd_norm_expr} AS _decision_date,
+                        {is_rep_expr} AS _is_rep,
+                        {bench_str_expr} AS _bench_strength,
+                        {has_text_expr} AS _has_text,
+                        {author_judge_expr} AS _author_judge,
+                        {judge_expr} AS _judge,
+                        coalesce(nullif({_str_col('bench')}, ''), 'Principal') AS _bench,
+                        {_str_col('disposal_nature')} AS _disposal_nature,
+                        {_str_col('neutral_citation')} AS _neutral_citation,
+                        {_str_col('air_citation')} AS _air_citation,
+                        {_str_col('scc_citation')} AS _scc_citation,
+                        {acts_cited_expr} AS _acts_cited,
+                        {comm_safe_expr} AS _commercial_safe,
+                        coalesce(nullif({_str_col('terms_status')}, ''), 'cleared') AS _terms_status,
+                        coalesce(nullif({_str_col('license_spdx')}, ''), 'CC-BY-4.0') AS _license_spdx,
+                        coalesce(nullif({_str_col('source_id')}, ''), 'dattam_hc_judgments') AS _source_id,
+                        coalesce(nullif({_str_col('source_url')}, ''), 'https://indian-high-court-judgments.s3.ap-south-1.amazonaws.com') AS _source_url
+                    FROM hc_web_raw
+                    WHERE {where_sql}
+                    QUALIFY row_number() OVER (
+                        PARTITION BY {court_expr}, {dedupe_id_expr}, {dd_norm_expr}, {order_key_expr}
+                        ORDER BY {has_text_expr} DESC, {year_expr} DESC
+                    ) = 1
+                ),
+                ranked AS (
+                    SELECT
+                        *,
+                        row_number() OVER (
+                            PARTITION BY _court_norm
+                            ORDER BY _is_rep DESC, _bench_strength DESC, _has_text DESC,
+                                     _year DESC, _decision_date DESC, _title ASC
+                        ) AS _court_rank
+                    FROM deduped
+                )
+                SELECT * FROM ranked
+                ORDER BY _court_rank ASC, _court_norm ASC
+                LIMIT {int(hot_hc_limit)}
+                """
+            )
+
+            mob_join_sql = ""
+            mob_disp_expr = "h._disposal_nature"
+            if mobile_files:
+                mob_list = ", ".join(_sql_lit(str(p)) for p in mobile_files)
+                con.execute(
+                    f"CREATE OR REPLACE TEMP VIEW hc_mob_raw AS "
+                    f"SELECT * FROM read_parquet([{mob_list}], union_by_name=true)"
+                )
+                mob_cols = {
+                    str(r[0]).lower(): _sql_ident(str(r[0]))
+                    for r in con.execute("DESCRIBE SELECT * FROM hc_mob_raw").fetchall()
+                }
+                if "cnr" in mob_cols and "disposal_nature" in mob_cols:
+                    mob_cnr_col = mob_cols["cnr"]
+                    mob_disp_col = mob_cols["disposal_nature"]
+                    mob_join_sql = f"""
+                    LEFT JOIN (
+                        SELECT
+                            upper(trim(CAST({mob_cnr_col} AS VARCHAR))) AS _mob_cnr,
+                            max(nullif(trim(CAST({mob_disp_col} AS VARCHAR)), '')) AS _mob_disposal_nature
+                        FROM hc_mob_raw
+                        WHERE {mob_cnr_col} IS NOT NULL
+                          AND upper(trim(CAST({mob_cnr_col} AS VARCHAR))) IN (
+                              SELECT _cnr FROM hc_hot WHERE _cnr != ''
+                          )
+                        GROUP BY 1
+                    ) m ON h._cnr != '' AND h._cnr = m._mob_cnr
+                    """
+                    mob_disp_expr = "coalesce(nullif(h._disposal_nature, ''), m._mob_disposal_nature, '')"
+
+            cur = con.execute(
+                f"""
+                SELECT
+                    h._court_norm,
+                    h._title,
+                    h._raw_text,
+                    h._cnr,
+                    h._pdf_link,
+                    h._raw_case_id,
+                    h._year,
+                    h._decision_date,
+                    h._is_rep,
+                    h._bench_strength,
+                    h._author_judge,
+                    h._judge,
+                    h._bench,
+                    {mob_disp_expr} AS _disposal_nature,
+                    h._neutral_citation,
+                    h._air_citation,
+                    h._scc_citation,
+                    h._acts_cited,
+                    h._commercial_safe,
+                    h._terms_status,
+                    h._license_spdx,
+                    h._source_id,
+                    h._source_url
+                FROM hc_hot h
+                {mob_join_sql}
+                ORDER BY h._court_rank ASC, h._court_norm ASC
+                """
+            )
+
+            seen_case_ids: set[str] = set()
+            while True:
+                rows = cur.fetchmany(10_000)
+                if not rows:
+                    break
+                for (
+                    c_code,
+                    raw_title,
+                    raw_text,
+                    cnr_str,
+                    pdf_link,
+                    raw_case_id,
+                    yr_int,
+                    dec_raw,
+                    is_rep,
+                    bench_strength,
+                    author_judge,
+                    judge,
+                    bench,
+                    disposal_nature,
+                    neutral_citation,
+                    air_citation,
+                    scc_citation,
+                    acts_cited,
+                    comm_safe,
+                    terms_status,
+                    license_spdx,
+                    source_id,
+                    source_url,
+                ) in rows:
+                    yr_val = int(yr_int) if yr_int is not None else 2024
+                    c_code_str = str(c_code or "HC")
+                    cnr_clean = str(cnr_str or "").strip().upper()
+                    pdf_l = str(pdf_link or "").strip()
+                    dec_iso = _normalize_hc_date_str(dec_raw) or ""
+
+                    case_id = str(raw_case_id or "").strip()
+                    if not case_id:
+                        suffix = (
+                            cnr_clean
+                            or hashlib.sha1(f"{raw_title}:{pdf_l}".encode()).hexdigest()[:12]
+                        )
+                        case_id = f"hc:{yr_val}:{c_code_str}:{suffix}"
+                    if case_id in seen_case_ids:
+                        digest = hashlib.sha1(
+                            f"{pdf_l}:{dec_iso}:{len(seen_case_ids)}".encode()
+                        ).hexdigest()[:6]
+                        case_id = f"{case_id}:{digest}"
+                    seen_case_ids.add(case_id)
+
+                    title_norm = normalize_legal_record(str(raw_title or ""), doc_id=case_id)
+                    if (
+                        title_norm.blocked_by_publication_ban
+                        or not _is_clean_hc_text(title_norm.cleaned_text)
+                    ):
+                        continue
+
+                    desc_plain = _HTML_TAG_RE.sub(" ", str(raw_text or "")).strip()
+                    clean_desc = ""
+                    if desc_plain:
+                        desc_norm = normalize_legal_record(desc_plain, doc_id=case_id)
+                        if (
+                            not desc_norm.blocked_by_publication_ban
+                            and _is_clean_hc_text(desc_norm.cleaned_text)
+                        ):
+                            clean_desc = desc_norm.cleaned_text
+
+                    body_input = clean_desc or title_norm.cleaned_text
+                    row_meta = {
+                        "case_id": case_id,
+                        "title": title_norm.cleaned_text,
+                        "commercial_safe": bool(comm_safe),
+                    }
+                    norm = normalize_legal_record(body_input, doc_id=case_id, metadata=row_meta)
+                    if norm.blocked_by_publication_ban or not norm.cleaned_text:
+                        continue
+
+                    chunks = chunk_legal_text(norm.cleaned_text, doc_id=case_id)
+                    for ch in chunks:
+                        yield {
+                            "chunk_id": f"{case_id}:{ch.chunk_index}",
+                            "case_id": case_id,
+                            "year": yr_val,
+                            "decision_date": dec_iso,
+                            "title": title_norm.cleaned_text,
+                            "neutral_citation": str(neutral_citation or ""),
+                            "air_citation": str(air_citation or ""),
+                            "scc_citation": str(scc_citation or ""),
+                            "author_judge": str(author_judge or judge or ""),
+                            "bench_strength": int(bench_strength or 1),
+                            "opinion_type": "majority",
+                            "para_start": int(ch.para_start),
+                            "para_end": int(ch.para_end),
+                            "page_start": int(ch.page_start),
+                            "page_end": int(ch.page_end),
+                            "acts_cited": [str(a) for a in (acts_cited or [])],
+                            "text": ch.text,
+                            "commercial_safe": bool(comm_safe),
+                            "terms_status": str(terms_status or "cleared"),
+                            "license_spdx": str(license_spdx or "CC-BY-4.0"),
+                            "source_id": str(source_id or "dattam_hc_judgments"),
+                            "source_url": str(
+                                source_url
+                                or "https://indian-high-court-judgments.s3.ap-south-1.amazonaws.com"
+                            ),
+                            "text_sha256": ch.chunk_sha256,
+                            "court_code": c_code_str,
+                            "bench": str(bench or "Principal"),
+                            "cnr": cnr_clean,
+                            "disposal_nature": str(disposal_nature or ""),
+                            "is_reportable": bool(is_rep),
+                        }
+                    if state is not None:
+                        state.mark_doc_indexed(case_id, norm.text_sha256)
+        finally:
+            con.close()
+
+
 def _iter_state_reg_records(
     bundle: IngestInputBundle,
     *,
@@ -575,6 +1020,7 @@ def build_lance_fts_tables(
     embedding_provider: EmbeddingProvider | None = None,
     compute_embeddings: bool = False,
     vector_dtype: Literal["float16", "float32"] = "float16",
+    hc_staged_dir: Path | str | None = None,
 ) -> dict[str, int]:
     """Build the 6 canonical LanceDB tables (SC, HC, State/Regulators, Core Provisions, Tribunals,
     CAD Debates) with native Rust FTS indexes (``with_position=True``) and optional float16/float32 vectors.
@@ -608,15 +1054,25 @@ def build_lance_fts_tables(
         embedding_provider=eff_embedder,
         vector_dtype=vector_dtype,
     )
-    hc_count = _write_lance_table_batched(
-        db,
-        HC_HOT_CHUNKS_TABLE,
-        _iter_hc_records(
+    hc_records_iter = (
+        _iter_hc_records_streaming(
+            hc_staged_dir,
+            commercial_safe_only=commercial_safe_only,
+            hot_hc_limit=hot_hc_limit,
+            state=state,
+        )
+        if hc_staged_dir is not None
+        else _iter_hc_records(
             bundle,
             commercial_safe_only=commercial_safe_only,
             hot_hc_limit=hot_hc_limit,
             state=state,
-        ),
+        )
+    )
+    hc_count = _write_lance_table_batched(
+        db,
+        HC_HOT_CHUNKS_TABLE,
+        hc_records_iter,
         _HC_HOT_CHUNKS_SCHEMA,
         batch_size=batch_size,
         embedding_provider=eff_embedder,

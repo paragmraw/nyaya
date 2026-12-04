@@ -80,7 +80,7 @@ npm run build      # static export to web/out/
 
 ```text
 nyaya/
-├── .github/workflows/  # ci.yml, security.yml, ingest-refresh.yml
+├── .github/workflows/  # ci.yml, security.yml, release-pypi.yml, ingest-refresh.yml, cause-list-refresh.yml
 ├── .railway/           # Railway IaC (railway.ts)
 ├── .env.example        # Environment variable reference (zero secrets required for MCP)
 ├── Dockerfile          # Multi-stage Debian-slim build (Node 20 + Python 3.12)
