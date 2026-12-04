@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tempfile
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -354,115 +355,124 @@ def compact_hc_streaming(
     staged = Path(staged_dir)
     if not staged.is_dir():
         return []
-    parquet_files = sorted(p for p in staged.rglob("*.parquet") if p.is_file())
+    parquet_files = sorted(
+        p
+        for p in staged.rglob("*.parquet")
+        if p.is_file()
+        and not any(
+            "case_details-mobile" in part
+            or "case_details_mobile" in part
+            or "parquet_case_details" in part
+            for part in (s.lower() for s in p.relative_to(staged).parts)
+        )
+    )
     if not parquet_files:
         return []
 
     root_dir = Path(out_dir)
-    tmp_dir = root_dir / ".duckdb_tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(":memory:")
     partitions: list[dict[str, Any]] = []
-    try:
-        con.execute(f"SET memory_limit={_sql_lit(memory_limit)}")
-        con.execute(f"SET threads={max(1, int(threads))}")
-        con.execute(f"SET temp_directory={_sql_lit(str(tmp_dir))}")
-        con.execute("SET preserve_insertion_order=false")
+    with tempfile.TemporaryDirectory(prefix="nyaya-pq-duckdb-") as tmp_dir:
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute(f"SET memory_limit={_sql_lit(memory_limit)}")
+            con.execute(f"SET threads={max(1, int(threads))}")
+            con.execute(f"SET temp_directory={_sql_lit(tmp_dir)}")
+            con.execute("SET preserve_insertion_order=false")
 
-        rel_sql = _build_staged_relation_sql(parquet_files, [])
-        con.execute(f"CREATE OR REPLACE TEMP VIEW hc_raw AS {rel_sql}")
-        desc_rows = con.execute("DESCRIBE SELECT * FROM hc_raw").fetchall()
-        raw_cols = [str(r[0]) for r in desc_rows]
-        raw_cols_lower = {c.lower(): c for c in raw_cols}
+            rel_sql = _build_staged_relation_sql(parquet_files, [])
+            con.execute(f"CREATE OR REPLACE TEMP VIEW hc_raw AS {rel_sql}")
+            desc_rows = con.execute("DESCRIBE SELECT * FROM hc_raw").fetchall()
+            raw_cols = [str(r[0]) for r in desc_rows]
+            raw_cols_lower = {c.lower(): c for c in raw_cols}
 
-        c_col = (
-            _sql_ident(raw_cols_lower["court_code"])
-            if "court_code" in raw_cols_lower
-            else "'7_26'"
-        )
-        yr_expr = (
-            f"coalesce(try_cast({_sql_ident(raw_cols_lower['year'])} AS INTEGER), 2024)"
-            if "year" in raw_cols_lower
-            else "2024"
-        )
-        select_exprs = [
-            _sql_ident(c)
-            for c in raw_cols
-            if c.lower() != "commercial_safe"
-        ]
-        select_exprs.extend(
-            [
-                "TRUE AS commercial_safe",
-                f"replace(coalesce(CAST({c_col} AS VARCHAR), '7_26'), '~', '_') AS _hc_court_norm",
-                f"CASE WHEN {yr_expr} <= 0 THEN 'unknown' ELSE CAST(({yr_expr} // 10) * 10 AS VARCHAR) || 's' END AS _hc_decade",
-                f"{yr_expr} AS _hc_year_val",
-            ]
-        )
-        con.execute(
-            f"CREATE OR REPLACE TEMP VIEW hc_clean AS SELECT {', '.join(select_exprs)} FROM hc_raw"
-        )
-        groups = con.execute(
-            "SELECT _hc_court_norm, _hc_decade, min(_hc_year_val), max(_hc_year_val) "
-            "FROM hc_clean GROUP BY 1, 2 ORDER BY 1, 2"
-        ).fetchall()
-
-        order_cols = [c for c in ("year", "decision_date") if c in raw_cols_lower]
-        order_sql = (
-            " ORDER BY " + ", ".join(f"{c} DESC NULLS LAST" for c in order_cols)
-            if order_cols
-            else ""
-        )
-        cname_expr = (
-            f"max({_sql_ident(raw_cols_lower['court_name'])})"
-            if "court_name" in raw_cols_lower
-            else "''"
-        )
-
-        for c_norm, dec_label, y_min, y_max in groups:
-            safe_c = re.sub(r"[^A-Za-z0-9_-]", "_", str(c_norm))
-            rel_key = f"parquet/high_court/court={safe_c}/decade={dec_label}.parquet"
-            fpath = root_dir / rel_key
-            fpath.parent.mkdir(parents=True, exist_ok=True)
-            escaped_out = str(fpath).replace("'", "''")
-            c_override = (
-                f" REPLACE ({_sql_lit(str(c_norm))} AS court_code)"
+            c_col = (
+                _sql_ident(raw_cols_lower["court_code"])
                 if "court_code" in raw_cols_lower
-                else ""
+                else "'7_26'"
+            )
+            yr_expr = (
+                f"coalesce(try_cast({_sql_ident(raw_cols_lower['year'])} AS INTEGER), 2024)"
+                if "year" in raw_cols_lower
+                else "2024"
+            )
+            select_exprs = [
+                _sql_ident(c)
+                for c in raw_cols
+                if c.lower() != "commercial_safe"
+            ]
+            select_exprs.extend(
+                [
+                    "TRUE AS commercial_safe",
+                    f"replace(coalesce(CAST({c_col} AS VARCHAR), '7_26'), '~', '_') AS _hc_court_norm",
+                    f"CASE WHEN {yr_expr} <= 0 THEN 'unknown' ELSE CAST(({yr_expr} // 10) * 10 AS VARCHAR) || 's' END AS _hc_decade",
+                    f"{yr_expr} AS _hc_year_val",
+                ]
             )
             con.execute(
-                f"COPY (SELECT * EXCLUDE (_hc_court_norm, _hc_decade, _hc_year_val){c_override} "
-                f"FROM hc_clean WHERE _hc_court_norm = {_sql_lit(str(c_norm))} "
-                f"AND _hc_decade = {_sql_lit(str(dec_label))}{order_sql}) "
-                f"TO '{escaped_out}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                f"CREATE OR REPLACE TEMP VIEW hc_clean AS SELECT {', '.join(select_exprs)} FROM hc_raw"
             )
-            cnt_row = con.execute(
-                f"SELECT count(*) FROM read_parquet('{escaped_out}')"
-            ).fetchone()
-            cname_row = con.execute(
-                f"SELECT {cname_expr} FROM hc_clean WHERE _hc_court_norm = {_sql_lit(str(c_norm))} "
-                f"AND _hc_decade = {_sql_lit(str(dec_label))}"
-            ).fetchone()
-            row_cnt = int(cnt_row[0]) if cnt_row else 0
-            if row_cnt <= 0:
-                fpath.unlink(missing_ok=True)
-                continue
-            partitions.append(
-                {
-                    "court_code": str(c_norm),
-                    "court_name": str(cname_row[0] or "") if cname_row else "",
-                    "year_min": int(y_min) if y_min else 1950,
-                    "year_max": int(y_max) if y_max else 2029,
-                    "rows": row_cnt,
-                    "s3_key": rel_key,
-                    "public_url": f"{public_base_url.rstrip('/')}/{rel_key}"
-                    if public_base_url
-                    else None,
-                    "bytes": fpath.stat().st_size,
-                    "sha256": _sha256_file(fpath),
-                }
+            groups = con.execute(
+                "SELECT _hc_court_norm, _hc_decade, min(_hc_year_val), max(_hc_year_val) "
+                "FROM hc_clean GROUP BY 1, 2 ORDER BY 1, 2"
+            ).fetchall()
+
+            order_cols = [c for c in ("year", "decision_date") if c in raw_cols_lower]
+            order_sql = (
+                " ORDER BY " + ", ".join(f"{c} DESC NULLS LAST" for c in order_cols)
+                if order_cols
+                else ""
             )
-    finally:
-        con.close()
+            cname_expr = (
+                f"max({_sql_ident(raw_cols_lower['court_name'])})"
+                if "court_name" in raw_cols_lower
+                else "''"
+            )
+
+            for c_norm, dec_label, y_min, y_max in groups:
+                safe_c = re.sub(r"[^A-Za-z0-9_-]", "_", str(c_norm))
+                rel_key = f"parquet/high_court/court={safe_c}/decade={dec_label}.parquet"
+                fpath = root_dir / rel_key
+                fpath.parent.mkdir(parents=True, exist_ok=True)
+                escaped_out = str(fpath).replace("'", "''")
+                c_override = (
+                    f" REPLACE ({_sql_lit(str(c_norm))} AS court_code)"
+                    if "court_code" in raw_cols_lower
+                    else ""
+                )
+                con.execute(
+                    f"COPY (SELECT * EXCLUDE (_hc_court_norm, _hc_decade, _hc_year_val){c_override} "
+                    f"FROM hc_clean WHERE _hc_court_norm = {_sql_lit(str(c_norm))} "
+                    f"AND _hc_decade = {_sql_lit(str(dec_label))}{order_sql}) "
+                    f"TO '{escaped_out}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+                )
+                cnt_row = con.execute(
+                    f"SELECT count(*) FROM read_parquet('{escaped_out}')"
+                ).fetchone()
+                cname_row = con.execute(
+                    f"SELECT {cname_expr} FROM hc_clean WHERE _hc_court_norm = {_sql_lit(str(c_norm))} "
+                    f"AND _hc_decade = {_sql_lit(str(dec_label))}"
+                ).fetchone()
+                row_cnt = int(cnt_row[0]) if cnt_row else 0
+                if row_cnt <= 0:
+                    fpath.unlink(missing_ok=True)
+                    continue
+                partitions.append(
+                    {
+                        "court_code": str(c_norm),
+                        "court_name": str(cname_row[0] or "") if cname_row else "",
+                        "year_min": int(y_min) if y_min else 1950,
+                        "year_max": int(y_max) if y_max else 2029,
+                        "rows": row_cnt,
+                        "s3_key": rel_key,
+                        "public_url": f"{public_base_url.rstrip('/')}/{rel_key}"
+                        if public_base_url
+                        else None,
+                        "bytes": fpath.stat().st_size,
+                        "sha256": _sha256_file(fpath),
+                    }
+                )
+        finally:
+            con.close()
     return partitions
 
 

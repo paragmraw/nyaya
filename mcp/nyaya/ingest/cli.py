@@ -682,12 +682,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if cmd in ("build-lance", "build-lance-fts"):
+        hc_cand = Path(args.work_dir) / "raw" / "indian-high-court-judgments"
+        hc_staged_dir = hc_cand if (not args.fixture and hc_cand.is_dir()) else None
         bundle = (
             create_mini_ingest_input()
             if args.fixture
             else load_staged_ingest_bundle(
                 args.work_dir,
                 commercial_safe_only=bool(args.commercial_safe_only),
+                include_hc=hc_staged_dir is None,
                 include_ddl=False,
             )
         )
@@ -706,6 +709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             embedding_provider=eff_embedder,
             compute_embeddings=with_embeddings,
             vector_dtype="float16",
+            hc_staged_dir=hc_staged_dir,
         )
         return 0
 
@@ -774,12 +778,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(summary_counts, indent=2))
             return 0
 
+        hc_cand = Path(args.work_dir) / "raw" / "indian-high-court-judgments"
+        hc_staged_dir = hc_cand if (not args.fixture and hc_cand.is_dir()) else None
         bundle = (
             create_mini_ingest_input()
             if args.fixture
             else load_staged_ingest_bundle(
                 args.work_dir,
                 commercial_safe_only=bool(args.commercial_safe_only),
+                include_hc=hc_staged_dir is None,
                 include_ddl=False,
             )
         )
@@ -791,6 +798,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             embedding_provider=embedder,
             compute_embeddings=True,
             vector_dtype=args.vector_dtype,
+            hc_staged_dir=hc_staged_dir,
         )
         print(json.dumps(counts, indent=2))
         return 0
@@ -962,6 +970,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else load_staged_ingest_bundle(
                 args.work_dir,
                 commercial_safe_only=bool(args.commercial_safe_only),
+                include_hc=hc_staged_dir is None,
                 include_ddl=ddl_staged_dir is None,
             )
         )
@@ -976,6 +985,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             build_dir / "lancedb",
             input_data=bundle,
             commercial_safe_only=bool(args.commercial_safe_only),
+            hc_staged_dir=hc_staged_dir,
         )
         build_compacted_parquets(
             build_dir,

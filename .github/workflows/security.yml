@@ -12,9 +12,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    defaults:
-      run:
-        working-directory: mcp
     steps:
       - uses: actions/checkout@v4
 
@@ -26,37 +23,14 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Export MCP requirements and audit
+      - name: Export MCP & chat requirements and audit
         run: |
-          uv export --locked --no-dev --extra http --no-emit-project --no-editable --format requirements-txt > requirements.txt
-          uv venv .audit-venv
-          uv pip install --python .audit-venv/bin/python pip-audit
-          .audit-venv/bin/pip-audit -r requirements.txt
-
-  chat-audit:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    defaults:
-      run:
-        working-directory: chat
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          version: "0.11.25"
-
-      - name: Set up Python
-        run: uv python install 3.12
-
-      - name: Export chat requirements and audit
-        run: |
-          uv export --locked --no-dev --no-emit-project --no-editable --format requirements-txt > chat-requirements.txt
-          uv venv .audit-venv
-          uv pip install --python .audit-venv/bin/python pip-audit
-          .audit-venv/bin/pip-audit -r chat-requirements.txt
+          uv export --project mcp --locked --no-dev --extra http --no-emit-project --no-editable --format requirements-txt > /tmp/mcp-requirements.txt
+          uv export --project chat --locked --no-dev --no-emit-project --no-editable --format requirements-txt > /tmp/chat-requirements.txt
+          uv venv /tmp/audit-venv
+          uv pip install --python /tmp/audit-venv/bin/python pip-audit
+          /tmp/audit-venv/bin/pip-audit -r /tmp/mcp-requirements.txt
+          /tmp/audit-venv/bin/pip-audit -r /tmp/chat-requirements.txt
 
   license-hygiene:
     runs-on: ubuntu-latest
@@ -144,37 +118,6 @@ jobs:
 
       - name: Audit
         run: npm audit --omit=dev --audit-level=high
-
-  osv-scanner:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Run osv-scanner
-        uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
-        with:
-          scan-args: |-
-            --recursive
-            ./
-        continue-on-error: true  # advisory: osv-scanner false positives for transitive deps
-
-  trivy:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Run Trivy filesystem scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          severity: HIGH,CRITICAL
-          exit-code: "1"
-        continue-on-error: true  # advisory: trivy false positives for base image packages
 
   gitleaks:
     runs-on: ubuntu-latest

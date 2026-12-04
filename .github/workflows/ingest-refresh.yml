@@ -99,9 +99,13 @@ jobs:
         run: |
           WORK_DIR="${{ runner.temp }}/nyaya-ingest/work"
           BUILD_DIR="${{ runner.temp }}/nyaya-ingest/build"
+          echo "[$(date -u +%H:%M:%SZ)] Starting build-sqlite..."
           uv run --no-sync nyaya-ingest build-sqlite --work-dir "$WORK_DIR" --out "$BUILD_DIR/nyaya-core.sqlite"
-          uv run --no-sync nyaya-ingest build-lance-fts --work-dir "$WORK_DIR" --out "$BUILD_DIR/lancedb"
-          uv run --no-sync nyaya-ingest compact-parquet --work-dir "$WORK_DIR" --out "$BUILD_DIR/parquet"
+          echo "[$(date -u +%H:%M:%SZ)] Starting build-lance..."
+          uv run --no-sync nyaya-ingest build-lance --work-dir "$WORK_DIR" --out "$BUILD_DIR/lancedb"
+          echo "[$(date -u +%H:%M:%SZ)] Starting build-parquet..."
+          uv run --no-sync nyaya-ingest build-parquet --work-dir "$WORK_DIR" --out "$BUILD_DIR/parquet"
+          echo "[$(date -u +%H:%M:%SZ)] Build stages finished."
           if [ -f "$WORK_DIR/ingest_state.sqlite" ]; then
             cp "$WORK_DIR/ingest_state.sqlite" .ingest-state/ingest_state.sqlite
           fi
@@ -110,7 +114,7 @@ jobs:
         if: ${{ inputs.dry_run != true }}
         run: |
           BUILD_DIR="${{ runner.temp }}/nyaya-ingest/build"
-          uv run --no-sync nyaya-ingest verify-gate \
+          uv run --no-sync nyaya-ingest gate \
             --build-dir "$BUILD_DIR" \
             --strict \
             --report "$BUILD_DIR/gate-report.json"
