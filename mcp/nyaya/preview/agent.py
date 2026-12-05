@@ -39,6 +39,29 @@ MIN_RECOVERY_BUDGET_S = 8.0
 PARTIAL_PRESERVE_MIN_CHARS = 120
 RECOVERY_TOOL_TOTAL_CHARS = 10_000
 TOOL_START_ARGS_CHARS = 200
+_TOOL_TIMEOUT_MULTIPLIERS: dict[str, float] = {
+    "get_judgment": 75.0 / 45.0,
+    "get_judgments_batch": 75.0 / 45.0,
+    "verify_citations": 60.0 / 45.0,
+}
+
+
+def effective_tool_timeout_s(
+    tool_name: str,
+    settings: PreviewSettings,
+    remaining_turn_s: float,
+) -> float:
+    """Compute per-tool timeout scaled for slow PDF/audit tools and capped by turn budget."""
+    scaled = round(
+        settings.per_tool_timeout_s * _TOOL_TIMEOUT_MULTIPLIERS.get(tool_name, 1.0),
+        1,
+    )
+    turn_cap = (
+        remaining_turn_s
+        if remaining_turn_s < 5.0
+        else max(5.0, remaining_turn_s - 25.0)
+    )
+    return min(scaled, turn_cap)
 TRUNCATION_NOTE = (
     "\n\n> *Note: Output may be truncated due to an upstream connection interruption. "
     "Retry for a complete response.*"
@@ -624,24 +647,56 @@ async def run_preview_turn(
 
                 if valid_calls:
                     rem_now = max(0.0, turn_deadline - time.monotonic())
-                    per_tool_timeout = min(
-                        settings.per_tool_timeout_s,
-                        rem_now if rem_now < 5.0 else max(5.0, rem_now - 25.0),
-                    )
-                    records = await asyncio.gather(
-                        *(
-                            bridge.call_tool_logged(
-                                tc["id"],
-                                tc["name"],
-                                tc["args"],
-                                commercial_safe_only=req.commercial_safe_only,
-                                dedup_cache=dedup_cache,
-                                timeout_s=per_tool_timeout,
-                            )
-                            for tc in valid_calls
-                        )
-                    )
 
+                    async def _run_indexed_tool(
+                        idx: int,
+                        tc: dict[str, Any],
+                        timeout_s: float,
+                    ) -> tuple[int, ToolCallRecord]:
+                        rec = await bridge.call_tool_logged(
+                            tc["id"],
+                            tc["name"],
+                            tc["args"],
+                            commercial_safe_only=req.commercial_safe_only,
+                            dedup_cache=dedup_cache,
+                            timeout_s=timeout_s,
+                        )
+                        return idx, rec
+
+                    tasks: list[asyncio.Task[tuple[int, ToolCallRecord]]] = [
+                        asyncio.create_task(
+                            _run_indexed_tool(
+                                idx,
+                                tc,
+                                effective_tool_timeout_s(tc["name"], settings, rem_now),
+                            )
+                        )
+                        for idx, tc in enumerate(valid_calls)
+                    ]
+                    records_by_idx: dict[int, ToolCallRecord] = {}
+                    try:
+                        for done_task in asyncio.as_completed(tasks):
+                            idx, rec = await done_task
+                            records_by_idx[idx] = rec
+                            yield {
+                                "type": "tool_result",
+                                "id": rec.id,
+                                "name": rec.name,
+                                "summary": rec.summary,
+                                "raw_json": rec.raw_json,
+                                "is_error": rec.is_error,
+                                "duration_ms": rec.duration_ms,
+                                "jsonrpc_request": rec.jsonrpc_request,
+                                "jsonrpc_response": rec.jsonrpc_response,
+                            }
+                    finally:
+                        pending = [t for t in tasks if not t.done()]
+                        for t in pending:
+                            t.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+
+                    records = [records_by_idx[i] for i in range(len(valid_calls))]
                     per_tool_budget = max(
                         3_000,
                         min(
@@ -651,17 +706,6 @@ async def run_preview_turn(
                     )
 
                     for rec in records:
-                        yield {
-                            "type": "tool_result",
-                            "id": rec.id,
-                            "name": rec.name,
-                            "summary": rec.summary,
-                            "raw_json": rec.raw_json,
-                            "is_error": rec.is_error,
-                            "duration_ms": rec.duration_ms,
-                            "jsonrpc_request": rec.jsonrpc_request,
-                            "jsonrpc_response": rec.jsonrpc_response,
-                        }
                         raw_tool_payloads.append(rec.raw_text)
                         if not _is_error_record(rec):
                             successful_records.append(rec)

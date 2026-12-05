@@ -328,8 +328,8 @@ export type ChatMessage = {
 
 // ─── Fetch helpers ────────────────────────────────────────────────
 const FETCH_TIMEOUT_MS = 10_000;
-const MCP_CALL_TIMEOUT_MS = 35_000;
-const AUDIT_BRIEF_TIMEOUT_MS = 60_000;
+const MCP_CALL_TIMEOUT_MS = 80_000;
+const AUDIT_BRIEF_TIMEOUT_MS = 75_000;
 const API_MAX_RETRIES = 1;
 const API_RETRY_DELAY_MS = 400;
 const RETRYABLE_API_STATUSES = new Set([502, 503, 504]);

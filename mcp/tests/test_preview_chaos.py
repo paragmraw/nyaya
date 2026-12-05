@@ -16,7 +16,11 @@ from starlette.testclient import TestClient
 from nyaya import storage
 from nyaya.mcp_app import create_mcp
 from nyaya.models import JudgmentMeta
-from nyaya.preview.agent import TRUNCATION_NOTE, run_preview_turn
+from nyaya.preview.agent import (
+    TRUNCATION_NOTE,
+    effective_tool_timeout_s,
+    run_preview_turn,
+)
 from nyaya.preview.config import (
     HistoryTurn,
     PreviewSettings,
@@ -975,3 +979,143 @@ async def test_regression_call_tool_logged_zero_timeout_fails_immediately() -> N
     rec = await bridge.call_tool_logged("tc_zero", "get_provision", {"act": "IPC", "ref": "302"}, timeout_s=0.0)
     assert rec.is_error is True
     assert rec.raw_json["error"]["code"] == "tool_timeout"
+
+
+def test_effective_tool_timeout_defaults_scaling_and_turn_cap() -> None:
+    """effective_tool_timeout_s scales PDF/audit tools and respects remaining turn budget."""
+    defaults = PreviewSettings()
+    assert defaults.turn_budget_s == 120.0
+    assert defaults.per_tool_timeout_s == 45.0
+    assert effective_tool_timeout_s("search_statutes", defaults, 120.0) == 45.0
+    assert effective_tool_timeout_s("get_judgment", defaults, 120.0) == 75.0
+    assert effective_tool_timeout_s("get_judgments_batch", defaults, 120.0) == 75.0
+    assert effective_tool_timeout_s("verify_citations", defaults, 120.0) == 60.0
+
+    # Proportional scaling when per_tool_timeout_s is lowered (e.g. 0.15s in chaos tests)
+    scaled = PreviewSettings(per_tool_timeout_s=0.15)
+    assert effective_tool_timeout_s("search_statutes", scaled, 60.0) == 0.1
+    assert effective_tool_timeout_s("get_judgment", scaled, 60.0) == 0.2
+    assert effective_tool_timeout_s("verify_citations", scaled, 60.0) == 0.2
+
+    # Tight turn-budget cap: reserve 25s for synthesis (floor 5s), or exact remainder when <5s
+    assert effective_tool_timeout_s("get_judgment", defaults, 40.0) == 15.0
+    assert effective_tool_timeout_s("get_judgment", defaults, 27.0) == 5.0
+    assert effective_tool_timeout_s("search_statutes", defaults, 3.0) == 3.0
+
+
+@pytest.mark.asyncio
+async def test_chaos_progressive_tool_result_streaming_and_order_preservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fast tool_result yields before slow sibling finishes; model_messages preserves valid_calls order."""
+    backend = _build_chaos_backend()
+    mcp = create_mcp(backend=backend)
+    orig_call_tool = mcp.call_tool
+    allow_slow_finish = asyncio.Event()
+    slow_started = asyncio.Event()
+
+    async def _gated_call(name: str, args: dict[str, Any], **kwargs: Any):
+        if name == "search_statutes":
+            slow_started.set()
+            await asyncio.wait_for(allow_slow_finish.wait(), timeout=5.0)
+        return await orig_call_tool(name, args, **kwargs)
+
+    monkeypatch.setattr(mcp, "call_tool", _gated_call)
+    bridge = FastMCPBridge(mcp)
+
+    seen_bodies: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if len(seen_bodies) == 1:
+            return httpx.Response(
+                200,
+                content=_tool_call_sse(
+                    [
+                        ("tc_slow", "search_statutes", {"query": "murder"}),
+                        ("tc_fast", "get_provision", {"act": "IPC", "ref": "302"}),
+                    ]
+                ),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            content=_text_sse("IPC s. 302 punishes murder [[act: IPC, ref: s. 302]]."),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    settings = PreviewSettings(api_key="k", base_url="https://example.test/v1", turn_budget_s=60.0)
+    llm = OpenAICompatClient(settings, client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)))
+    events: list[dict[str, Any]] = []
+    async for ev in run_preview_turn(
+        PreviewTurnRequest(message="Explain IPC 302"),
+        settings,
+        bridge,
+        llm,
+        rid="c_stream",
+    ):
+        events.append(ev)
+        if ev["type"] == "tool_result" and ev["id"] == "tc_fast":
+            assert slow_started.is_set()
+            assert not allow_slow_finish.is_set()
+            allow_slow_finish.set()
+
+    tool_results = [e for e in events if e["type"] == "tool_result"]
+    assert [r["id"] for r in tool_results] == ["tc_fast", "tc_slow"]
+    leg2_tool_msgs = [m for m in seen_bodies[1]["messages"] if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in leg2_tool_msgs] == ["tc_slow", "tc_fast"]
+    assert events[-1] == {"type": "done"}
+
+
+@pytest.mark.asyncio
+async def test_chaos_progressive_tool_streaming_cancels_pending_tasks_on_early_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Closing the preview generator early cancels any still-pending tool tasks cleanly."""
+    backend = _build_chaos_backend()
+    mcp = create_mcp(backend=backend)
+    orig_call_tool = mcp.call_tool
+    slow_cancelled = asyncio.Event()
+
+    async def _cancellable_slow(name: str, args: dict[str, Any], **kwargs: Any):
+        if name == "search_statutes":
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                slow_cancelled.set()
+                raise
+        return await orig_call_tool(name, args, **kwargs)
+
+    monkeypatch.setattr(mcp, "call_tool", _cancellable_slow)
+    bridge = FastMCPBridge(mcp)
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=_tool_call_sse(
+                [
+                    ("tc_slow", "search_statutes", {"query": "murder"}),
+                    ("tc_fast", "get_provision", {"act": "IPC", "ref": "302"}),
+                ]
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    settings = PreviewSettings(api_key="k", base_url="https://example.test/v1", turn_budget_s=60.0)
+    llm = OpenAICompatClient(settings, client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)))
+    gen = run_preview_turn(
+        PreviewTurnRequest(message="Explain IPC 302"),
+        settings,
+        bridge,
+        llm,
+        rid="c_cancel",
+    )
+    try:
+        async for ev in gen:
+            if ev["type"] == "tool_result" and ev["id"] == "tc_fast":
+                break
+    finally:
+        await gen.aclose()
+
+    assert slow_cancelled.is_set()

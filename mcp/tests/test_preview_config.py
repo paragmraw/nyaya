@@ -69,11 +69,11 @@ def test_preview_settings_zero_secrets_and_env_fallback(monkeypatch: pytest.Monk
     reset_preview_settings_cache()
     s = get_preview_settings()
     assert s.ai_enabled is False
-    assert s.turn_budget_s == 90.0
+    assert s.turn_budget_s == 120.0
     assert s.timeout_s == 45.0
     assert s.max_tool_rounds == 3
     assert s.max_tool_chars == 16_000
-    assert s.per_tool_timeout_s == 25.0
+    assert s.per_tool_timeout_s == 45.0
     assert s.max_total_tool_chars == 24_000
     assert s.max_context_chars == 40_000
     assert s.is_nvidia_provider is True

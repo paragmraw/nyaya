@@ -946,3 +946,99 @@ test("cumulative hardTimeoutMs budget suppresses retry once overall deadline fir
   assert.equal(errors.length, 1);
   assert.match(errors[0].human, /too long to respond/);
 });
+
+test("progressive tool_result resets idle timer across fast-tool + slow-sibling burst (unlike ping)", async () => {
+  let now = 0;
+  let nextId = 1;
+  const activeTimers = new Map<number, { fireAt: number; ms: number; cb: () => void }>();
+  const clock = {
+    setTimeoutFn: (cb: () => void, ms: number) => {
+      const id = nextId++;
+      activeTimers.set(id, { fireAt: now + ms, ms, cb });
+      return id;
+    },
+    clearTimeoutFn: (handle: unknown) => {
+      if (typeof handle === "number") activeTimers.delete(handle);
+    },
+    advanceBy(ms: number) {
+      const target = now + ms;
+      while (true) {
+        let earliest: [number, { fireAt: number; ms: number; cb: () => void }] | null = null;
+        for (const entry of activeTimers.entries()) {
+          if (entry[1].fireAt <= target && (!earliest || entry[1].fireAt < earliest[1].fireAt)) {
+            earliest = entry;
+          }
+        }
+        if (!earliest) break;
+        const [id, timer] = earliest;
+        activeTimers.delete(id);
+        now = timer.fireAt;
+        timer.cb();
+      }
+      now = target;
+    },
+  };
+
+  const ctl = controlledStream();
+  const patches: ChatSessionPatch[] = [];
+  const errors: Array<{ human: string; rid: string }> = [];
+  const session = createChatSession({
+    streamTimeoutMs: 50_000,
+    hardTimeoutMs: 150_000,
+    maxRetries: 0,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+    fetchFn: async () => ({ ok: true, body: ctl.body.stream }),
+  });
+
+  const runP = session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (human, rid) => errors.push({ human, rid }),
+  });
+  await tick();
+
+  // Both tools start at t = 0.
+  ctl.push("tool_start", { id: "t_fast", name: "search_statutes", args: { query: "art 21" } });
+  ctl.push("tool_start", { id: "t_slow", name: "get_judgment", args: { id: "j1" } });
+  await tick();
+
+  // At t = 35s, fast sibling finishes while slow sibling is still running;
+  // progressive tool_result must reset the 50s idle timer (new deadline t = 85s).
+  clock.advanceBy(35_000);
+  ctl.push("tool_result", { id: "t_fast", name: "search_statutes", summary: "3 hits" });
+  await tick();
+
+  const idleDeadlinesAfterTool = [...activeTimers.values()]
+    .filter((t) => t.ms === 50_000)
+    .map((t) => t.fireAt);
+  assert.deepEqual(idleDeadlinesAfterTool, [85_000]);
+
+  // Advance past the original 50s idle deadline (to t = 60s): stream must remain alive.
+  clock.advanceBy(25_000);
+  assert.equal(errors.length, 0);
+
+  // Emit a keepalive ping at t = 60s; unlike tool_result, ping must NOT extend the 85s deadline.
+  ctl.push("ping", { ts: 1796480060 });
+  await tick();
+  const idleDeadlinesAfterPing = [...activeTimers.values()]
+    .filter((t) => t.ms === 50_000)
+    .map((t) => t.fireAt);
+  assert.deepEqual(idleDeadlinesAfterPing, [85_000]);
+
+  // At t = 80s (< 85s reset deadline), slow sibling completes and turn finishes cleanly.
+  clock.advanceBy(20_000);
+  ctl.push("tool_result", { id: "t_slow", name: "get_judgment", summary: "Loaded PDF" });
+  ctl.push("token", { content: "Landmark judgment analysis" });
+  ctl.push("done", {});
+  ctl.close();
+  await runP;
+
+  assert.equal(errors.length, 0);
+  assert.equal(last(patches, "content"), "Landmark judgment analysis");
+  assert.equal(last(patches, "contentFinal"), true);
+  const finalTools = last(patches, "tools") as ChatMessage["tools"];
+  assert.equal(finalTools.length, 2);
+  assert.ok(finalTools.every((t) => t.state === "result"));
+});

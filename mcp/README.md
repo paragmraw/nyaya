@@ -140,11 +140,11 @@ All runtime settings are read lazily in `mcp/nyaya/config.py` (zero import-time 
 | `NYAYA_PREVIEW_TEMPERATURE` | `0.1` | Sampling temperature for `/preview/turn` |
 | `NYAYA_PREVIEW_MAX_TOKENS` | `6144` | Max completion tokens per LLM leg |
 | `NYAYA_PREVIEW_TIMEOUT_S` | `45.0` | Per-attempt upstream LLM timeout in seconds |
-| `NYAYA_PREVIEW_TURN_BUDGET_S` | `90.0` | Total multi-round turn budget in seconds |
+| `NYAYA_PREVIEW_TURN_BUDGET_S` | `120.0` | Total multi-round turn budget in seconds |
 | `NYAYA_PREVIEW_MAX_HISTORY` | `8` | Max prior conversation turns sent to `/preview/turn` |
 | `NYAYA_PREVIEW_MAX_TOOL_ROUNDS` | `3` | Max tool-calling rounds per `/preview/turn` request |
 | `NYAYA_PREVIEW_MAX_TOOL_CHARS` | `16000` | Structure-aware per-tool context budget (`prune_for_model`) |
-| `NYAYA_PREVIEW_TOOL_TIMEOUT_S` | `25.0` | Per-tool execution timeout in seconds so sibling tools complete in parallel |
+| `NYAYA_PREVIEW_TOOL_TIMEOUT_S` | `45.0` | Base per-tool execution timeout in seconds so sibling tools complete in parallel (automatically scaled to `75.0s` for `get_judgment` / `get_judgments_batch` and `60.0s` for `verify_citations`, capped by remaining turn budget) |
 | `NYAYA_PREVIEW_MAX_TOTAL_TOOL_CHARS` | `24000` | Aggregate tool payload character cap across parallel tool calls |
 | `NYAYA_PREVIEW_MAX_CONTEXT_CHARS` | `40000` | Total synthesis prompt character budget after compacting oldest history turns |
 | `NYAYA_PREVIEW_SSE_KEEPALIVE_S` | `15.0` | Keepalive `ping` event interval on `/preview/turn` |
