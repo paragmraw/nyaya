@@ -1,18 +1,17 @@
 "use client";
 
-// ChatMessageView: renders a single chat turn (user or assistant). Since the
-// P4 decomposition this is a thin composition layer: the tool chips
-// (ToolChips), traces (Trace), citations (CitationList), error row
-// (ErrorRow) and markdown rendering (MarkdownContent) each live in their own
-// component; this file owns only the per-message layout and the
-// streaming-plain decision.
+// ChatMessageView: renders a single chat turn (user or assistant). It acts as
+// a thin composition layer: the tool chips (ToolChips), traces (Trace),
+// citations (CitationList), error row (ErrorRow), and markdown rendering
+// (MarkdownContent) each live in their own component; this file owns only the
+// per-message layout and the streaming-plain decision.
 //
 // Memoized: during streaming only the tail message's object identity changes
 // (updateAssistant replaces just that entry), so earlier bubbles skip
 // re-render entirely; their props keep identity. The streaming tail always
 // re-renders (its msg object changes each flush).
 
-import { memo, useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import { BalanceIcon, PersonIcon } from "./icons";
 import MarkdownContent from "./MarkdownContent";
 import ToolChips from "./ToolChips";
@@ -20,10 +19,11 @@ import Trace from "./Trace";
 import CitationList from "./CitationList";
 import ErrorRow from "./ErrorRow";
 import { normaliseMd } from "@/lib/markdown";
+import { getCollapsedPromptView } from "@/lib/chat/studio-helpers";
 import type { ChatMessage } from "@/lib";
 
 // Map backend status codes to user-friendly phase labels. Exported because
-// ChatPanel reuses it for the streaming tail's aria-live announcements.
+// AskTab reuses it for the streaming tail's aria-live announcements.
 export function phaseLabel(status: string): string {
   const labels: Record<string, string> = {
     thinking: "Thinking…",
@@ -36,6 +36,11 @@ export function phaseLabel(status: string): string {
 
 function ChatMessageViewImpl({ msg, isStreaming = false, onRetry }: { msg: ChatMessage; isStreaming?: boolean; onRetry?: () => void }) {
   const isBot = msg.role === "assistant";
+  const [userExpanded, setUserExpanded] = useState(false);
+  const promptView = useMemo(
+    () => (isBot ? null : getCollapsedPromptView(msg.content, userExpanded)),
+    [isBot, msg.content, userExpanded],
+  );
   // Streaming-plain: while this bubble is actively streaming and its content
   // is not yet the authoritative verified text, render raw pre-wrap text:
   // react-markdown re-parsing growing content per animation frame is O(n²).
@@ -76,7 +81,22 @@ function ChatMessageViewImpl({ msg, isStreaming = false, onRetry }: { msg: ChatM
             <MarkdownContent text={normalisedContent} plain={streamingPlain} />
           ) : null
         ) : (
-          msg.content
+          <>
+            <div className="user-prompt-text">{promptView?.displayText ?? msg.content}</div>
+            {promptView?.isLong && (
+              <div className="user-prompt-meta">
+                <span>{promptView.totalChars.toLocaleString()} chars</span>
+                <button
+                  type="button"
+                  className="user-prompt-toggle"
+                  aria-expanded={userExpanded}
+                  onClick={() => setUserExpanded((prev) => !prev)}
+                >
+                  {userExpanded ? "Collapse" : "Show full prompt"}
+                </button>
+              </div>
+            )}
+          </>
         )}
 
         {/* Failed run: humanised message (see humanizeError in chat.ts), an

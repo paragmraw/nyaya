@@ -29,15 +29,8 @@ jobs:
       - name: Install dependencies
         run: uv sync --extra http --extra ingest --dev
 
-      - name: Install chat sub-app
-        run: |
-          uv export --project ../chat --locked --no-dev --no-emit-project --no-editable --format requirements-txt > /tmp/chat-requirements.txt
-          uv pip install -r /tmp/chat-requirements.txt
-          uv pip install --no-deps -e ../chat
-          rm -f /tmp/chat-requirements.txt
-
       - name: Lint MCP (ruff)
-        run: uv run ruff check nyaya/ tests/
+        run: uv run ruff check nyaya/ tests/ eval/
 
       - name: Type check MCP (mypy)
         run: uv run mypy nyaya/
@@ -46,20 +39,8 @@ jobs:
         # Coverage floor (>= 78%) is enforced across the v2 test suite.
         run: uv run pytest --cov=nyaya --cov-report=term-missing --cov-report=xml --cov-fail-under=78
 
-      - name: Lint chat (ruff)
-        run: uv run ruff check ../chat/nyaya_chat/ ../chat/tests/ ../chat/eval/
-
-      - name: Type check chat (mypy)
-        run: uv run mypy ../chat/nyaya_chat/
-
-      - name: Test chat with coverage
-        # Coverage floor (>= 84%) is enforced across the v2 chat test suite.
-        run: uv run pytest ../chat/tests/ -v --cov=nyaya_chat --cov-report=term-missing --cov-fail-under=84
-        env:
-          NVIDIA_API_KEY: nvapi-test-key-for-ci
-
       - name: Offline retrieval eval
-        run: uv run python ../chat/eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus
+        run: uv run python eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus
 
       - name: Stdio JSON-RPC pipe smoke test (zero secrets)
         run: |
@@ -101,13 +82,6 @@ jobs:
 
       - name: Verify MCP lockfile is up to date
         run: uv lock --check
-
-      - name: Verify chat lockfile is up to date
-        # chat/uv.lock pins the image's chat deps (Dockerfile exports it with
-        # --locked) and its shared pins are constrained to mcp's; a stale
-        # chat lock would fail the docker build, so catch it here first.
-        run: uv lock --check
-        working-directory: chat
 
   web:
     runs-on: ubuntu-latest

@@ -4,11 +4,11 @@
 
 | Component | Scope | License | Commercial Use |
 |---|---|---|---|
-| **Nyaya Source Code** | All code in `mcp/`, `web/`, and `chat/` | **Apache-2.0** (see [`LICENSE`](LICENSE)) | Permitted |
+| **Nyaya Source Code** | All code in `mcp/` and `web/` | **Apache-2.0** (see [`LICENSE`](LICENSE)) | Permitted |
 | **Hosted `nyaya-corpus` Bundle** | Default full pre-built corpus (includes DDL 81M & ILDC/IL-TUR) | **CC-BY-NC-SA-4.0** | **Non-commercial only** (due to ShareAlike + NonCommercial terms of `ddl_81m` and `ILDC`/`IL-TUR`) |
 | **Commercial-Safe Corpus Subset** | Built or served with `NYAYA_COMMERCIAL_SAFE_ONLY=1` / `--commercial-safe-only` | **CC-BY-4.0** (with `CC0-1.0` & statutory `IN-S52-1-q` components) | Permitted |
 
-All **Nyaya** software source code under `mcp/`, `web/`, and `chat/` is licensed under the **Apache License, Version 2.0** (`Apache-2.0`).
+All **Nyaya** software source code under `mcp/` and `web/` is licensed under the **Apache License, Version 2.0** (`Apache-2.0`).
 
 The hosted **`nyaya-corpus`** data bundle is distributed under **`CC-BY-NC-SA-4.0`** because it bundles the **Development Data Lab (`ddl_81m`)** district court dataset (`CC-BY-NC-SA-4.0`) and **ILDC / IL-TUR** Supreme Court research annotations (`CC-BY-NC-4.0` / `CC-BY-NC-SA-4.0`). Under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0 license, the combined bundle inherits the `CC-BY-NC-SA-4.0` non-commercial and ShareAlike obligations.
 

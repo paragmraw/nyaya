@@ -23,14 +23,12 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Export MCP & chat requirements and audit
+      - name: Export MCP requirements and audit
         run: |
           uv export --project mcp --locked --no-dev --extra http --no-emit-project --no-editable --format requirements-txt > /tmp/mcp-requirements.txt
-          uv export --project chat --locked --no-dev --no-emit-project --no-editable --format requirements-txt > /tmp/chat-requirements.txt
           uv venv /tmp/audit-venv
           uv pip install --python /tmp/audit-venv/bin/python pip-audit
           /tmp/audit-venv/bin/pip-audit -r /tmp/mcp-requirements.txt
-          /tmp/audit-venv/bin/pip-audit -r /tmp/chat-requirements.txt
 
   license-hygiene:
     runs-on: ubuntu-latest
@@ -61,7 +59,7 @@ jobs:
               "psycopg-binary",
               "pgvector",
           }
-          for lock_path in ("mcp/uv.lock", "chat/uv.lock"):
+          for lock_path in ("mcp/uv.lock",):
               data = tomllib.loads(pathlib.Path(lock_path).read_text(encoding="utf-8"))
               pkgs = {str(pkg.get("name", "")).lower() for pkg in data.get("package", [])}
               hits = sorted(pkgs & banned)

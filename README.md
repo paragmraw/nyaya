@@ -2,7 +2,7 @@
 
 An open-source Indian legal research platform and [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server. Search Indian statutes, constitutional amendments, criminal-code transitions, tribunal/regulatory instruments, and Supreme Court & High Court judgments with citation verification, without running an external database or needing API keys for local use.
 
-**Live Explorer:** [nyaya.parag.tech](https://nyaya.parag.tech) · **Remote MCP:** `https://nyaya.parag.tech/mcp` · **Docs:** [MCP Server](mcp/README.md) · [Web Frontend](web/README.md) · [Chat Assistant](chat/README.md) · [Trusted Sources](TRUSTED_SOURCES.md) · [Data License](DATA_LICENSE.md) · [Security](SECURITY.md)
+**Live Explorer:** [nyaya.parag.tech](https://nyaya.parag.tech) · **Remote MCP:** `https://nyaya.parag.tech/mcp` · **Docs:** [MCP Server](mcp/README.md) · [Web Frontend](web/README.md) · [Trusted Sources](TRUSTED_SOURCES.md) · [Data License](DATA_LICENSE.md) · [Security](SECURITY.md)
 
 ---
 
@@ -24,7 +24,7 @@ An open-source Indian legal research platform and [Model Context Protocol (MCP)]
 
 - **Lawyers, legal researchers & students:** Compare repealed IPC/CrPC/IEA provisions against BNS/BNSS/BSA 2023 or ITAct1961 against ITAct2025, reconstruct statutes `as_of` a historical date, check whether a provision has been judicially struck down, search daily cause lists, trace Supreme Court precedent chains, and audit legal drafts for hallucinated citations.
 - **AI & MCP users (Claude Desktop, Cursor, IDEs):** Connect Nyaya via the hosted `/mcp` endpoint or run locally from source (`uv run --directory mcp nyaya-mcp`); PyPI (`nyaya-mcp`) and Official MCP Registry (`server.json`) releases publish via `.github/workflows/release-pypi.yml` on `v*` tags (`uvx nyaya-mcp`).
-- **Developers & legal-tech builders:** Self-host a single hardened container serving the web explorer, `/api/*` JSON endpoints, `/mcp` Streamable HTTP endpoint, and an optional `/chat` assistant, with `NYAYA_COMMERCIAL_SAFE_ONLY=1` to strictly exclude non-commercial research datasets (`DDL`, `ILDC`).
+- **Developers & legal-tech builders:** Self-host a single hardened container serving the 3-tab web explorer (AI `Ask` preview, zero-LLM `Direct MCP Runner` across all 15 tools, and `Brief Citation Auditor` up to 50,000 chars), `/api/*` JSON endpoints, `/mcp` Streamable HTTP endpoint, and `/preview/*` OpenAI-compatible SSE v2 preview, with `NYAYA_COMMERCIAL_SAFE_ONLY=1` to strictly exclude non-commercial research datasets (`DDL`, `ILDC`).
 
 ---
 
@@ -77,7 +77,7 @@ Common CLI options:
 
 ### 2. Run locally with Docker
 
-Runs the full stack (Web UI at `/`, REST API at `/api/*`, MCP at `/mcp`, and optional `/chat` when `NVIDIA_API_KEY` is set) inside a read-only container with a 1 GB memory limit and zero required secrets:
+Runs the full stack (Web UI at `/` with zero-LLM Direct MCP Runner & Brief Citation Auditor, REST API at `/api/*`, MCP at `/mcp`, and optional AI `Ask` preview at `/preview/turn` when an OpenAI-compatible key such as `NYAYA_PREVIEW_API_KEY` or `NVIDIA_API_KEY` is set) inside a read-only container with a 1 GB memory limit and zero required secrets:
 
 ```bash
 cp .env.example .env   # optional; works out of the box with zero secrets
@@ -94,21 +94,21 @@ docker run --rm -i --read-only --tmpfs /tmp:size=64m -w /tmp nyaya-mcp nyaya-mcp
 ### 3. Hosted access, local development & deployment
 
 - **Hosted instance:** Browse the corpus explorer at [nyaya.parag.tech](https://nyaya.parag.tech) or point HTTP-capable MCP clients to `https://nyaya.parag.tech/mcp`.
-- **Local development & tests:** See [`CONTRIBUTING.md`](CONTRIBUTING.md) and each component's README ([`mcp/README.md`](mcp/README.md), [`web/README.md`](web/README.md), [`chat/README.md`](chat/README.md)).
+- **Local development & tests:** See [`CONTRIBUTING.md`](CONTRIBUTING.md) and each component's README ([`mcp/README.md`](mcp/README.md), [`web/README.md`](web/README.md)).
 - **Cloud deployment & ingestion:** Infrastructure is declared in [`.railway/railway.ts`](.railway/railway.ts) and corpus build/publish commands (`nyaya-ingest`) are documented in [`mcp/README.md`](mcp/README.md).
 
 ---
 
 ## How it is built & architecture
 
-Nyaya is packaged as a single Python ASGI server (`mcp/`) that serves the MCP protocol, thin REST endpoints, the pre-built Next.js static frontend (`web/out/`), and an optional LangGraph chat router (`chat/`):
+Nyaya is packaged as a single Python ASGI server (`mcp/`) that serves the MCP protocol, thin REST endpoints (including zero-LLM Direct MCP tool calls and 50,000-character brief auditing), an optional model-agnostic `/preview` OpenAI-compatible AI assistant, and the pre-built Next.js static frontend (`web/out/`):
 
 ```text
   MCP Clients (stdio / HTTP) ──┐
   Web Browser (/)            ──┼──▶ Starlette ASGI Server (mcp/)
-  REST & Optional /chat      ──┘       ├── /mcp          (15 tools · 9 resources · 4 prompts)
-                                       ├── /api/*        (REST endpoints for web & clients)
-                                       ├── /chat/*       (Optional LangGraph + NVIDIA NIM)
+  REST & Optional /preview   ──┘       ├── /mcp          (15 tools · 9 resources · 4 prompts)
+                                       ├── /api/*        (REST, /api/mcp-preview/call, /api/audit-brief)
+                                       ├── /preview/*    (Optional OpenAI-compatible SSE v2 AI Ask)
                                        └── /             (Next.js 16 static export)
                                               │
                  ┌────────────────────────────┼────────────────────────────┐
@@ -125,15 +125,14 @@ Nyaya is packaged as a single Python ASGI server (`mcp/`) that serves the MCP pr
 
 | Component | Version | Role & Stack | Documentation |
 |---|---|---|---|
-| [`mcp/`](mcp/) | `2.2.0` | Core `nyaya-mcp` Python package: 15 MCP tools, 9 resources, 4 prompts, REST `/api/*`, SQLite/LanceDB (float16 FastEmbed RRF)/DuckDB/PDF (15p bounded OCR)/cause-list storage layers, security/rate-limit middleware, and `nyaya-ingest` CLI. | [`mcp/README.md`](mcp/README.md) |
-| [`web/`](web/) | `2.2.0` | Next.js 16 + React 19 static SPA (`web/out/`) providing the Home, Corpus Explorer, Citation Anatomy, and Architecture pages plus FAQ and legal/info pages (privacy, terms, disclaimer, accessibility, contact). | [`web/README.md`](web/README.md) |
-| [`chat/`](chat/) | `2.2.0` | Optional FastAPI + LangGraph assistant (`nyaya-chat`) using an 8-tool allowlist (over 15 canonical `TOOL_SCHEMAS`), shared citation verification, and `ChatNVIDIA` (mounted at `/chat` only when `NVIDIA_API_KEY` is set). | [`chat/README.md`](chat/README.md) |
+| [`mcp/`](mcp/) | `2.2.0` | Core `nyaya-mcp` Python package: 15 MCP tools, 9 resources, 4 prompts, REST `/api/*` (incl. `/api/mcp-preview/call` & `/api/audit-brief`), native `/preview` OpenAI-compatible 15-tool AI preview (`mcp/nyaya/preview/`), SQLite/LanceDB (float16 FastEmbed RRF)/DuckDB/PDF (15p bounded OCR)/cause-list storage layers, security/rate-limit middleware, offline retrieval eval (`mcp/eval/`), and `nyaya-ingest` CLI. | [`mcp/README.md`](mcp/README.md) |
+| [`web/`](web/) | `2.2.0` | Next.js 16 + React 19 static SPA (`web/out/`) providing the 3-tab MCP Preview Studio (`Ask`, `Direct MCP Runner`, `Brief Citation Auditor`), Corpus Explorer, Citation Anatomy, and Architecture pages plus FAQ and legal/info pages (privacy, terms, disclaimer, accessibility, contact). | [`web/README.md`](web/README.md) |
 
 ---
 
 ## Licensing, Sources & Security
 
-- **Dual licensing (Code vs. Corpus):** All `nyaya` source code (`mcp/`, `web/`, `chat/`) is **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)), while the default hosted `nyaya-corpus` bundle is **`CC-BY-NC-SA-4.0`** due to inclusion of `ddl_81m` (`CC-BY-NC-SA-4.0`) and `ILDC`/`IL-TUR` (`CC-BY-NC-SA-4.0` / `CC-BY-NC-4.0`). See [`DATA_LICENSE.md`](DATA_LICENSE.md) for the complete 23-dataset inventory.
+- **Dual licensing (Code vs. Corpus):** All `nyaya` source code (`mcp/` and `web/`) is **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)), while the default hosted `nyaya-corpus` bundle is **`CC-BY-NC-SA-4.0`** due to inclusion of `ddl_81m` (`CC-BY-NC-SA-4.0`) and `ILDC`/`IL-TUR` (`CC-BY-NC-SA-4.0` / `CC-BY-NC-4.0`). See [`DATA_LICENSE.md`](DATA_LICENSE.md) for the complete 23-dataset inventory.
 - **Legal corpus & exclusions:** Primary Indian statutes and judgments are reproduced under **Indian Copyright Act, 1957 s. 52(1)(q)** and ***Eastern Book Company v. D.B. Modak*, (2008) 1 SCC 1** (commercial reporter headnotes and s. 228A / BNS s. 72 / POCSO protected orders are excluded, and `ddl_81m` religion/caste inference columns are stripped at ingest). See [`TRUSTED_SOURCES.md`](TRUSTED_SOURCES.md).
 - **Commercial self-hosting:** Commercial deployments should set `NYAYA_COMMERCIAL_SAFE_ONLY=1` (or pass `--commercial-safe-only`) to exclude `commercial_safe=false` datasets (`ddl_81m`, `ildc`), yielding a commercial-safe **`CC-BY-4.0`** corpus subset.
 - **Security & prompt-injection isolation:** All retrieved legal text is framed as untrusted data (`<corpus_text ... trust="untrusted_primary_law">`, OWASP LLM01). Rate limits, streaming body caps, security headers, and vulnerability reporting are documented in [`SECURITY.md`](SECURITY.md).

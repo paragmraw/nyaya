@@ -8,7 +8,7 @@ under the Apache License, Version 2.0 (see LICENSE).
 Third-Party Legal Corpus & Dependency Attributions (Apache-2.0 Section 4(d))
 ================================================================================
 
-Nyaya's source code (mcp/, chat/, web/) is licensed under the Apache License,
+Nyaya's source code (mcp/, web/) is licensed under the Apache License,
 Version 2.0. Ingested and dual-published legal datasets retain the licenses
 and statutory permissions of their respective upstream sources, tracked per
 record in `provenance` (`license_spdx`, `commercial_safe`, `terms_status`).

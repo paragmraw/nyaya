@@ -88,10 +88,13 @@ def test_mcp_endpoint_reachable_and_initialize_handshake():
         assert msg["result"]["serverInfo"]["version"] == nyaya.__version__
 
 
-def test_mcp_instructions_mentions_24_tribunals_and_14_order_datasets():
+def test_mcp_instructions_mentions_24_tribunals_and_15_datasets():
     from nyaya.mcp_app import MCP_INSTRUCTIONS
 
-    assert "24 tribunals & Consumer Commissions (14 order datasets indexed)" in MCP_INSTRUCTIONS
+    assert "24 tribunals & Consumer Commissions (15 populated tribunal datasets)" in MCP_INSTRUCTIONS
+    assert "Supreme Court (48k+)" in MCP_INSTRUCTIONS
+    assert "25 High Courts (20.85M+)" in MCP_INSTRUCTIONS
+    assert "DDL District Courts (80.9M+ metadata)" in MCP_INSTRUCTIONS
 
 
 def test_cors_headers():

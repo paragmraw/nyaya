@@ -3,7 +3,7 @@
 // Failed-run row inside an assistant bubble: the humanised error message,
 // an optional request id for support, and the retry affordance. Extracted
 // from ChatMessage.tsx so the retry button markup lives in exactly one place
-// (the footer retry in ChatPanel reuses RetryButton instead of its former
+// (the footer retry in AskTab reuses RetryButton instead of its former
 // inline-styled duplicate, which also gains the .chat-retry focus/hover CSS).
 
 export function RetryButton({

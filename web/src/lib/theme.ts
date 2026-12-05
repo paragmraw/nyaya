@@ -6,8 +6,7 @@
 //
 // Everything here is plain CSS-variable-compatible CSS: the tokens live on
 // `:root` / `[data-theme]` selectors with no Tailwind-dependent syntax, so
-// P5's Tailwind/preflight removal cannot break it (handoff noted in the
-// task-9 report).
+// CSS preflight changes cannot break it.
 
 export const THEME_STORAGE_KEY = "nyaya-theme";
 

@@ -6,7 +6,7 @@ module.exports = {
   generateRobotsTxt: true,
   generateIndexSitemap: true,
   outDir: 'out',
-  exclude: ['/404', '/_not-found', '/_next/*', '/api/*', '/mcp', '/chat/*'],
+  exclude: ['/404', '/_not-found', '/_next/*', '/api/*', '/mcp', '/preview/*'],
   robotsTxtOptions: {
     policies: [{ userAgent: '*', allow: '/' }],
     additionalSitemaps: ['https://nyaya.parag.tech/sitemap.xml'],

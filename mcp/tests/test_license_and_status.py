@@ -56,7 +56,7 @@ def test_data_license_doc_completeness() -> None:
 
     # Source code vs hosted corpus licensing
     assert "Apache-2.0" in text
-    for pkg_dir in ("mcp/", "web/", "chat/"):
+    for pkg_dir in ("mcp/", "web/"):
         assert pkg_dir in text
     assert "nyaya-corpus" in text
     assert "CC-BY-NC-SA-4.0" in text

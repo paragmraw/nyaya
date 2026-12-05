@@ -2,7 +2,7 @@
 
 Single source of truth imported by MCP tools (``verify_citations``,
 ``get_provision``, ``get_judgment``), ingestion citation edge extraction, and
-``chat/nyaya_chat/citations.py``.
+the native MCP preview agent.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ class ParsedCitation(BaseModel):
     components: dict[str, str | int | None] = Field(default_factory=dict)
 
 
-# Static built-in alias table so chat/ and standalone callers work without SQLite.
+# Static built-in alias table so standalone callers work without SQLite.
 _DEFAULT_ALIAS_MAP: dict[str, str] = {
     "ipc": "IPC",
     "indian penal code": "IPC",
@@ -1286,13 +1286,122 @@ def _walk_payload(
             _walk_payload(v, aliases, out)
 
 
+_CIRCULAR_OR_NOTIF_RE = re.compile(
+    r"^(?P<kind>cir(?:cular)?|notif(?:ication)?)\.?\s*(?:no\.?\s*)?(?P<num>[A-Za-z0-9_./()-]+)$",
+    re.IGNORECASE,
+)
+_AMEND_NUM_RE = re.compile(
+    r"^(?:(?P<ord>\d{1,3})(?:st|nd|rd|th)\s+(?:constitutional\s+|constitution\s+)?amendment(?:\s+act)?|amendment\s+(?P<num>\d{1,3}))$",
+    re.IGNORECASE,
+)
+
+
+def _collect_dynamic_aliases(
+    node: Any,
+    aliases: dict[str, str],
+) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _collect_dynamic_aliases(item, aliases)
+        return
+    if not isinstance(node, dict) or node.get("error"):
+        return
+    for key in ("act", "short_name", "from_act", "to_act"):
+        val = node.get(key)
+        if isinstance(val, str) and val.strip():
+            clean = val.strip()
+            low = clean.lower()
+            if low not in aliases:
+                aliases[low] = clean
+    for v in node.values():
+        if isinstance(v, (dict, list)):
+            _collect_dynamic_aliases(v, aliases)
+
+
+def _index_extra_keys(
+    node: Any,
+    aliases: Mapping[str, str],
+    out: set[str],
+) -> None:
+    """Index AmendmentRecord numbers and Circular/Notification references."""
+    if isinstance(node, list):
+        for item in node:
+            _index_extra_keys(item, aliases, out)
+        return
+    if not isinstance(node, dict) or node.get("error"):
+        return
+
+    num = node.get("number")
+    if isinstance(num, int) and (
+        "amendment_id" in node
+        or "provisions_affected" in node
+        or "enactment_date" in node
+        or "year" in node
+    ):
+        raw_act = str(node.get("act") or "Constitution")
+        canon_act = _resolve_act_alias(raw_act, aliases)
+        out.add(f"amendment::{canon_act}::{num}")
+
+    act = node.get("act")
+    ref = node.get("ref")
+    if isinstance(act, str) and act.strip() and isinstance(ref, str) and ref.strip():
+        canon_act = _resolve_act_alias(act.strip(), aliases)
+        m_cir = _CIRCULAR_OR_NOTIF_RE.match(ref.strip())
+        if m_cir:
+            k_prefix = "circular" if m_cir.group("kind").lower().startswith("cir") else "notification"
+            out.add(f"{k_prefix}::{canon_act}::{m_cir.group('num').upper()}")
+
+    for v in node.values():
+        if isinstance(v, (dict, list)):
+            _index_extra_keys(v, aliases, out)
+
+
+def _extra_marker_keys(
+    act: str,
+    ref: str,
+    aliases: Mapping[str, str],
+) -> set[str]:
+    canon_act = _resolve_act_alias(act.strip(), aliases)
+    ref_clean = ref.strip()
+    keys: set[str] = set()
+
+    m_cir = _CIRCULAR_OR_NOTIF_RE.match(ref_clean)
+    if m_cir:
+        k_prefix = "circular" if m_cir.group("kind").lower().startswith("cir") else "notification"
+        keys.add(f"{k_prefix}::{canon_act}::{m_cir.group('num').upper()}")
+
+    m_am = _AMEND_NUM_RE.match(ref_clean)
+    if m_am:
+        num_str = m_am.group("ord") or m_am.group("num")
+        if num_str:
+            keys.add(f"amendment::{canon_act}::{int(num_str)}")
+
+    return keys
+
+
+def _build_aliases_for_payloads(
+    tool_payloads: Sequence[str],
+    alias_map: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    merged = _merged_alias_map(alias_map)
+    for content in tool_payloads:
+        if not content or not content.strip():
+            continue
+        try:
+            data = json.loads(content)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        _collect_dynamic_aliases(data, merged)
+    return merged
+
+
 def extract_grounded_keys(
     tool_payloads: Sequence[str],
     *,
     alias_map: Mapping[str, str] | None = None,
 ) -> set[str]:
     """Extract canonical citation/provision/judgment keys from serialized tool outputs."""
-    aliases = _merged_alias_map(alias_map)
+    aliases = _build_aliases_for_payloads(tool_payloads, alias_map)
     keys: set[str] = set()
     for content in tool_payloads:
         if not content or not content.strip():
@@ -1302,6 +1411,7 @@ def extract_grounded_keys(
         except (json.JSONDecodeError, TypeError):
             continue
         _walk_payload(data, aliases, keys)
+        _index_extra_keys(data, aliases, keys)
     return keys
 
 
@@ -1401,7 +1511,7 @@ def verify_inline_markers(
             )
         return answer_text
 
-    aliases = _merged_alias_map(alias_map)
+    aliases = _build_aliases_for_payloads(tool_payloads, alias_map)
     grounded_keys = extract_grounded_keys(tool_payloads, alias_map=aliases)
     grounded_count = 0
 
@@ -1409,7 +1519,9 @@ def verify_inline_markers(
         nonlocal grounded_count
         act_str = match.group(1).strip()
         ref_str = match.group(2).strip()
-        candidates = _marker_candidate_keys(act_str, ref_str, aliases)
+        candidates = _marker_candidate_keys(act_str, ref_str, aliases) | _extra_marker_keys(
+            act_str, ref_str, aliases
+        )
         if candidates and (candidates & grounded_keys):
             grounded_count += 1
             return match.group(0)

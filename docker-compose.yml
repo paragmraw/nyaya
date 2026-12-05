@@ -3,8 +3,8 @@ services:
     build:
       context: .
       # Root Dockerfile builds the Next.js SPA in Node 20 and serves it alongside
-      # the Python MCP/REST API, baked SQLite core, and optional chat sub-app from
-      # a hardened python:3.12-slim-bookworm container on :8000.
+      # the Python MCP/REST API, baked SQLite core, and native /preview studio
+      # from a hardened python:3.12-slim-bookworm container on :8000.
       dockerfile: Dockerfile
       # Optional: bake a published corpus release instead of the mini_corpus
       # fixture (both must be set together; empty = fixture, as in CI).
@@ -24,6 +24,9 @@ services:
       - NYAYA_BUCKET_URL_STYLE=${NYAYA_BUCKET_URL_STYLE:-vhost}
       - NYAYA_COMMERCIAL_SAFE_ONLY=${NYAYA_COMMERCIAL_SAFE_ONLY:-false}
       - NYAYA_OFFLINE_ONLY=${NYAYA_OFFLINE_ONLY:-false}
+      - NYAYA_PREVIEW_API_KEY=${NYAYA_PREVIEW_API_KEY:-}
+      - NYAYA_PREVIEW_BASE_URL=${NYAYA_PREVIEW_BASE_URL:-}
+      - NYAYA_PREVIEW_MODEL=${NYAYA_PREVIEW_MODEL:-}
       - NVIDIA_API_KEY=${NVIDIA_API_KEY:-}
     restart: unless-stopped
     # Hardening: read-only root, no-new-privileges, drop all caps, cap PIDs/mem.

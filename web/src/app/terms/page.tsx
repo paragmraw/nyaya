@@ -82,7 +82,7 @@ export default function TermsPage() {
             <p>
               <strong>Code</strong> is open source under the Apache License
               2.0 (see the repository NOTICE file), for{" "}
-              <code>mcp/</code>, <code>chat/</code>, and <code>web/</code>{" "}
+              <code>mcp/</code> and <code>web/</code>{" "}
               alike.
             </p>
             <p>

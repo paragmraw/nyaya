@@ -53,8 +53,10 @@ def _make_app(middleware_cls, **mw_kwargs):
     app.router.add_route("/health", health, methods=["GET"])
     app.router.add_route("/echo", echo, methods=["POST"])
     app.router.add_route("/api/analytics", analytics, methods=["GET"])
-    app.router.add_route("/chat/turn", chat_turn, methods=["POST"])
-    app.router.add_route("/chat/health", chat_health, methods=["GET"])
+    app.router.add_route("/api/audit-brief", echo, methods=["POST"])
+    app.router.add_route("/api/mcp-preview/call", echo, methods=["POST"])
+    app.router.add_route("/preview/turn", chat_turn, methods=["POST"])
+    app.router.add_route("/preview/health", chat_health, methods=["GET"])
     app.add_middleware(middleware_cls, **mw_kwargs)
     return app
 
@@ -292,9 +294,9 @@ def test_chat_rate_limit_tighter_than_reads():
     app = _make_app(RateLimitMiddleware, read_per_min=100, chat_per_min=2, backend=backend)
     with TestClient(app) as client:
         for _ in range(2):
-            r = client.post("/chat/turn", json={"message": "hi"})
+            r = client.post("/preview/turn", json={"message": "hi"})
             assert r.status_code == 200
-        r = client.post("/chat/turn", json={"message": "hi"})
+        r = client.post("/preview/turn", json={"message": "hi"})
         assert r.status_code == 429
 
 
@@ -314,10 +316,10 @@ def test_chat_rate_limit_only_applies_to_post():
     backend = InMemoryBackend()
     app = _make_app(RateLimitMiddleware, read_per_min=100, chat_per_min=1, backend=backend)
     with TestClient(app) as client:
-        client.post("/chat/turn", json={"message": "hi"})
-        r = client.post("/chat/turn", json={"message": "hi"})
+        client.post("/preview/turn", json={"message": "hi"})
+        r = client.post("/preview/turn", json={"message": "hi"})
         assert r.status_code == 429
-        r = client.get("/chat/health")
+        r = client.get("/preview/health")
         assert r.status_code == 200
 
 
@@ -375,13 +377,13 @@ def test_buckets_independent_mcp_vs_chat():
 
         app.router.add_route("/mcp", mcp_echo, methods=["POST"])
 
-        for _ in range(3):
-            r = client.post("/mcp", json={"x": 1})
-            assert r.status_code == 200
+        assert client.post("/mcp", json={"x": 1}).status_code == 200
+        assert client.post("/api/mcp-preview/call", json={"x": 1}).status_code == 200
+        assert client.post("/api/audit-brief", json={"x": 1}).status_code == 200
         r = client.post("/mcp", json={"x": 1})
         assert r.status_code == 429
 
-        r = client.post("/chat/turn", json={"message": "hi"})
+        r = client.post("/preview/turn", json={"message": "hi"})
         assert r.status_code == 200
 
 
@@ -395,9 +397,9 @@ def test_buckets_independent_chat_vs_read():
     )
     with TestClient(app) as client:
         for _ in range(2):
-            r = client.post("/chat/turn", json={"message": "hi"})
+            r = client.post("/preview/turn", json={"message": "hi"})
             assert r.status_code == 200
-        r = client.post("/chat/turn", json={"message": "hi"})
+        r = client.post("/preview/turn", json={"message": "hi"})
         assert r.status_code == 429
 
         r = client.post("/echo", json={"x": 1})
@@ -621,3 +623,43 @@ def test_production_app_middleware_stack_order():
         "RateLimitMiddleware",
         "BodySizeLimitMiddleware",
     ]
+
+
+@pytest.mark.asyncio
+async def test_chunked_over_1mb_posts_return_413_on_json_endpoints():
+    """Chunked >1MB POSTs without Content-Length must return 413 (not 400/422) on all JSON endpoints."""
+    from nyaya.server import create_http_app
+    from tests.test_tools_contract import _build_rich_memory_backend
+
+    app = create_http_app(backend=_build_rich_memory_backend())
+    chunk_a = b'{"message": "' + (b"a" * 600_000)
+    chunk_b = (b"b" * 600_000) + b'"}'
+    assert len(chunk_a) + len(chunk_b) > 1_048_576
+
+    for path in ("/preview/turn", "/api/mcp-preview/call", "/api/audit-brief"):
+        chunks = [
+            {"type": "http.request", "body": chunk_a, "more_body": True},
+            {"type": "http.request", "body": chunk_b, "more_body": False},
+        ]
+        sent: list[dict] = []
+
+        async def receive(q=chunks):
+            return q.pop(0) if q else {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg, out=sent):
+            out.append(msg)
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "raw_path": path.encode(),
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "root_path": "",
+            "client": ("127.0.0.1", 5000),
+            "scheme": "http",
+        }
+        await app(scope, receive, send)
+        start_msg = next(m for m in sent if m["type"] == "http.response.start")
+        assert start_msg["status"] == 413, f"expected 413 for chunked >1MB POST to {path}, got {start_msg['status']}"

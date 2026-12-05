@@ -73,7 +73,7 @@ export default function CitationsPage() {
             <div className="section-head">
               <h2>Verification pipeline</h2>
               <p className="sec-desc">
-                Every reference in <code>verify_citations</code> and <code>/chat</code> passes through four deterministic stages.
+                Every reference in <code>verify_citations</code>, Brief Citation Auditor, and <code>/preview</code> passes through four deterministic stages.
               </p>
             </div>
             <div className="pipe-grid">

@@ -78,7 +78,7 @@ async def read_judgment_paragraphs(identifier: str, start: str, end: str) -> str
         view="paragraphs",
         para_start=p_start,
         para_end=capped_end,
-        max_chars=25_000,
+        max_chars=24_000,
     )
     return res.model_dump_json(indent=2)
 

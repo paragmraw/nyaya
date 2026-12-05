@@ -44,3 +44,8 @@ test("returns null when the block has no data line", () => {
   assert.equal(parseSseBlock("event: done"), null);
   assert.equal(parseSseBlock(""), null);
 });
+
+test("normalizes CRLF line endings inside SSE blocks", () => {
+  const evt = parseSseBlock('event: token\r\ndata: line 1\r\ndata: line 2');
+  assert.deepEqual(evt, { event: "token", data: "line 1\nline 2" });
+});

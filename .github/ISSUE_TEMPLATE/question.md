@@ -13,7 +13,7 @@ What would you like to know?
 Provide any relevant context:
 - What are you trying to achieve?
 - What have you tried so far?
-- Which component are you using? (`mcp/` / `ingest/` / `chat/` / `web/`)
+- Which component are you using? (`mcp/` / `ingest/` / `preview/` / `web/`)
 
 ## Environment (if relevant)
 - OS:

@@ -170,6 +170,8 @@ export type ToolInfo = {
   name: string;
   description: string;
   open_world?: boolean;
+  category?: string;
+  input_schema?: Record<string, unknown>;
 };
 
 export type ToolsResponse = {
@@ -187,15 +189,105 @@ export type HealthSummary = {
   as_of: string | null;
 };
 
-// ─── Chat ────────────────────────────────────────────────────────
+export type PreviewHealthResponse = {
+  status: string;
+  ai_enabled: boolean;
+  model: string;
+  provider_base_url: string;
+  is_nvidia?: boolean;
+  is_nvidia_provider?: boolean;
+  tools_loaded?: number;
+  reason?: string | null;
+};
+
+export type McpCallResponse = {
+  tool: string;
+  is_error: boolean;
+  duration_ms: number;
+  summary: string;
+  result: unknown;
+  jsonrpc_request?: Record<string, unknown>;
+  jsonrpc_response?: Record<string, unknown>;
+};
+
+export type BriefAuditQuoteInput = {
+  citation: string;
+  quote: string;
+};
+
+export type BriefAuditPayload = {
+  text?: string;
+  citations?: string[];
+  verify_quotes?: BriefAuditQuoteInput[];
+  check_date?: string;
+  commercial_safe_only?: boolean;
+  compact?: boolean;
+};
+
+export type BriefAuditFinding = {
+  raw_citation: string;
+  span?: [number, number] | null;
+  parsed?: Record<string, unknown> | null;
+  status: string;
+  canonical_record?: Record<string, unknown> | null;
+  validity?: {
+    status?: string;
+    commencement_date?: string | null;
+    repeal_date?: string | null;
+    effective_from?: string | null;
+    effective_to?: string | null;
+    replaced_by?: Array<
+      | string
+      | {
+          act?: string;
+          jurisdiction?: string;
+          ref?: string;
+          title?: string | null;
+          kind?: string;
+        }
+    > | null;
+    invalidating_judgment?: {
+      citation?: string;
+      neutral_citation?: string | null;
+      case_name?: string;
+      decision_date?: string | null;
+      effect?: string;
+      holding_summary?: string;
+    } | null;
+    transitional_note?: string | null;
+    notes?: string | null;
+    [key: string]: unknown;
+  } | null;
+  cited_by_count?: number | null;
+  cited_by_larger_bench_count?: number | null;
+  matched_para_num?: number | null;
+  matched_excerpt?: string | null;
+  candidates?: Array<Record<string, unknown>>;
+  coverage_note?: string;
+  provenance?: {
+    source_id?: string;
+    source_name?: string;
+    source_url?: string;
+    license_spdx?: string;
+    commercial_safe?: boolean;
+    [key: string]: unknown;
+  } | null;
+};
+
+export type BriefAuditResponse = {
+  checked_as_of: string;
+  precedent_status: string;
+  summary: Record<string, number>;
+  findings: BriefAuditFinding[];
+  duration_ms?: number;
+  jsonrpc_request?: Record<string, unknown>;
+  jsonrpc_response?: Record<string, unknown>;
+};
+
+// ─── Chat / Preview ──────────────────────────────────────────────
 export type ChatHistoryTurn = {
   role: "user" | "assistant";
   content: string;
-};
-
-export type ChatRequest = {
-  message: string;
-  history?: ChatHistoryTurn[];
 };
 
 export type ChatCitation = {
@@ -209,6 +301,11 @@ export type ChatToolEvent = {
   name: string;
   args?: Record<string, unknown>;
   summary?: string;
+  raw_json?: unknown;
+  is_error?: boolean;
+  duration_ms?: number;
+  jsonrpc_request?: Record<string, unknown>;
+  jsonrpc_response?: Record<string, unknown>;
   state: "start" | "result";
 };
 
@@ -231,6 +328,8 @@ export type ChatMessage = {
 
 // ─── Fetch helpers ────────────────────────────────────────────────
 const FETCH_TIMEOUT_MS = 10_000;
+const MCP_CALL_TIMEOUT_MS = 35_000;
+const AUDIT_BRIEF_TIMEOUT_MS = 60_000;
 
 export function buildQuery(params?: Record<string, string | number | boolean | undefined | null>): string {
   if (!params) return "";
@@ -241,6 +340,39 @@ export function buildQuery(params?: Record<string, string | number | boolean | u
   }
   const qs = sp.toString();
   return qs ? `?${qs}` : "";
+}
+
+function extractApiErrorMessage(body: unknown, fallback: string): string {
+  if (!body || typeof body !== "object") return fallback;
+  const b = body as { detail?: unknown; message?: unknown; error?: unknown };
+  const rawErr =
+    typeof b.error === "string"
+      ? b.error
+      : b.error && typeof b.error === "object" && typeof (b.error as { message?: unknown }).message === "string"
+        ? (b.error as { message: string }).message
+        : "";
+  if (typeof b.detail === "string" && b.detail) {
+    return rawErr ? `${rawErr}: ${b.detail}` : b.detail;
+  }
+  if (Array.isArray(b.detail) && b.detail.length > 0) {
+    const joined = b.detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const o = item as { loc?: unknown; msg?: unknown };
+          const loc = Array.isArray(o.loc) ? o.loc.filter((x) => x !== "body").join(".") : "";
+          const msg = typeof o.msg === "string" ? o.msg : JSON.stringify(item);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return String(item);
+      })
+      .filter(Boolean)
+      .join("; ");
+    if (joined) return joined;
+  }
+  if (typeof b.message === "string" && b.message) return b.message;
+  if (rawErr) return rawErr;
+  return fallback;
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -265,6 +397,55 @@ async function fetchJson<T>(url: string): Promise<T> {
   }
 }
 
+async function postJson<T>(
+  url: string,
+  payload: unknown,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? MCP_CALL_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  const externalSignal = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText} on ${url}`;
+      try {
+        const errBody: unknown = await res.json();
+        msg = extractApiErrorMessage(errBody, msg);
+      } catch {
+        /* keep status line */
+      }
+      throw new Error(msg);
+    }
+    return (await res.json()) as T;
+  } catch (err) {
+    if (timedOut && err instanceof Error && err.name === "AbortError") {
+      throw new Error(`Request timed out after ${timeoutMs}ms on ${url}`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
 export const api = {
   corpusStatus: () => fetchJson<CorpusStatusResponse>("/api/corpus-status"),
   acts: (params?: ActsQuery) => fetchJson<ActsResponse>(`/api/acts${buildQuery(params)}`),
@@ -272,6 +453,22 @@ export const api = {
   analytics: (params?: AnalyticsQuery) => fetchJson<AnalyticsResponse>(`/api/analytics${buildQuery(params)}`),
   tools: () => fetchJson<ToolsResponse>("/api/tools"),
   healthSummary: () => fetchJson<HealthSummary>("/api/health-summary"),
+  previewHealth: () => fetchJson<PreviewHealthResponse>("/preview/health"),
+  callMcpTool: (
+    tool: string,
+    args: Record<string, unknown> = {},
+    options?: { signal?: AbortSignal },
+  ) =>
+    postJson<McpCallResponse>(
+      "/api/mcp-preview/call",
+      { tool, arguments: args },
+      { timeoutMs: MCP_CALL_TIMEOUT_MS, signal: options?.signal },
+    ),
+  auditBrief: (payload: BriefAuditPayload, options?: { signal?: AbortSignal }) =>
+    postJson<BriefAuditResponse>("/api/audit-brief", payload, {
+      timeoutMs: AUDIT_BRIEF_TIMEOUT_MS,
+      signal: options?.signal,
+    }),
 };
 
 // ─── Format helpers ───────────────────────────────────────────────

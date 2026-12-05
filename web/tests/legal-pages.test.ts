@@ -82,7 +82,7 @@ test("legal-facts constants match verified values", async () => {
   });
   assert.equal(facts.CHAT_MODEL, "nvidia/nemotron-3.5-lightning-30b-a3b");
   assert.equal(facts.HISTORY_TURNS, 8);
-  assert.equal(facts.MESSAGE_MAX_CHARS, 4000);
+  assert.equal(facts.MESSAGE_MAX_CHARS, 16000);
   assert.equal(facts.CORPUS_BASELINE, "corpus-v2026.12.01-v22");
 });
 

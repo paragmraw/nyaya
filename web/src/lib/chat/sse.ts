@@ -1,8 +1,8 @@
 // SSE block parsing and rAF token batching. Verbatim moves from the old
 // lib/chat.ts.
 
-// Parse one SSE block (lines separated by \n, blocks by \n\n) into its event
-// name and data payload. Per the SSE spec: multiple `data:` lines are joined
+// Parse one SSE block (lines separated by \n or \r\n, blocks by \n\n / \r\n\r\n)
+// into its event name and data payload. Per the SSE spec: multiple `data:` lines are joined
 // with a literal newline, and only the single leading space after `data:` is
 // stripped (`data: x` → `x`, but `data:  x` keeps the second space). The
 // backend's encoder emits single-line JSON `data:` payloads, so this is a
@@ -10,7 +10,7 @@
 export function parseSseBlock(block: string): { event: string; data: string } | null {
   let event = "message";
   const dataLines: string[] = [];
-  for (const line of block.split("\n")) {
+  for (const line of block.split(/\r?\n/)) {
     if (line.startsWith("event:")) event = line.slice(6).trim();
     else if (line.startsWith("data:")) {
       const d = line.slice(5);

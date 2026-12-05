@@ -1,6 +1,6 @@
 # Contributing to nyaya
 
-Thank you for your interest in contributing to nyaya! This document covers local setup, code style, testing gates, and the PR process for **Nyaya v2.0**.
+Thank you for your interest in contributing to nyaya! This document covers local setup, code style, testing gates, and the PR process for **Nyaya v2.2**.
 
 ## Development Setup
 
@@ -12,27 +12,24 @@ Thank you for your interest in contributing to nyaya! This document covers local
 
 No external database service and no API keys are required for MCP development or offline tests.
 
-### MCP & Chat (Python)
+### MCP & Preview Server (Python)
 
 ```bash
 cd mcp
 uv sync --extra http --extra ingest --dev
-uv export --project ../chat --locked --no-dev --no-emit-project --no-editable --format requirements-txt > /tmp/chat-requirements.txt
-uv pip install -r /tmp/chat-requirements.txt && uv pip install --no-deps -e ../chat && rm -f /tmp/chat-requirements.txt
 
 # Run MCP server locally over stdio (uses baked/local data or --data-dir)
 uv run nyaya-mcp --transport stdio --data-dir tests/fixtures/mini_corpus --no-download --offline-only
 
-# Or run HTTP server (MCP + REST + built SPA + optional /chat when NVIDIA_API_KEY is set)
+# Or run HTTP server (MCP + REST + built SPA + /preview; zero-LLM Runner & Auditor always work)
 uv run nyaya-mcp --transport http --host 127.0.0.1 --port 8000
 
-# Lint, strict type checks, lockfiles & tests
-uv lock --check && (cd ../chat && uv lock --check)
-uv run ruff check nyaya/ tests/ ../chat/nyaya_chat/ ../chat/tests/ ../chat/eval/
-uv run mypy nyaya/ ../chat/nyaya_chat/
+# Lint, strict type checks, lockfile, tests & offline retrieval eval
+uv lock --check
+uv run ruff check nyaya/ tests/ eval/
+uv run mypy nyaya/
 uv run pytest --cov=nyaya --cov-fail-under=78
-NVIDIA_API_KEY=nvapi-test-key-for-ci uv run pytest ../chat/tests/ --cov=nyaya_chat --cov-fail-under=84
-uv run python ../chat/eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus
+uv run python eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus
 uv run nyaya-ingest all --fixture --dry-run
 ```
 
@@ -41,7 +38,7 @@ uv run nyaya-ingest all --fixture --dry-run
 ```bash
 cd web
 npm install
-npm run dev        # dev server on :3000 (proxies /api/*, /mcp, /chat/* to :8000)
+npm run dev        # dev server on :3000 (proxies /api/*, /mcp, /preview/* to :8000)
 npx eslint .       # lint
 npm test           # unit tests (node:test via tsx)
 npm run build      # static export to web/out/
@@ -52,7 +49,7 @@ npm run build      # static export to web/out/
 ### Python
 
 - **Formatter/linter:** `ruff` (line length 100, target `py311`)
-- **Type checker:** `mypy` across both `mcp/nyaya/` and `chat/nyaya_chat/`
+- **Type checker:** `mypy` across `mcp/nyaya/`
 - **Tests:** `pytest` with `asyncio_mode = "auto"`
 - Use `from __future__ import annotations` and concise docstrings on public classes/functions
 - Never print or configure logging to `stdout` in `nyaya` runtime paths (`logging` must target `sys.stderr` so `stdio` JSON-RPC framing stays pure)
@@ -66,7 +63,7 @@ npm run build      # static export to web/out/
 ## Testing & Supply-Chain Guidelines
 
 - **Offline hermeticity:** Unit and integration tests run with zero network calls and zero live credentials using `InMemoryCorpusBackend` (`nyaya.storage.memory_backend`) and `mcp/tests/fixtures/mini_corpus/builder.py`.
-- **Lockfile synchronization:** `mcp/uv.lock` and `chat/uv.lock` share `[tool.uv] constraint-dependencies` so the multi-stage `Dockerfile` (`-c ../requirements.txt`) builds cleanly. Always verify `uv lock --check` in both `mcp/` and `chat/`.
+- **Lockfile synchronization:** Always verify `uv lock --check` in `mcp/` after any dependency change (the `Dockerfile` exports `mcp/uv.lock` with `--locked`).
 - **License hygiene (hard CI gate):** Never introduce copyleft runtime dependencies (`ecourts`, `pymupdf`, `fitz`, `surya-ocr`), legacy relational/vector database drivers, or scraped/unlicensed sources (`terms_status="red"` in `mcp/nyaya/ingest/data/sources.lock.yaml`), all enforced by `.github/workflows/security.yml` and `mcp/nyaya/ingest/lockfile.py`.
 
 ## PR Process
@@ -88,14 +85,17 @@ nyaya/
 ├── CHANGELOG.md        # Keep-a-Changelog release & corpus history
 ├── CODE_OF_CONDUCT.md  # Contributor Covenant v2.1
 ├── CONTRIBUTING.md     # Local setup, style, testing & PR guidelines
+├── DATA_LICENSE.md     # Corpus dataset licenses & commercial-safe rules
+├── LICENSE             # Apache-2.0 license text
 ├── NOTICE              # Apache-2.0 Section 4(d) corpus & dependency attributions
 ├── README.md           # Project overview & quickstart
 ├── SECURITY.md         # Vulnerability reporting & defense-in-depth architecture
 ├── TRUSTED_SOURCES.md  # Indian Copyright Act s. 52(1)(q) & OWASP LLM01 trust model
-├── mcp/                # nyaya-mcp server, storage/retrieval, ingest CLI & tests
-│   ├── nyaya/          # cli, mcp_app, http_app, citations, storage/, retrieval/, ingest/, tools/, resources/, prompts/
-│   └── tests/          # Offline unit, contract & mini_corpus fixture tests
-├── chat/               # Optional LangGraph + FastAPI /chat sub-app & evals
+├── server.json         # Official MCP Registry server metadata
+├── mcp/                # nyaya-mcp server, storage/retrieval, preview, evals, ingest CLI & tests
+│   ├── nyaya/          # cli, mcp_app, http_app, citations, rest, preview/, storage/, retrieval/, ingest/, tools/, resources/, prompts/
+│   ├── eval/           # Offline retrieval evaluation (retrieval_eval.py + golden.jsonl)
+│   └── tests/          # Offline unit, contract, preview & mini_corpus fixture tests
 └── web/                # Next.js 16 static export SPA
 ```
 
