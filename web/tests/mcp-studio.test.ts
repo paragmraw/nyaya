@@ -351,3 +351,44 @@ test("fetchJson and postJson never retry 4xx errors or caller AbortError", async
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test("postJson and fetchJson abort retry backoff immediately when caller AbortSignal fires", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  const ac = new AbortController();
+  globalThis.fetch = (async () => {
+    calls += 1;
+    setTimeout(() => ac.abort(new DOMException("Aborted", "AbortError")), 10);
+    return new Response(JSON.stringify({ detail: "Upstream busy" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json", "Retry-After": "30" },
+    });
+  }) as typeof fetch;
+
+  try {
+    const start = Date.now();
+    await assert.rejects(
+      () => postJson("/api/corpus/audit-citations", { text: "IPC 302" }, { signal: ac.signal }),
+      (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+    );
+    const elapsed = Date.now() - start;
+    assert.equal(calls, 1);
+    assert.ok(elapsed < 1000, `expected immediate abort instead of 30s backoff, got ${elapsed}ms`);
+
+    const ac2 = new AbortController();
+    let getCalls = 0;
+    globalThis.fetch = (async () => {
+      getCalls += 1;
+      setTimeout(() => ac2.abort(new DOMException("Aborted", "AbortError")), 10);
+      return new Response("busy", { status: 503 });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => fetchJson("/api/corpus/status", { signal: ac2.signal }),
+      (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+    );
+    assert.equal(getCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

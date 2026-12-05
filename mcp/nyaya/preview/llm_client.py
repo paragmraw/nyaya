@@ -10,6 +10,7 @@ import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 
 import httpx
@@ -39,10 +40,15 @@ _UNSUPPORTED_PARAM_PHRASES = (
 def _parse_retry_after(raw: str | None) -> float | None:
     if not raw or not raw.strip():
         return None
+    cleaned = raw.strip()
     try:
-        val = float(raw.strip())
+        val = float(cleaned)
     except ValueError:
-        return None
+        try:
+            dt = parsedate_to_datetime(cleaned)
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, dt.timestamp() - time.time())
     if not math.isfinite(val) or val < 0:
         return None
     return val
@@ -222,7 +228,7 @@ def _is_reasoning_leak(text: str, reasoning_buf: str) -> bool:
     return text[:REASONING_LEAK_MIN_CHARS] in reasoning_buf
 
 
-def _looks_like_answer(text: str) -> bool:
+def _looks_like_answer(text: str, reasoning_buf: str = "") -> bool:
     stripped = text.strip()
     if not stripped:
         return False
@@ -230,6 +236,11 @@ def _looks_like_answer(text: str) -> bool:
         "</think>" not in stripped or stripped.endswith("</think>")
     ):
         return False
+    # If text literally starts with/duplicates already-streamed reasoning prose,
+    # only restore it when it carries clear structured answer markers and is not
+    # a pure verbatim copy of reasoning_buf.
+    if reasoning_buf and stripped[:REASONING_LEAK_MIN_CHARS] in reasoning_buf:
+        return ("## " in stripped or "[[act:" in stripped) and stripped not in reasoning_buf
     return "##" in stripped or "[[act:" in stripped or len(stripped) >= 80
 
 
@@ -499,9 +510,9 @@ class OpenAICompatClient:
                 )
 
             content_type = (resp.headers.get("content-type") or "").lower()
-            is_json_response = (not payload.get("stream", True)) or (
+            is_json_response = (
                 "application/json" in content_type and "text/event-stream" not in content_type
-            )
+            ) or (not payload.get("stream", True) and "text/event-stream" not in content_type)
 
             if is_json_response:
                 raw_body = (await resp.aread()).decode("utf-8", errors="replace")
@@ -541,20 +552,38 @@ class OpenAICompatClient:
 
                         text = msg.get("content")
                         if isinstance(text, str) and text:
-                            if _is_reasoning_leak(text, reasoning_buf) and not _looks_like_answer(text):
+                            if _is_reasoning_leak(text, reasoning_buf) and not _looks_like_answer(
+                                text, reasoning_buf
+                            ):
                                 suppressed_chunks.append(text)
                                 on_event(StreamChunkEvent(kind="reasoning", text=text))
                             else:
-                                state["yielded_tokens"] = True
+                                if text.strip():
+                                    state["yielded_tokens"] = True
                                 content_parts.append(text)
                                 on_event(StreamChunkEvent(kind="token", text=text))
 
                         raw_tcs = msg.get("tool_calls")
                         if isinstance(raw_tcs, list) and raw_tcs:
-                            indexed_tcs = [
-                                ({"index": idx, **tc} if isinstance(tc, dict) and "index" not in tc else tc)
-                                for idx, tc in enumerate(raw_tcs)
-                            ]
+                            used_indices = {
+                                tc["index"]
+                                for tc in raw_tcs
+                                if isinstance(tc, dict)
+                                and isinstance(tc.get("index"), int)
+                                and not isinstance(tc.get("index"), bool)
+                            }
+                            next_free = 0
+                            indexed_tcs: list[dict[str, Any]] = []
+                            for tc in raw_tcs:
+                                if not isinstance(tc, dict):
+                                    continue
+                                if "index" in tc:
+                                    indexed_tcs.append(tc)
+                                else:
+                                    while next_free in used_indices:
+                                        next_free += 1
+                                    indexed_tcs.append({"index": next_free, **tc})
+                                    used_indices.add(next_free)
                             state["yielded_tool_calls"] = True
                             acc.feed(indexed_tcs)
             else:
@@ -626,7 +655,8 @@ class OpenAICompatClient:
                             suppressed_chunks.append(text)
                             on_event(StreamChunkEvent(kind="reasoning", text=text))
                         else:
-                            state["yielded_tokens"] = True
+                            if text.strip():
+                                state["yielded_tokens"] = True
                             content_parts.append(text)
                             on_event(StreamChunkEvent(kind="token", text=text))
 
@@ -637,7 +667,7 @@ class OpenAICompatClient:
 
         if not "".join(content_parts).strip() and suppressed_chunks:
             suppressed_text = "".join(suppressed_chunks)
-            if _looks_like_answer(suppressed_text):
+            if _looks_like_answer(suppressed_text, reasoning_buf):
                 log.warning(
                     "restoring suppressed reasoning-leak chunks as answer (%d chars, finish_reason=%s)",
                     len(suppressed_text),

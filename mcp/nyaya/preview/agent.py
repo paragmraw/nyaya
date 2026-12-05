@@ -623,9 +623,10 @@ async def run_preview_turn(
                 )
 
                 if valid_calls:
+                    rem_now = max(0.0, turn_deadline - time.monotonic())
                     per_tool_timeout = min(
                         settings.per_tool_timeout_s,
-                        max(5.0, (turn_deadline - time.monotonic()) - 25.0),
+                        rem_now if rem_now < 5.0 else max(5.0, rem_now - 25.0),
                     )
                     records = await asyncio.gather(
                         *(
@@ -818,8 +819,7 @@ async def run_preview_turn(
                         cites = _extract_citations(final_rec)
                         if cites:
                             yield {"type": "citations", "citations": cites}
-                        if final_rec != rec_raw:
-                            yield {"type": "correction", "content": final_rec}
+                        yield {"type": "correction", "content": final_rec}
                         yield {"type": "done"}
                         return
                     last_exc = None

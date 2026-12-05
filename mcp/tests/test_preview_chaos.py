@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from datetime import date as Date
+from email.utils import format_datetime
 from typing import Any
 
 import httpx
@@ -21,8 +23,17 @@ from nyaya.preview.config import (
     PreviewTurnRequest,
     reset_preview_settings_cache,
 )
-from nyaya.preview.llm_client import OpenAICompatClient, StreamChunkEvent, UpstreamStatusError
-from nyaya.preview.mcp_bridge import FastMCPBridge
+from nyaya.preview.llm_client import (
+    OpenAICompatClient,
+    StreamChunkEvent,
+    UpstreamStatusError,
+    _parse_retry_after,
+)
+from nyaya.preview.mcp_bridge import (
+    FastMCPBridge,
+    _judgment_marker,
+    build_grounded_corpus_fallback,
+)
 from nyaya.server import create_http_app
 from tests.test_tools_contract import _build_rich_memory_backend
 
@@ -105,7 +116,7 @@ async def test_chaos_01_screenshot_repro_3_parallel_tools_empty_leg2_recovers_vi
     storage.set_backend(backend)
     app = create_http_app(backend=backend)
 
-    monkeypatch.setenv("NYAYA_PREVIEW_API_KEY", "nvapi-chaos-test")
+    monkeypatch.setenv("NYAYA_PREVIEW_API_KEY", "nvapi-test-key-1234567890")
     monkeypatch.setenv("NYAYA_PREVIEW_BASE_URL", "https://integrate.api.nvidia.com/v1")
     monkeypatch.setenv("NYAYA_PREVIEW_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
     monkeypatch.setenv("NYAYA_PREVIEW_SSE_KEEPALIVE_S", "0")
@@ -800,3 +811,167 @@ async def test_chaos_aggregate_context_budgeting_compacts_history_while_keeping_
     assert {"act": "IPC", "ref": "s. 302"} in cites
     assert {"act": "SC", "ref": "2017 INSC 801"} in cites
     assert events[-1] == {"type": "done"}
+
+
+@pytest.mark.asyncio
+async def test_regression_verbatim_reasoning_leak_not_restored_triggers_retry() -> None:
+    """Pure long reasoning_content (>=200 chars) without answer tokens must NOT be restored as the answer."""
+    backend = _build_chaos_backend()
+    bridge = FastMCPBridge(create_mcp(backend=backend))
+    turn = {"n": 0}
+    thinking_monologue = "Let me carefully review the sections and plan my legal explanation step by step. " * 4
+    assert len(thinking_monologue) >= 200
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        turn["n"] += 1
+        if turn["n"] == 1:
+            return httpx.Response(
+                200,
+                content=_tool_call_sse([("tc1", "get_provision", {"act": "IPC", "ref": "302"})]),
+                headers={"content-type": "text/event-stream"},
+            )
+        if turn["n"] == 2:
+            return httpx.Response(
+                200,
+                content=_sse_bytes(
+                    [
+                        {"choices": [{"delta": {"reasoning_content": thinking_monologue}}]},
+                        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                    ]
+                ),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(
+            200,
+            content=_text_sse(
+                "## Murder Punishment\n\nSection 302 prescribes death or life imprisonment [[act: IPC, ref: s. 302]]."
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    settings = PreviewSettings(api_key="k", base_url="https://example.test/v1", turn_budget_s=60.0)
+    llm = OpenAICompatClient(settings, client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)))
+    events = [
+        ev
+        async for ev in run_preview_turn(
+            PreviewTurnRequest(message="Explain IPC 302"),
+            settings,
+            bridge,
+            llm,
+            rid="reg_reasoning",
+        )
+    ]
+    assert turn["n"] >= 3
+    assert not any(e.get("type") == "error" for e in events)
+    emitted_text = "".join(e.get("content", "") for e in events if e.get("type") in ("token", "correction"))
+    assert "plan my legal explanation step by step" not in emitted_text
+    assert "[[act: IPC, ref: s. 302]]" in emitted_text
+    assert events[-1] == {"type": "done"}
+
+
+@pytest.mark.asyncio
+async def test_regression_short_partial_token_identical_recovery_emits_correction() -> None:
+    """When Leg 2 emits <120 chars before dropping and recovery returns text, emit unconditional correction."""
+    backend = _build_chaos_backend()
+    bridge = FastMCPBridge(create_mcp(backend=backend))
+    turn = {"n": 0}
+    short_partial = "Murder under IPC s. 302 is punishable"
+    assert len(short_partial) < 120
+
+    class _DropAfterShort(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield f"data: {json.dumps({'choices': [{'delta': {'content': short_partial}}]})}\n\n".encode()
+            raise httpx.ReadError("upstream socket dropped")
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        turn["n"] += 1
+        if turn["n"] == 1:
+            return httpx.Response(
+                200,
+                content=_tool_call_sse([("tc1", "get_provision", {"act": "IPC", "ref": "302"})]),
+                headers={"content-type": "text/event-stream"},
+            )
+        if turn["n"] == 2:
+            return httpx.Response(200, stream=_DropAfterShort(), headers={"content-type": "text/event-stream"})
+        return httpx.Response(
+            200,
+            content=_text_sse(
+                "Murder under IPC s. 302 is punishable with death or imprisonment for life [[act: IPC, ref: s. 302]]."
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    settings = PreviewSettings(api_key="k", base_url="https://example.test/v1", turn_budget_s=60.0)
+    llm = OpenAICompatClient(settings, client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)))
+    events = [
+        ev
+        async for ev in run_preview_turn(
+            PreviewTurnRequest(message="Explain IPC 302"),
+            settings,
+            bridge,
+            llm,
+            rid="reg_short_corr",
+        )
+    ]
+    corr = next((e for e in events if e.get("type") == "correction"), None)
+    assert corr is not None
+    assert corr["content"].startswith("Murder under IPC s. 302 is punishable with death")
+    assert events[-1] == {"type": "done"}
+
+
+def test_regression_parse_retry_after_http_date() -> None:
+    """_parse_retry_after parses HTTP-date strings, numeric floats, and rejects garbage."""
+    future_date = format_datetime(datetime.now(UTC) + timedelta(seconds=2), usegmt=True)
+    parsed = _parse_retry_after(future_date)
+    assert parsed is not None
+    assert 0.0 < parsed <= 3.5
+
+    past_date = format_datetime(datetime.now(UTC) - timedelta(seconds=10), usegmt=True)
+    assert _parse_retry_after(past_date) == 0.0
+    assert _parse_retry_after("1.5") == 1.5
+    assert _parse_retry_after("not-a-date") is None
+
+
+def test_regression_judgment_marker_skips_square_brackets_and_fallback_respects_budget() -> None:
+    """_judgment_marker skips square-bracket citations and fallback respects max_total_chars."""
+    from nyaya.preview.mcp_bridge import ToolCallRecord
+
+    assert (
+        _judgment_marker(
+            {"court_code": "SCI", "reporter_citations": ["[2020] 1 SCR 100", "2017 INSC 801"]}
+        )
+        == "[[act: SC, ref: 2017 INSC 801]]"
+    )
+    assert _judgment_marker({"court_code": "SCI", "reporter_citations": ["[2020] 1 SCR 100"]}) == ""
+
+    huge_rows = [
+        ToolCallRecord(
+            id=f"tc_{i}",
+            name="get_provision",
+            args={"act": "IPC", "ref": str(i)},
+            raw_json={"act": "IPC", "section": f"s. {i}", "title": "Offence", "text": "Long statutory body " * 40},
+            raw_text="",
+            model_text="",
+            summary="Long statutory body " * 20,
+            is_error=False,
+            duration_ms=1.0,
+            jsonrpc_request={},
+            jsonrpc_response={},
+        )
+        for i in range(1, 15)
+    ]
+    capped = build_grounded_corpus_fallback(huge_rows, "Explain IPC provisions", max_total_chars=1200)
+    assert "Additional retrieved records omitted for brevity." in capped
+    assert "s. 14" not in capped
+    assert "IPC" in capped
+    assert len(capped) < 1600
+
+
+@pytest.mark.asyncio
+async def test_regression_call_tool_logged_zero_timeout_fails_immediately() -> None:
+    """timeout_s <= 0 must raise TimeoutError inside call_tool_logged rather than running unbounded."""
+    backend = _build_chaos_backend()
+    bridge = FastMCPBridge(create_mcp(backend=backend))
+    rec = await bridge.call_tool_logged("tc_zero", "get_provision", {"act": "IPC", "ref": "302"}, timeout_s=0.0)
+    assert rec.is_error is True
+    assert rec.raw_json["error"]["code"] == "tool_timeout"

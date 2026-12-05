@@ -427,11 +427,37 @@ test("FastAPI list-shaped 422 detail is parsed cleanly", async () => {
   assert.match(last(patches, "error") as string, /message: String should have at most 16000 characters/);
 });
 
-test("empty stream with done and no tokens finalizes to empty content", async () => {
-  const { patches } = await runClosed([["done", {}]]);
+test("empty stream with done and no tokens emits error once retries are exhausted", async () => {
+  const { patches, errors } = await runClosed([["done", {}]], { maxRetries: 0 });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].human, /empty response/i);
   const finalPatch = patches[patches.length - 1];
-  assert.equal(finalPatch.contentFinal, true);
-  assert.equal(finalPatch.content, "");
+  assert.match(String(finalPatch.error ?? ""), /empty response/i);
+});
+
+test("empty stream with done and no tokens auto-retries and recovers", async () => {
+  let calls = 0;
+  const patches: ChatSessionPatch[] = [];
+  const errors: Array<{ human: string; rid: string }> = [];
+  const session = createChatSession({
+    maxRetries: 1,
+    retryDelayMs: 0,
+    fetchFn: async () => {
+      calls += 1;
+      if (calls === 1) return sseResponse([["done", {}]]);
+      return sseResponse([["token", { content: "Recovered answer" }], ["done", {}]]);
+    },
+  });
+  await session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (human, rid) => errors.push({ human, rid }),
+  });
+  assert.equal(calls, 2);
+  assert.equal(errors.length, 0);
+  assert.equal(last(patches, "content"), "Recovered answer");
+  assert.equal(last(patches, "contentFinal"), true);
 });
 
 test("initial fetch connect timeout before headers return fires timeout copy and aborts signal", async () => {
@@ -806,4 +832,117 @@ test("Retry-After header surfaces cleanly in 429 detail", async () => {
   assert.match(errors[0], /handling a lot of requests/);
   assert.match(errors[0], /Retry after 12s/);
   assert.match(last(patches, "error") as string, /Retry after 12s/);
+});
+
+
+// ─── Review-fix regression coverage ────────────────────────────────
+
+test("non-finite Retry-After (overflowing 9e400 -> Infinity) falls back cleanly", async () => {
+  const errors: Array<{ human: string; rid: string }> = [];
+  const session = createChatSession({
+    maxRetries: 0,
+    fetchFn: async () => ({
+      ok: false,
+      status: 429,
+      statusText: "Too Many Requests",
+      headers: { get: (k: string) => (k.toLowerCase() === "retry-after" ? "9".repeat(400) : null) },
+      json: () => Promise.resolve({ error: "Rate limited", code: "rate_limited" }),
+    }),
+  });
+  await session.run({
+    message: "q",
+    history: [],
+    onPatch: () => {},
+    onError: (human, rid) => errors.push({ human, rid }),
+  });
+  assert.equal(errors.length, 1);
+  assert.ok(!errors[0].human.includes("Infinity"), "must never surface Infinitys");
+  assert.match(errors[0].human, /Retry shortly/i);
+});
+
+test("HTTP 503 with HTTP-date Retry-After auto-retries and recovers", async () => {
+  let calls = 0;
+  const patches: ChatSessionPatch[] = [];
+  const errors: Array<{ human: string; rid: string }> = [];
+  const soonDate = new Date(Date.now() + 25).toUTCString();
+  const session = createChatSession({
+    maxRetries: 1,
+    retryDelayMs: 5,
+    fetchFn: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: false,
+          status: 503,
+          statusText: "Service Unavailable",
+          headers: { get: (k: string) => (k.toLowerCase() === "retry-after" ? soonDate : null) },
+          json: () => Promise.resolve({ error: "Service Unavailable", code: "upstream_error" }),
+        };
+      }
+      return sseResponse([["token", { content: "Back online" }], ["done", {}]]);
+    },
+  });
+  await session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (human, rid) => errors.push({ human, rid }),
+  });
+  assert.equal(calls, 2);
+  assert.equal(errors.length, 0);
+  assert.equal(last(patches, "content"), "Back online");
+});
+
+test("sync cancel() during waitMs === 0 retry boundary prevents second fetch", async () => {
+  let calls = 0;
+  const patches: ChatSessionPatch[] = [];
+  const errors: Array<{ human: string; rid: string }> = [];
+  let session!: ReturnType<typeof createChatSession>;
+  session = createChatSession({
+    maxRetries: 1,
+    retryDelayMs: 0,
+    fetchFn: async () => {
+      calls += 1;
+      return { ok: false, status: 503, statusText: "Unavailable", json: () => Promise.resolve({}) };
+    },
+  });
+  await session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => {
+      patches.push(p);
+      if (typeof p.status === "string" && p.status.toLowerCase().includes("retry")) {
+        session.cancel();
+      }
+    },
+    onError: (human, rid) => errors.push({ human, rid }),
+  });
+  assert.equal(calls, 1, "cancelled run must not start a second attempt");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].human, /cancelled/i);
+});
+
+test("cumulative hardTimeoutMs budget suppresses retry once overall deadline fires", async () => {
+  let calls = 0;
+  const ctl = controlledStream();
+  const errors: Array<{ human: string; rid: string }> = [];
+  const session = createChatSession({
+    maxRetries: 2,
+    retryDelayMs: 0,
+    streamTimeoutMs: 500,
+    hardTimeoutMs: 25,
+    fetchFn: async () => {
+      calls += 1;
+      return { ok: true, body: ctl.body.stream };
+    },
+  });
+  await session.run({
+    message: "q",
+    history: [],
+    onPatch: () => {},
+    onError: (human, rid) => errors.push({ human, rid }),
+  });
+  assert.equal(calls, 1);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].human, /too long to respond/);
 });

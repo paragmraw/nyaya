@@ -63,7 +63,7 @@ export default function ChatComposer({
 }) {
   // McpPreviewPanel is dynamically imported with ssr:false, so the lazy
   // initializer runs client-side only; readDraft guards anyway.
-  const [value, setValue] = useState<string>(() => readDraft());
+  const [value, setValue] = useState<string>(() => readDraft().slice(0, MAX_MESSAGE_CHARS));
   const ref = useRef<HTMLTextAreaElement>(null);
 
   // Auto-grow the textarea up to its max height: globals.css sets
@@ -77,7 +77,7 @@ export default function ChatComposer({
   }, [value]);
 
   const submit = () => {
-    const t = value.trim();
+    const t = value.trim().slice(0, MAX_MESSAGE_CHARS);
     if (!t || disabled) return;
     onSend(t);
     setValue("");
@@ -85,8 +85,9 @@ export default function ChatComposer({
   };
 
   const onChange = (next: string) => {
-    setValue(next);
-    writeDraft(next);
+    const clamped = next.slice(0, MAX_MESSAGE_CHARS);
+    setValue(clamped);
+    writeDraft(clamped);
   };
 
   // While streaming, the action button becomes a stop control.

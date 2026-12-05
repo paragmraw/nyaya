@@ -71,6 +71,9 @@ function parseRetryAfter(raw: string | null | undefined): { label: string; ms: n
   if (!trimmed) return null;
   if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
     const num = Number(trimmed);
+    if (!Number.isFinite(num)) {
+      return { label: "Retry shortly", ms: MAX_AUTO_RETRY_AFTER_MS + 1 };
+    }
     const sec = Math.max(0, Math.ceil(num));
     return { label: `Retry after ${sec}s`, ms: Math.max(0, num * 1000) };
   }
@@ -90,7 +93,7 @@ function isTransientFailure(code: string, httpStatus?: number): boolean {
   if (/^validation_error$/i.test(c)) return false;
   if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500) return false;
   if (/^4\d\d\b/.test(c)) return false;
-  if (/^rate_limit$/i.test(c)) return false;
+  if (/^rate_limit(?:ed)?$/i.test(c)) return false;
 
   if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) return true;
   if (/^(502|503|504)\b/.test(c)) return true;
@@ -213,7 +216,7 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
   let rejectConnectFn: ((err: Error) => void) | null = null;
   let rejectReadFn: ((err: Error) => void) | null = null;
   let rejectRetryWaitFn: ((err: Error) => void) | null = null;
-  let timedOut = false;
+  let onAttemptTimeoutFn: ((hard: boolean) => void) | null = null;
   let connectTimeoutHandle: unknown = null;
   let idleTimeoutHandle: unknown = null;
   let hardTimeoutHandle: unknown = null;
@@ -221,8 +224,8 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
   let runSeq = 0;
   let cancelledRunSeq = 0;
 
-  const fireTimeout = () => {
-    timedOut = true;
+  const fireTimeout = (hard = false) => {
+    onAttemptTimeoutFn?.(hard);
     abortController?.abort();
     rejectConnectFn?.(Object.assign(new Error("connect timeout"), { name: "TimeoutError" }));
     rejectReadFn?.(Object.assign(new Error("stream timeout"), { name: "TimeoutError" }));
@@ -248,22 +251,28 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
       clearT(idleTimeoutHandle);
       idleTimeoutHandle = null;
     }
-    idleTimeoutHandle = setT(fireTimeout, streamTimeoutMs);
+    idleTimeoutHandle = setT(() => fireTimeout(false), streamTimeoutMs);
   };
 
-  const startStreamTimeouts = () => {
+  const startStreamTimeouts = (hardBudgetMs: number) => {
     clearStreamTimeout();
-    hardTimeoutHandle = setT(fireTimeout, hardTimeoutMs);
-    idleTimeoutHandle = setT(fireTimeout, streamTimeoutMs);
+    hardTimeoutHandle = setT(() => fireTimeout(true), Math.max(10, hardBudgetMs));
+    idleTimeoutHandle = setT(() => fireTimeout(false), streamTimeoutMs);
   };
 
   async function _runOnce(
     params: RunParams,
     myRun: number,
     canRetry: boolean,
+    turnDeadlineMs: number,
   ): Promise<{ shouldRetry: boolean; retryAfterMs?: number }> {
     const { message, history, onPatch, onError } = params;
-    timedOut = false;
+    let attemptTimedOut = false;
+    let hardDeadlineReached = false;
+    onAttemptTimeoutFn = (hard: boolean) => {
+      attemptTimedOut = true;
+      if (hard) hardDeadlineReached = true;
+    };
     let tools: ChatToolEvent[] = [];
 
     // Token/reasoning/plan deltas accumulate and are flushed to onPatch at
@@ -327,7 +336,7 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
         rejectConnectFn = rej;
       });
       connectAbortPromise.catch(() => {});
-      connectTimeoutHandle = setT(fireTimeout, connectTimeoutMs);
+      connectTimeoutHandle = setT(() => fireTimeout(false), connectTimeoutMs);
 
       const res = await Promise.race([
         fetchFn("/preview/turn", {
@@ -399,7 +408,7 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
       });
       abortPromise.catch(() => {}); // a late rejection after a clean finish is expected
 
-      startStreamTimeouts();
+      startStreamTimeouts(turnDeadlineMs - Date.now());
 
       const handleSseBlock = (block: string) => {
         const evt = parseSseBlock(block);
@@ -594,16 +603,31 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
       }
 
       if (pendingSseError.current) {
-        if (canRetry && accContent.trim() === "") {
+        if (accContent.trim() === "") {
+          if (canRetry) {
+            return { shouldRetry: true };
+          }
+          const sseErr = pendingSseError.current;
+          onError(sseErr.human, sseErr.rid);
+          onPatch({
+            error: sseErr.human,
+            status: undefined,
+            ...(sseErr.rid ? { requestId: sseErr.rid } : {}),
+          });
+          return { shouldRetry: false };
+        }
+        // Later content arrived in the same stream: drop superseded deferred error.
+        pendingSseError.current = null;
+      }
+
+      if ((sawDone || sawCorrection) && accContent.trim() === "" && !sawError) {
+        if (canRetry) {
           return { shouldRetry: true };
         }
-        const sseErr = pendingSseError.current;
-        onError(sseErr.human, sseErr.rid);
-        onPatch({
-          error: sseErr.human,
-          status: undefined,
-          ...(sseErr.rid ? { requestId: sseErr.rid } : {}),
-        });
+        const emptyHuman = humanizeError("empty_response");
+        onError(emptyHuman, "");
+        onPatch({ error: emptyHuman, status: undefined });
+        return { shouldRetry: false };
       }
 
       // Stream complete: flush the final accumulated text authoritatively.
@@ -625,6 +649,9 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
       onPatch(patch);
       return { shouldRetry: false };
     } catch (err) {
+      if (myRun !== runSeq && cancelledRunSeq !== myRun) {
+        return { shouldRetry: false };
+      }
       // Humanize the failure for both the footer note and the failed assistant
       // bubble: stream timeouts (the deliberate abort must keep the timeout
       // copy, not read as a user cancellation), user stops, network errors,
@@ -633,7 +660,7 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
       // it reads as an interruption (partial, retryable) rather than surfacing
       // the raw transport error text.
       const isAbort = err instanceof Error && err.name === "AbortError";
-      const isCancelled = cancelledRunSeq === myRun || (isAbort && !timedOut);
+      const isCancelled = cancelledRunSeq === myRun || (isAbort && !attemptTimedOut);
       const isDrop = streamOpen && !(err instanceof RequestError);
       const hasSubstantiveContent = accContent.trim() !== "";
       const retryAfterTooLong =
@@ -642,9 +669,10 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
         err.retryAfterMs > MAX_AUTO_RETRY_AFTER_MS;
       const isTransient =
         !isCancelled &&
+        !hardDeadlineReached &&
         !hasSubstantiveContent &&
         !retryAfterTooLong &&
-        (timedOut ||
+        (attemptTimedOut ||
           isDrop ||
           (err instanceof RequestError ? isTransientFailure(err.message, err.httpStatus) : true));
       if (canRetry && myRun === runSeq && isTransient) {
@@ -653,7 +681,7 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
           retryAfterMs: err instanceof RequestError ? err.retryAfterMs : undefined,
         };
       }
-      const human = timedOut
+      const human = attemptTimedOut
         ? humanizeError("stream_timeout")
         : isCancelled
           ? humanizeError("cancelled")
@@ -663,6 +691,9 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
               ? humanizeError(err.message, err.detail)
               : humanizeError(err instanceof Error ? err.message : "request_failed");
       const rid = err instanceof RequestError ? err.rid : "";
+      if (myRun !== runSeq) {
+        return { shouldRetry: false };
+      }
       onError(human, rid);
       onPatch({
         error: human,
@@ -684,6 +715,7 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
         abortController = null;
         rejectConnectFn = null;
         rejectReadFn = null;
+        onAttemptTimeoutFn = null;
       }
     }
   }
@@ -702,10 +734,11 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
 
   async function run(params: RunParams): Promise<void> {
     const myRun = ++runSeq;
+    const turnDeadlineMs = Date.now() + hardTimeoutMs;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (cancelledRunSeq === myRun || myRun !== runSeq) return;
-      const canRetry = attempt < maxRetries;
-      const { shouldRetry, retryAfterMs } = await _runOnce(params, myRun, canRetry);
+      const canRetry = attempt < maxRetries && Date.now() < turnDeadlineMs;
+      const { shouldRetry, retryAfterMs } = await _runOnce(params, myRun, canRetry, turnDeadlineMs);
       if (!shouldRetry || cancelledRunSeq === myRun || myRun !== runSeq) return;
 
       params.onPatch({
@@ -718,6 +751,15 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
         plan: undefined,
         requestId: undefined,
       });
+
+      if (cancelledRunSeq === myRun || myRun !== runSeq) {
+        if (myRun === runSeq) {
+          const human = humanizeError("cancelled");
+          params.onError(human, "");
+          params.onPatch({ error: human, status: undefined });
+        }
+        return;
+      }
 
       const waitMs = retryAfterMs !== undefined ? Math.max(retryDelayMs, retryAfterMs) : retryDelayMs;
       try {

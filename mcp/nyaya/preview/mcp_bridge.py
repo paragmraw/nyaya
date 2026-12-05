@@ -491,7 +491,9 @@ class FastMCPBridge:
         t0 = time.monotonic()
         is_timeout = False
         try:
-            if timeout_s is not None and timeout_s > 0:
+            if timeout_s is not None:
+                if timeout_s <= 0:
+                    raise TimeoutError("tool timeout budget exhausted")
                 async with asyncio.timeout(timeout_s):
                     result = await self._mcp.call_tool(name, clean_args)
             else:
@@ -643,11 +645,17 @@ def _judgment_marker(card: dict[str, Any]) -> str:
     act_label = canon_court or "judgment"
     neutral = _clean_text(card.get("neutral_citation"), max_len=80)
     reporters = card.get("reporter_citations") or []
-    rep0 = _clean_text(reporters[0], max_len=80) if isinstance(reporters, list) and reporters else ""
+    rep0 = ""
+    if isinstance(reporters, list):
+        for r in reporters:
+            cand = _clean_text(r, max_len=80)
+            if cand and "[" not in cand and "]" not in cand:
+                rep0 = cand
+                break
     cnr = _clean_text(card.get("cnr"), max_len=40)
     case_id = _clean_text(card.get("case_id"), max_len=100)
     cite_ref = neutral or rep0 or cnr or case_id
-    if not cite_ref:
+    if not cite_ref or "[" in cite_ref or "]" in cite_ref:
         return ""
     return f"[[act: {act_label}, ref: {cite_ref}]]"
 
@@ -687,7 +695,12 @@ def _format_judgment_block(card: dict[str, Any], excerpts: list[Any] | None = No
     return out
 
 
-def build_grounded_corpus_fallback(records: list[ToolCallRecord], question: str) -> str:
+def build_grounded_corpus_fallback(
+    records: list[ToolCallRecord],
+    question: str,
+    *,
+    max_total_chars: int = 16_000,
+) -> str:
     """Format a deterministic, citation-grounded Markdown summary from successful MCP tool calls."""
     ok_records = [
         rec
@@ -705,31 +718,34 @@ def build_grounded_corpus_fallback(records: list[ToolCallRecord], question: str)
             + (f' for: *"{q_clean}"*.' if q_clean else ".")
         ),
     ]
+    disclaimer = "*This is not legal advice; verify citations before filing.*"
+    total_len = sum(len(s) + 2 for s in sections) + len(disclaimer) + 2
 
     for rec in ok_records:
         data = rec.raw_json
         assert isinstance(data, dict)
         name = rec.name
+        rec_sections: list[str] = []
         if name == "get_provision":
-            sections.extend(_format_provision_block(data))
+            rec_sections.extend(_format_provision_block(data))
         elif name == "get_provisions_batch":
             for item in (data.get("results") or [])[:5]:
                 if isinstance(item, dict):
-                    sections.extend(_format_provision_block(item))
+                    rec_sections.extend(_format_provision_block(item))
         elif name == "search_statutes":
             hits = (data.get("results") or [])[:5]
             if not hits:
-                sections.append(f"### Statute Search ({_clean_text(data.get('query'), max_len=100)})\nNo matching statutory provisions found.")
+                rec_sections.append(f"### Statute Search ({_clean_text(data.get('query'), max_len=100)})\nNo matching statutory provisions found.")
             for hit in hits:
                 if isinstance(hit, dict):
-                    sections.extend(_format_provision_block(hit))
+                    rec_sections.extend(_format_provision_block(hit))
         elif name == "compare_provisions":
             src = data.get("source_provision")
             if isinstance(src, dict):
-                sections.extend(_format_provision_block(src))
+                rec_sections.extend(_format_provision_block(src))
             for tgt in (data.get("target_provisions") or [])[:3]:
                 if isinstance(tgt, dict):
-                    sections.extend(_format_provision_block(tgt))
+                    rec_sections.extend(_format_provision_block(tgt))
             for label, key in (
                 ("Comparison Summary", "diff_summary"),
                 ("Punishment Delta", "punishment_delta"),
@@ -738,57 +754,70 @@ def build_grounded_corpus_fallback(records: list[ToolCallRecord], question: str)
             ):
                 val = _clean_text(data.get(key), max_len=400)
                 if val:
-                    sections.append(f"- **{label}:** {val}")
+                    rec_sections.append(f"- **{label}:** {val}")
         elif name == "get_provision_history":
             act = _clean_text(data.get("act"), max_len=80)
             ref = _clean_text(data.get("ref"), max_len=80)
-            sections.append(f"### Provision History: {act} {ref}".strip())
+            rec_sections.append(f"### Provision History: {act} {ref}".strip())
             for am in (data.get("amendments") or [])[:5]:
                 if isinstance(am, dict):
-                    sections.append(
+                    rec_sections.append(
                         f"- **{_clean_text(am.get('title'), max_len=160)}** "
                         f"({_clean_text(am.get('year'), max_len=10)}): "
                         f"{_clean_text(am.get('summary'), max_len=240)}"
                     )
             for inv in (data.get("judicial_validity_events") or [])[:3]:
                 if isinstance(inv, dict):
-                    sections.extend(_format_validity_warnings({"status": inv.get("effect", "invalidated"), "invalidating_judgment": inv}))
+                    rec_sections.extend(_format_validity_warnings({"status": inv.get("effect", "invalidated"), "invalidating_judgment": inv}))
         elif name == "get_judgment":
             card = data.get("card")
             excerpts = data.get("excerpts") if isinstance(data.get("excerpts"), list) else None
             if isinstance(card, dict):
-                sections.extend(_format_judgment_block(card, excerpts))
+                rec_sections.extend(_format_judgment_block(card, excerpts))
             warn = _clean_text(data.get("warning"), max_len=240)
             if warn:
-                sections.append(f"- **Notice:** {warn}")
+                rec_sections.append(f"- **Notice:** {warn}")
         elif name == "get_judgments_batch":
             for item in (data.get("results") or [])[:5]:
                 if isinstance(item, dict) and isinstance(item.get("card"), dict):
                     ex = item.get("excerpts") if isinstance(item.get("excerpts"), list) else None
-                    sections.extend(_format_judgment_block(item["card"], ex))
+                    rec_sections.extend(_format_judgment_block(item["card"], ex))
         elif name == "search_judgments":
             hits = (data.get("results") or [])[:5]
             if not hits:
-                sections.append("### Judgment Search\nNo matching judgments found.")
+                rec_sections.append("### Judgment Search\nNo matching judgments found.")
             for card in hits:
                 if isinstance(card, dict):
-                    sections.extend(_format_judgment_block(card))
+                    rec_sections.extend(_format_judgment_block(card))
         elif name == "trace_precedent":
             target = data.get("target")
             if isinstance(target, dict):
-                sections.extend(_format_judgment_block(target))
+                rec_sections.extend(_format_judgment_block(target))
             pstat = _clean_text(data.get("precedent_status") or "unverified_automated", max_len=60)
-            sections.append(f"- **Precedent Status:** `{pstat}` ({len(data.get('edges') or [])} edges)")
+            rec_sections.append(f"- **Precedent Status:** `{pstat}` ({len(data.get('edges') or [])} edges)")
         elif name == "verify_citations":
-            sections.append("### Citation Audit Findings")
+            rec_sections.append("### Citation Audit Findings")
             for f in (data.get("findings") or [])[:8]:
                 if isinstance(f, dict):
-                    sections.append(
+                    rec_sections.append(
                         f"- `{_clean_text(f.get('raw_citation'), max_len=100)}`: "
                         f"**{_clean_text(f.get('status'), max_len=60)}**"
                     )
         else:
-            sections.append(f"### {_clean_text(name, max_len=80)}\n{_clean_text(rec.summary, max_len=400)}")
+            rec_sections.append(f"### {_clean_text(name, max_len=80)}\n{_clean_text(rec.summary, max_len=400)}")
 
-    sections.append("*This is not legal advice; verify citations before filing.*")
+        if not rec_sections:
+            continue
+        block_cost = sum(len(s) + 2 for s in rec_sections)
+        if total_len + block_cost > max_total_chars:
+            if len(sections) <= 2:
+                joined_head = "\n\n".join(rec_sections)[: max(200, max_total_chars - total_len)]
+                sections.append(joined_head)
+            else:
+                sections.append("> *Additional retrieved records omitted for brevity.*")
+            break
+        sections.extend(rec_sections)
+        total_len += block_cost
+
+    sections.append(disclaimer)
     return strip_corpus_tags("\n\n".join(sections))
