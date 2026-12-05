@@ -37,17 +37,17 @@ export const STORAGE = {
   theme: "nyaya-theme",
 } as const;
 
-/** chat/nyaya_chat/config.py:41-44 via langchain ChatNVIDIA (llm.py:143-168);
- *  endpoint integrate.api.nvidia.com. ChatPanel.tsx hardcodes the same id. */
+/** mcp/nyaya/preview/config.py: default preview model via OpenAI-compatible
+ *  API (default base URL integrate.api.nvidia.com/v1). */
 export const CHAT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b";
 
-/** chat/nyaya_chat/config.py:104 (MAX_HISTORY); frontend matches in
- *  web/src/lib/chat/use-chat.ts:104-110. */
+/** mcp/nyaya/preview/config.py (max_history); frontend matches in
+ *  web/src/lib/chat/use-chat.ts. */
 export const HISTORY_TURNS = 8;
 
-/** chat/nyaya_chat/schemas.py:10-36 message max_length; composer mirrors it
- *  with a 4000-char cap (ChatComposer.tsx:5-10). */
-export const MESSAGE_MAX_CHARS = 4000;
+/** mcp/nyaya/preview/config.py PreviewTurnRequest.message max_length; composer
+ *  mirrors it with a 16000-char cap (ChatComposer.tsx). */
+export const MESSAGE_MAX_CHARS = 16000;
 
 /** CHANGELOG.md / mcp/README.md: latest published corpus release. */
 export const CORPUS_BASELINE = "corpus-v2026.12.01-v22";

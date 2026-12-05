@@ -1,4 +1,4 @@
-// Unit tests for humanizeError (chat.ts): maps the Task-3 unified error
+// Unit tests for humanizeError (chat/errors.ts): maps the unified error
 // contract's machine codes ({message, detail, rid}) to copy a user can act on.
 // Run with:  npm test
 
@@ -27,7 +27,7 @@ test("timeout class is humanized with actionable copy", () => {
   );
 });
 
-test("server error codes surface the detail field (Task-3 contract)", () => {
+test("server error codes surface the detail field (unified error contract)", () => {
   assert.equal(
     humanizeError("agent_unavailable", "model provider returned 502"),
     "Nyaya's assistant is temporarily unavailable. Please retry in a moment. (model provider returned 502)",
@@ -65,4 +65,22 @@ test("v2 NyayaError codes are humanized cleanly", () => {
   assert.match(humanizeError("commercial_license_blocked"), /non-commercial/i);
   assert.match(humanizeError("text_unavailable_metadata_only"), /metadata only/i);
   assert.match(humanizeError("pdf_fetch_error"), /judgment PDF/i);
+});
+
+test("preview studio error codes are humanized cleanly", () => {
+  assert.equal(
+    humanizeError("preview_ai_unconfigured"),
+    "AI Preview is not configured on this server. Use Direct MCP Runner or Brief Citation Auditor tabs.",
+  );
+  assert.equal(
+    humanizeError("ai_disabled"),
+    "AI Preview is not configured on this server. Use Direct MCP Runner or Brief Citation Auditor tabs.",
+  );
+  assert.equal(humanizeError("empty_response"), "Nyaya returned an empty response.");
+  assert.match(humanizeError("upstream_timeout"), /too long to respond/i);
+  assert.match(humanizeError("upstream_rate_limit"), /handling a lot of requests/i);
+  assert.equal(
+    humanizeError("validation_error", "message: too long"),
+    "Nyaya couldn't process this request. (message: too long)",
+  );
 });

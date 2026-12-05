@@ -212,7 +212,7 @@ export const architectureSchema = {
   "@type": ["SoftwareApplication", "APIReference"],
   name: "Nyaya Architecture",
   description:
-    "Database-free legal MCP pipeline: SQLite FTS5, 6 LanceDB float16 BAAI/bge-small-en-v1.5 ONNX + BM25 RRF tables, DuckDB ZSTD Parquet, direct S3/NCLAT pypdfium2 (with 15-page bounded OCR), 15 MCP tools, 9 resources, 4 prompts, and optional /chat.",
+    "Database-free legal MCP pipeline: SQLite FTS5, 6 LanceDB float16 BAAI/bge-small-en-v1.5 ONNX + BM25 RRF tables, DuckDB ZSTD Parquet, direct S3/NCLAT pypdfium2 (with 15-page bounded OCR), 15 MCP tools, 9 resources, 4 prompts, and the 3-tab MCP preview studio (/preview/turn, Direct MCP Runner, Brief Citation Auditor).",
   url: `${SITE}/architecture/`,
   publisher: { "@id": ORG_ID },
   applicationCategory: "DeveloperApplication",
@@ -271,7 +271,7 @@ export const faqSchema = {
       name: "Is my conversation stored anywhere?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "Only in your browser tab. The transcript lives in sessionStorage under nyaya.chat.v1 (and the composer draft under nyaya.chat.draft) and is cleared when the tab closes or via the New chat button. The server holds no conversation database; chat logs carry request ids and message lengths, not message text. Your message is, however, sent to NVIDIA's hosted model for processing; retention there is governed by NVIDIA's terms. See the Privacy page for details.",
+        text: "Only in your browser tab. The Ask transcript lives in sessionStorage under nyaya.chat.v1 (and the composer draft under nyaya.chat.draft) and is cleared when the tab closes or via the New chat button. The server holds no conversation database; preview logs carry request ids and message lengths, not message text. When using the hosted AI Ask tab, your message is sent to the configured model provider (such as NVIDIA's hosted model API); retention there is governed by that provider's terms. Direct MCP Runner and Brief Citation Auditor never send your brief to any LLM. See the Privacy page for details.",
       },
     },
     {
@@ -287,7 +287,7 @@ export const faqSchema = {
       name: "Do I need an account or an API key to use Nyaya?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "No. There are no accounts or sign-in anywhere in the product, and local MCP use needs no LLM or embedding API keys; default retrieval runs hybrid BM25 + local 384-dim quantized ONNX embeddings (BAAI/bge-small-en-v1.5) completely locally (with NYAYA_HYBRID_SEARCH=false to opt out to pure lexical). The hosted chat uses the server's own model key; you never share credentials with the service.",
+        text: "No. There are no accounts or sign-in anywhere in the product, and local MCP use, Direct MCP Runner, and Brief Citation Auditor need no LLM or embedding API keys; default retrieval runs hybrid BM25 + local 384-dim quantized ONNX embeddings (BAAI/bge-small-en-v1.5) completely locally (with NYAYA_HYBRID_SEARCH=false to opt out to pure lexical). When AI Ask preview is enabled, it uses the server's own model key; you never share credentials with the service.",
       },
     },
     {
@@ -295,7 +295,7 @@ export const faqSchema = {
       name: "What are the usage limits?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "Per client IP, per minute: 15 chat turns, 120 REST requests, 30 MCP calls, and 20 analytics requests, with a 1 MB request-body cap and a 4000-character limit per chat message. Exceeding a rate limit returns HTTP 429. Retry after waiting.",
+        text: "Per client IP, per minute: 15 preview turns, 120 REST requests, 30 MCP calls (including Direct MCP Runner and Brief Citation Auditor), and 20 analytics requests, with a 1 MB request-body cap, a 16,000-character limit per Ask preview message, and a 50,000-character limit per Brief Citation Auditor submission. Exceeding a rate limit returns HTTP 429. Retry after waiting.",
       },
     },
   ],

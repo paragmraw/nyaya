@@ -350,9 +350,152 @@ test("the stream timeout fires the timeout copy", async () => {
   assert.match(patches[patches.length - 1].error as string, /too long to respond/);
 });
 
+test("session posts to /preview/turn and tool_result stores raw_json, is_error, and duration_ms", async () => {
+  let calledUrl = "";
+  const rawPayload = { mapping_type: "renumbered_modified", source: { act: "IPC", ref: "420" } };
+  const patches: ChatSessionPatch[] = [];
+  const session = createChatSession({
+    fetchFn: async (input) => {
+      calledUrl = input;
+      return sseResponse([
+        ["tool_start", { id: "t1", name: "compare_provisions", args: { source: "IPC s. 420" } }],
+        [
+          "tool_result",
+          {
+            id: "t1",
+            name: "compare_provisions",
+            summary: "IPC 420 -> BNS 318(4)",
+            raw_json: rawPayload,
+            is_error: false,
+            duration_ms: 24.5,
+          },
+        ],
+        ["done", {}],
+      ]) as never;
+    },
+  });
+  await session.run({ message: "q", history: [], onPatch: (p) => patches.push(p), onError: () => {} });
+  assert.equal(calledUrl, "/preview/turn");
+  const tools = last(patches, "tools") as ChatMessage["tools"];
+  assert.equal(tools.length, 1);
+  assert.deepEqual(tools[0].raw_json, rawPayload);
+  assert.equal(tools[0].is_error, false);
+  assert.equal(tools[0].duration_ms, 24.5);
+});
+
+test("ping SSE events do not reset the idle stream timeout", async () => {
+  const timers = manualTimeouts();
+  const ctl = controlledStream();
+  const patches: ChatSessionPatch[] = [];
+  const errors: string[] = [];
+  const session = createChatSession({
+    streamTimeoutMs: 50_000,
+    ...timers,
+    fetchFn: async () => ({ ok: true, body: ctl.body.stream }),
+  });
+  const runP = session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (h) => errors.push(h),
+  });
+  await tick();
+  // Emit keepalive pings; idle timer must NOT be reset.
+  ctl.push("ping", { ts: 1796480000 });
+  ctl.push("ping", { ts: 1796480015 });
+  await tick();
+  timers.fire();
+  await runP;
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /too long to respond/);
+  assert.match(last(patches, "error") as string, /too long to respond/);
+});
+
+test("FastAPI list-shaped 422 detail is parsed cleanly", async () => {
+  const { patches, errors } = await runClosed([], {
+    fetchFn: async () =>
+      errorResponse(422, {
+        detail: [
+          { loc: ["body", "message"], msg: "String should have at most 16000 characters" },
+        ],
+      }) as never,
+  });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].human, /String should have at most 16000 characters/);
+  assert.match(last(patches, "error") as string, /message: String should have at most 16000 characters/);
+});
+
 test("empty stream with done and no tokens finalizes to empty content", async () => {
   const { patches } = await runClosed([["done", {}]]);
   const finalPatch = patches[patches.length - 1];
   assert.equal(finalPatch.contentFinal, true);
   assert.equal(finalPatch.content, "");
+});
+
+test("initial fetch connect timeout before headers return fires timeout copy and aborts signal", async () => {
+  const timers = manualTimeouts();
+  let aborted = false;
+  const session = createChatSession({
+    connectTimeoutMs: 5_000,
+    ...timers,
+    fetchFn: (_input, init) =>
+      new Promise(() => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+        });
+      }),
+  });
+  const patches: ChatSessionPatch[] = [];
+  const errors: string[] = [];
+  const runP = session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (h) => errors.push(h),
+  });
+  await tick();
+  timers.fire();
+  await runP;
+  assert.equal(aborted, true);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /too long to respond/);
+  assert.match(last(patches, "error") as string, /too long to respond/);
+});
+
+test("CRLF SSE delimiters split across chunks and UTF-8 EOF flush parse cleanly", async () => {
+  // Split \r\n\r\n across chunk boundaries and split a multi-byte UTF-8 char (₹ = E2 82 B9).
+  const full = encoder.encode(
+    'event: token\r\ndata: {"content":"Fee ₹"}\r\n\r\nevent: done\r\ndata: {}',
+  );
+  // Find the \r\n\r\n boundary and split right after \r so \n\r\n starts the next chunk.
+  const rupeeStart = full.indexOf(0xe2);
+  const crlfSplit = full.indexOf(0x0d, rupeeStart) + 1;
+  const chunks = [
+    full.subarray(0, rupeeStart + 1),
+    full.subarray(rupeeStart + 1, crlfSplit),
+    full.subarray(crlfSplit),
+  ];
+  const patches: ChatSessionPatch[] = [];
+  const errors: string[] = [];
+  const session = createChatSession({
+    fetchFn: async () => ({
+      ok: true,
+      body: new ReadableStream<Uint8Array>({
+        start(c) {
+          for (const ch of chunks) c.enqueue(ch);
+          c.close();
+        },
+      }),
+    }) as never,
+  });
+  await session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (h) => errors.push(h),
+  });
+  assert.equal(errors.length, 0);
+  const finalPatch = patches.find((p) => p.contentFinal);
+  assert.ok(finalPatch);
+  assert.equal(finalPatch!.content, "Fee ₹");
 });

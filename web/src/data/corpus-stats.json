@@ -3,7 +3,7 @@
   "service_version": "2.2.0",
   "retrieval_mode": "hybrid_rrf_graph",
   "commercial_safe_locked": false,
-  "as_of": "2026-12-01",
+  "as_of": "2026-12-05",
   "tiers": {
     "sqlite_core": "baked_readonly_fts5",
     "lance_fts": "railway_bucket_hybrid_rrf",

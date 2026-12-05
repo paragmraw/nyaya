@@ -221,7 +221,7 @@ def test_security_and_ingest_workflows_cleaned_up() -> None:
 
     py_audit_script = "\n".join(str(s.get("run", "")) for s in sec_jobs["python-audit"]["steps"])
     assert "mcp" in py_audit_script
-    assert "chat" in py_audit_script
+    assert "chat" not in py_audit_script
 
     ingest_text = (repo_root / ".github" / "workflows" / "ingest-refresh.yml").read_text(
         encoding="utf-8"

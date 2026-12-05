@@ -1,4 +1,4 @@
-"""Pure FastMCP v2.1 factory (zero import-time settings/network/Starlette side effects).
+"""Pure FastMCP v2.2 factory (zero import-time settings/network/Starlette side effects).
 
 Safe for ``uvx nyaya-mcp`` over ``stdio``: importing this module or calling
 :func:`create_mcp` never calls ``get_settings()``, never touches the network,
@@ -26,10 +26,10 @@ from .storage.protocols import (
 )
 
 MCP_INSTRUCTIONS = (
-    "Nyaya v2.1 is an Indian legal intelligence MCP server with 15 tools covering 37 Central & State/UT "
+    "Nyaya v2.2.0 is an Indian legal intelligence MCP server with 15 tools covering 37 Central & State/UT "
     "jurisdiction packs, the Constitution (with verified Amendments 1-106 and Constituent Assembly Debates), "
-    "CPC First Schedule (Orders I-LI + Rules), 12 regulators, 24 tribunals & Consumer Commissions (14 order datasets indexed), Supreme Court (38k+), "
-    "25 High Courts (20.7M+), and DDL District Courts (81M metadata).\n\n"
+    "CPC First Schedule (Orders I-LI + Rules), 12 regulators, 24 tribunals & Consumer Commissions (15 populated tribunal datasets), Supreme Court (48k+), "
+    "25 High Courts (20.85M+), and DDL District Courts (80.9M+ metadata).\n\n"
     "Tool Guidance:\n"
     "- Use `search_statutes` / `browse_statute` / `get_provision` / `get_provisions_batch` for statutes, "
     "Constitution articles, schedules, CPC Orders/Rules, CAD debates, and regulator circulars. Pass "
@@ -59,7 +59,7 @@ def create_mcp(
     analytics: AnalyticsEngine | None = None,
     lifespan: Any = None,
 ) -> FastMCP:
-    """Construct a FastMCP v2.1 server with all 15 tools, 8 resources, and 4 prompts."""
+    """Construct a FastMCP v2.2 server with all 15 tools, 9 resources, and 4 prompts."""
     if backend is not None:
         _storage.set_backend(backend)
     if retrieval is not None:

@@ -12,7 +12,7 @@ import { defineRailway, github, preserve, project, service } from "railway/iac";
 //   9 nyaya:// resources incl. fir-portals), pre-installed DuckDB httpfs
 //   extension, tesseract-ocr, and pre-cached BAAI/bge-small-en-v1.5 ONNX
 //   embeddings in /app/models (`FASTEMBED_CACHE_PATH=/app/models`), then serves
-//   the SPA + REST + /mcp + optional /chat from a single uvicorn process
+//   the SPA + REST + /mcp + /preview from a single uvicorn process
 //   (`nyaya.cli --transport http`).
 // - Attach a Railway Storage Bucket (Tigris S3, private) to this service and
 //   set the dashboard deployment region to `asia-southeast1` (Singapore) for
@@ -76,12 +76,26 @@ export default defineRailway(() =>
           // Optional BYO official/licensed live docket adapter (get_cause_list live=true).
           NYAYA_LIVE_DOCKET_API_URL: preserve(),
           NYAYA_LIVE_DOCKET_API_KEY: preserve(),
-          // Optional: mounts the /chat LangGraph sub-app when set; MCP core
-          // retrieval requires zero API keys.
+          // Optional Redis URL for multi-replica rate limiting.
+          REDIS_URL: preserve(),
+          // Optional OpenAI-compatible AI key for the /preview Ask tab
+          // (NYAYA_PREVIEW_API_KEY, NVIDIA_API_KEY, or OPENAI_API_KEY).
+          // Core MCP retrieval, Direct MCP Runner (15 tools), and Brief Citation
+          // Auditor (50k chars) operate deterministically with zero API keys.
           NVIDIA_API_KEY: preserve(),
-          // Build-time flag for the chat panel (Dockerfile ARG); explicit "true"
-          // avoids preserving a stale "false".
-          NEXT_PUBLIC_CHAT_ENABLED: "true",
+          OPENAI_API_KEY: preserve(),
+          NYAYA_PREVIEW_API_KEY: preserve(),
+          NYAYA_PREVIEW_BASE_URL: preserve(),
+          NYAYA_PREVIEW_MODEL: preserve(),
+          NYAYA_PREVIEW_TEMPERATURE: preserve(),
+          NYAYA_PREVIEW_MAX_TOKENS: preserve(),
+          NYAYA_PREVIEW_TIMEOUT_S: preserve(),
+          NYAYA_PREVIEW_TURN_BUDGET_S: preserve(),
+          NYAYA_PREVIEW_MAX_HISTORY: preserve(),
+          NYAYA_PREVIEW_MAX_TOOL_ROUNDS: preserve(),
+          NYAYA_PREVIEW_MAX_TOOL_CHARS: preserve(),
+          NYAYA_PREVIEW_SSE_KEEPALIVE_S: preserve(),
+          NYAYA_PREVIEW_THINKING: preserve(),
         },
       }),
     ],

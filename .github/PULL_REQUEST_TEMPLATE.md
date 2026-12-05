@@ -12,21 +12,20 @@ Briefly describe the changes in this PR.
 - [ ] CI/CD / Infra change
 
 ## Component(s) affected
-- [ ] `mcp/` (MCP v2.0 server, storage/retrieval, REST `/api/*`, SQLite/LanceDB/DuckDB/S3)
+- [ ] `mcp/` (MCP v2.2 server: 15 tools, 9 resources, 4 prompts, storage/retrieval, REST `/api/*`, SQLite/LanceDB/DuckDB/S3)
 - [ ] `ingest/` (`mcp/nyaya/ingest/` pipeline, reference YAML tables, `verify-gate`)
-- [ ] `chat/` (Optional LangGraph + FastAPI `/chat` sub-app, shared citation verifier, evals)
+- [ ] `preview/` (`mcp/nyaya/preview/` native AI preview + `/api/mcp-preview/call` + `/api/audit-brief`)
 - [ ] `web/` (Next.js 16 static export SPA)
-- [ ] `docs` (`README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `TRUSTED_SOURCES.md`, `SECURITY.md`, `NOTICE`)
+- [ ] `docs` (`README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `TRUSTED_SOURCES.md`, `SECURITY.md`, `DATA_LICENSE.md`, `NOTICE`)
 - [ ] `infra` (`Dockerfile`, `docker-compose.yml`, `.railway/railway.ts`, `.github/workflows/`)
 - [ ] other
 
 ## Testing
 Describe the tests you ran to verify your changes:
 - [ ] MCP unit/contract tests pass (`cd mcp && uv run pytest --cov=nyaya --cov-fail-under=78`)
-- [ ] Chat unit tests pass (`cd mcp && NVIDIA_API_KEY=nvapi-test-key-for-ci uv run pytest ../chat/tests/ --cov=nyaya_chat --cov-fail-under=84`)
-- [ ] Offline retrieval eval passes (`cd mcp && uv run python ../chat/eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus`)
-- [ ] Python lint & strict types pass (`cd mcp && uv run ruff check nyaya/ tests/ ../chat/nyaya_chat/ ../chat/tests/ ../chat/eval/ && uv run mypy nyaya/ ../chat/nyaya_chat/`)
-- [ ] Lockfiles are in sync (`cd mcp && uv lock --check` and `cd chat && uv lock --check`)
+- [ ] Offline retrieval eval passes (`cd mcp && uv run python eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus`)
+- [ ] Python lint & strict types pass (`cd mcp && uv run ruff check nyaya/ tests/ eval/ && uv run mypy nyaya/`)
+- [ ] Lockfile is in sync (`cd mcp && uv lock --check`)
 - [ ] Web lint, tests & static export build pass (`cd web && npx eslint . && npm test && npm run build`)
 - [ ] Manual / Docker testing performed (describe below)
 

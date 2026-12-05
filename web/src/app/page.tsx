@@ -2,12 +2,9 @@ import type { Metadata } from "next";
 import CapTable from "@/components/CapTable";
 import HomeStats from "@/components/HomeStats";
 import McpConfig from "@/components/McpConfig";
-import { ChatPanel } from "@/components/HomePageClient";
+import { McpPreviewPanel } from "@/components/HomePageClient";
 import StructuredData, { homeSchema } from "@/components/StructuredData";
 import { API_VERSION, pageOpenGraph } from "@/lib/site";
-
-// Feature flag: enable/disable optional /chat window
-const CHAT_ENABLED = process.env.NEXT_PUBLIC_CHAT_ENABLED === "true";
 
 export const metadata: Metadata = {
   title: "Home",
@@ -56,9 +53,9 @@ function HomePageContent() {
         <McpConfig variant="promo" />
       </section>
 
-      {/* RIGHT: optional chat (disabled when NEXT_PUBLIC_CHAT_ENABLED !== "true") */}
+      {/* RIGHT: 3-tab MCP Preview Studio (Ask, Direct MCP Runner, Brief Citation Auditor) */}
       <section className="pane-right">
-        <ChatPanel disabled={!CHAT_ENABLED} />
+        <McpPreviewPanel />
       </section>
     </main>
   );

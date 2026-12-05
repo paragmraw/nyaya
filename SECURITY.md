@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Nyaya v2.1 security fixes are applied to `main`.
+Nyaya v2.2 security fixes are applied to `main`.
 
 | Version | Supported |
 |---|---|
-| `2.1.x` | Yes (`main`) |
-| `< 2.1` | End-of-life (replaced by v2.1) |
+| `2.2.x` | Yes (`main`) |
+| `< 2.2` | End-of-life (replaced by v2.2) |
 
 ## Reporting a Vulnerability
 
@@ -24,10 +24,10 @@ Nyaya implements defense-in-depth at the transport, middleware, storage, and LLM
 
 ### Rate Limiting & Body Caps (`mcp/nyaya/ratelimit.py`)
 
-- Read / REST endpoints (`/api/*`): `120` req/min/IP
-- MCP tool calls (`POST /mcp`): `30` req/min/IP
+- Read / REST endpoints (`GET /api/*`, `GET /preview/health`): `120` req/min/IP
+- MCP tool & brief-audit calls (`POST /mcp`, `POST /api/mcp-preview/call`, `POST /api/audit-brief`): `30` req/min/IP
 - DuckDB Parquet analytics (`GET /api/analytics`): `20` req/min/IP
-- Chat turns (`POST /chat/*`): `15` req/min/IP
+- Preview AI turns (`POST /preview/turn`): `15` req/min/IP
 - Streaming body cap (`BodySizeLimitMiddleware`): `1 MB` enforced both via safe `Content-Length` parsing (invalid/negative values return HTTP `400`, never `500`) and chunked `receive` counting (`413` on overflow)
 - Trusted proxy IP extraction: selects the **right-most trusted hop** from `X-Forwarded-For` using `NYAYA_TRUSTED_PROXY_HOPS` (default `1`), defeating left-most client spoofing; loopback exemption requires no `X-Forwarded-For` header
 - Bounded memory: `InMemoryBackend` uses a thread-safe `OrderedDict` LRU capped at `50,000` keys; optional `REDIS_URL` enables shared multi-replica counters (fail-open to in-memory on Redis outages)
@@ -54,9 +54,9 @@ Nyaya implements defense-in-depth at the transport, middleware, storage, and LLM
 
 - **SQLite Core:** Opened strictly read-only (`mode=ro&immutable=1`, `PRAGMA query_only=ON`, `mmap_size=64 MB`).
 - **DuckDB Parquet:** `httpfs` pre-installed at image build time into `/app/duckdb_ext` (`autoinstall_known_extensions=false`); hard-capped at `memory_limit='256MB'`, `threads=2`, 10s `con.interrupt()` timeout, and mandatory partition guards (`QueryTooBroad`). Private Railway Bucket secrets are scoped strictly (`SCOPE 's3://<bucket>'`) so credentials never leak onto public URLs.
-- **Direct S3 PDF Fetcher & Opt-in OCR (`pdf_fetcher.py`, `ingest/extract/ocr.py`):** Enforces a strict bucket/host allowlist (`indian-supreme-court-judgments`, `indian-high-court-judgments`, `ncdrc.nic.in`, `nclat.nic.in`, `sci.gov.in`, `digiscr.sci.gov.in`, `egazette.gov.in`), strict key regex, `follow_redirects=False`, 15 MB stream cap, `%PDF-` magic-byte gate, `asyncio.Semaphore(4)`, 500-page cap, `chars_per_page >= 50` and `printable_ratio >= 0.70` quality gates, and a 256 MB disk zstd LRU cache (`NYAYA_CACHE_DIR`). Opt-in OCR (`NYAYA_ENABLE_OCR=true`) permits only Apache-2.0 backends (`tesseract` CLI or `rapidocr_onnxruntime`).
+- **Direct S3 PDF Fetcher & Opt-in OCR (`pdf_fetcher.py`, `ingest/extract/ocr.py`):** Enforces a strict bucket/host allowlist (`indian-supreme-court-judgments`, `indian-high-court-judgments`, `ncdrc.nic.in`, `nclat.nic.in`, `efiling.nclat.gov.in`, `sci.gov.in`, `digiscr.sci.gov.in`, `egazette.gov.in`, `*.s3.ap-south-1.amazonaws.com`), strict key regex, `follow_redirects=False`, 50 MiB stream cap, `%PDF-` magic-byte gate, `asyncio.Semaphore(4)`, 1,200-page cap, `chars_per_page >= 50` and `printable_ratio >= 0.70` quality gates, and a 256 MB disk zstd LRU cache (`NYAYA_CACHE_DIR`). Opt-in OCR (`NYAYA_ENABLE_OCR=true`) permits only Apache-2.0 backends (`tesseract` CLI or `rapidocr_onnxruntime`).
 - **BYO Live Docket URL Hygiene (`live_docket.py`, `cause_list_store.py`):** Rejects any URL containing banned scraped/unclear-rights substrings (`_BANNED_URI_SUBSTRINGS`) and restricts live docket endpoints to `http(s)` URLs.
-- **License & Supply-Chain Hygiene:** CI `.github/workflows/security.yml` runs `pip-audit` on both `mcp/` and `chat/`, `npm audit` on `web/`, `osv-scanner`, `trivy` (image + filesystem), `gitleaks`, and enforces the `license-hygiene` lockfile gate banning copyleft PDF/OCR packages (`ecourts`, `pymupdf`, `fitz`, `surya-ocr`) and legacy database/vector client drivers in `mcp/uv.lock` and `chat/uv.lock`.
+- **License & Supply-Chain Hygiene:** CI `.github/workflows/security.yml` runs `pip-audit` on `mcp/`, `npm audit` on `web/`, `trivy` (image scan in `ci.yml`), `gitleaks`, and enforces the `license-hygiene` lockfile gate banning copyleft PDF/OCR packages (`ecourts`, `pymupdf`, `fitz`, `surya-ocr`) and legacy database/vector client drivers in `mcp/uv.lock`.
 
 ### Deployment Recommendations
 

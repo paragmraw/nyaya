@@ -10,7 +10,7 @@ import { API_VERSION, pageOpenGraph } from "@/lib/site";
 export const metadata: Metadata = {
   title: "Architecture",
   description:
-    "How Nyaya v2.2 works: database-free hybrid pipeline (SQLite FTS5 + 6 LanceDB float16 BAAI/bge-small-en-v1.5 ONNX & BM25 tables + DuckDB ZSTD Parquet + direct S3/NCLAT pypdfium2 with 15-page bounded OCR), serving 15 MCP tools, 9 resources, 4 prompts, and optional /chat.",
+    "How Nyaya v2.2 works: database-free hybrid pipeline (SQLite FTS5 + 6 LanceDB float16 BAAI/bge-small-en-v1.5 ONNX & BM25 tables + DuckDB ZSTD Parquet + direct S3/NCLAT pypdfium2 with 15-page bounded OCR), serving 15 MCP tools, 9 resources, 4 prompts, and 3-tab MCP Preview Studio.",
   openGraph: pageOpenGraph({
     title: "Nyaya v2.2 Architecture - Database-Free Legal MCP",
     description:
@@ -30,7 +30,7 @@ export default function ArchitecturePage() {
             <p className="eyebrow">Architecture · v{API_VERSION}</p>
             <h1>Hybrid RRF, database-free</h1>
             <p className="lead lead-wide">
-              Baked SQLite FTS5 core + 6 LanceDB hybrid BM25 &amp; float16 ONNX tables + DuckDB ZSTD Parquet + direct S3/NCLAT <code>pypdfium2</code> (with 15-page bounded OCR), serving 15 MCP tools, 9 <code>nyaya://</code> resources, 4 practitioner prompts, REST APIs, and optional <code>/chat</code> inside a single &lt;1 GB RAM container.
+              Baked SQLite FTS5 core + 6 LanceDB hybrid BM25 &amp; float16 ONNX tables + DuckDB ZSTD Parquet + direct S3/NCLAT <code>pypdfium2</code> (with 15-page bounded OCR), serving 15 MCP tools, 9 <code>nyaya://</code> resources, 4 practitioner prompts, REST APIs, and the 3-tab MCP Preview Studio (<code>/preview</code>, Direct MCP Runner, Brief Citation Auditor) inside a single &lt;1 GB RAM container.
             </p>
           </section>
 

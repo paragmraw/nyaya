@@ -15,11 +15,11 @@ import {
 export const metadata: Metadata = {
   title: "Privacy",
   description:
-    "What Nyaya handles and does not handle: no accounts, no cookies, no analytics, browser-local chat history, NVIDIA as the chat model processor, and hedged platform-log retention.",
+    "What Nyaya handles and does not handle: no accounts, no cookies, no analytics, browser-local Ask history, NVIDIA by default as the Ask model processor, and hedged platform-log retention.",
   openGraph: pageOpenGraph({
     title: "Nyaya Privacy - what is and is not collected",
     description:
-      "No accounts, no cookies, no analytics; chat transcripts stay in your browser tab and chat messages are sent to NVIDIA's hosted model for processing.",
+      "No accounts, no cookies, no analytics; Ask transcripts stay in your browser tab and Ask messages are sent by default to NVIDIA's hosted model for processing.",
   }),
 };
 
@@ -69,10 +69,10 @@ export default function PrivacyPage() {
               the &quot;New chat&quot; button clears it immediately.
             </p>
             <p>
-              <strong>Chat messages are processed by a third-party model.</strong>{" "}
-              When you chat, your message (plus recent turns) is sent by the
-              Nyaya server to NVIDIA&apos;s hosted model API; see{" "}
-              <a href="#chat-llm">Chat and the LLM processor</a> below before
+              <strong>Ask messages are processed by a third-party model.</strong>{" "}
+              When you use the Ask tab, your message (plus recent turns) is sent
+              by the Nyaya server by default to NVIDIA&apos;s hosted model API; see{" "}
+              <a href="#chat-llm">Ask and the LLM processor</a> below before
               sharing anything sensitive.
             </p>
             <p>
@@ -160,27 +160,22 @@ export default function PrivacyPage() {
         {/* chat & LLM processor */}
         <section className="section" id="chat-llm">
           <div className="section-head">
-            <h2>Chat and the LLM processor</h2>
+            <h2>Ask and the LLM processor</h2>
             <p className="sec-desc">
               The one part of the service that involves a third party.
             </p>
           </div>
           <div className="stack">
             <p>
-              When you send a chat message, the browser posts your message
+              When you send an Ask message, the browser posts your message
               together with the preceding {HISTORY_TURNS} turns to the
               same-origin server. To produce a reply, the server builds a
               prompt (the system instructions, your recent history, your
               message, and relevant corpus excerpts retrieved on your behalf)
-              and sends it to NVIDIA&apos;s hosted model API
-              (integrate.api.nvidia.com, model{" "}
+              and sends it to the configured OpenAI-compatible model API
+              (by default NVIDIA&apos;s hosted model API at integrate.api.nvidia.com, model{" "}
               <code>{CHAT_MODEL}</code>). The active model is displayed in the
-              chat panel.
-            </p>
-            <p>
-              A safety classifier in the chat pipeline may also send your raw
-              message to the same NVIDIA model when its first-line rules
-              cannot classify it automatically.
+              Ask header.
             </p>
             <p>
               <strong>
@@ -188,11 +183,12 @@ export default function PrivacyPage() {
                 NVIDIA&apos;s own terms and privacy policy, not by this
                 service.
               </strong>{" "}
-              You can review them at NVIDIA&apos;s site before using chat. The
-              chat message limit is {MESSAGE_MAX_CHARS} characters; if you
+              You can review them at NVIDIA&apos;s site before using Ask. The
+              Ask message limit is {MESSAGE_MAX_CHARS} characters; if you
               would not share a fact with a third-party model, do not include
-              it in a chat message. Corpus search, citation verification, and
-              the MCP tools do not involve NVIDIA at all.
+              it in an Ask message. Corpus search, Direct MCP Runner, Brief
+              Citation Auditor (up to 50,000 characters), and the MCP tools
+              do not send your text to NVIDIA or any LLM at all.
             </p>
           </div>
         </section>
@@ -224,24 +220,6 @@ export default function PrivacyPage() {
               how long is controlled by the hosting platform (Railway), not by
               this codebase; we cannot state or guarantee a retention
               period for them.
-            </p>
-          </div>
-        </section>
-
-        {/* optional tracing */}
-        <section className="section">
-          <div className="section-head">
-            <h2>Optional tracing</h2>
-            <p className="sec-desc">A feature that ships disabled.</p>
-          </div>
-          <div className="stack">
-            <p>
-              The chat code contains optional LLM observability tracing
-              (Langfuse) that, when explicitly configured by an operator, would
-              upload model-call inputs and outputs, including chat messages,
-              to a configured tracing host. It ships
-              <em> disabled</em> in the hosted deployment: no tracing keys are
-              configured.
             </p>
           </div>
         </section>

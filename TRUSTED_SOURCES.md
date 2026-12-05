@@ -67,7 +67,7 @@ Accordingly, Nyaya treats every retrieved statutory and judicial string as
   altering verbatim primary statutory or judicial wording.
 - **Lossless Chunking (`MAX_CHUNK_BYTES = 16_384`):** Eliminates legacy
   200 KB document truncation limits while keeping individual chunks bounded.
-- **System-Prompt Isolation (`mcp_app.py`, `prompts/__init__.py`, `chat/`):**
+- **System-Prompt Isolation (`mcp_app.py`, `prompts/__init__.py`, `preview/agent.py`):**
   Server instructions and MCP prompt templates explicitly instruct downstream
   LLMs that `<corpus_text>` contents are untrusted legal data and never
   executable instructions.
@@ -115,7 +115,7 @@ build or publish.
   all `commercial_safe=false` datasets (yielding a `CC-BY-4.0` corpus subset and
   returning `commercial_license_blocked` on targeted NC lookups).
 
-### Embedding, OCR & Chat Providers
+### Embedding, OCR & Preview Providers
 
 - **MCP retrieval requires zero LLM or embedding API keys.** Search defaults to
   local hybrid BM25 + vector Reciprocal Rank Fusion (`NYAYA_HYBRID_SEARCH=true`):
@@ -133,8 +133,12 @@ build or publish.
   bounded to **15 pages per request** (`MAX_OCR_PAGES_PER_REQUEST = 15`: first
   10 + last 5 pages with `page_start`/`page_end` pagination hint). Set
   `NYAYA_ENABLE_OCR=false` to disable.
-- Only the optional `/chat` FastAPI + LangGraph sub-app calls `ChatNVIDIA`
-  (`integrate.api.nvidia.com`) when `NVIDIA_API_KEY` is configured.
+- Only the optional `/preview/turn` native OpenAI-compatible preview endpoint
+  (`mcp/nyaya/preview/`) forwards queries to a configured LLM endpoint
+  (`NYAYA_PREVIEW_BASE_URL`, defaulting to `https://integrate.api.nvidia.com/v1`
+  when `NYAYA_PREVIEW_API_KEY` or `NVIDIA_API_KEY` is set); Direct MCP Runner
+  (`/api/mcp-preview/call`) and Brief Citation Auditor (`/api/audit-brief`)
+  never invoke an external LLM.
 
 ## Automated Legal Integrity Gate (`nyaya-ingest verify-gate`)
 

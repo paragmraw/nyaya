@@ -1,4 +1,4 @@
-"""Stateless runtime configuration for nyaya v2.1.
+"""Stateless runtime configuration for nyaya v2.2.
 
 Importing this module or ``nyaya`` has zero I/O side effects: ``get_settings()``
 is evaluated lazily only when requested by the runtime, CLI, or HTTP server.

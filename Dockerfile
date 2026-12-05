@@ -2,21 +2,17 @@
 #
 # Multi-stage Dockerfile for the Nyaya v2.0 monorepo (database-free embedded + object-storage architecture):
 #   1. web-builder : builds the Next.js static export (/web/out)
-#   2. py-builder  : installs pinned mcp + chat Python deps on Debian slim and
+#   2. py-builder  : installs pinned mcp Python deps on Debian slim and
 #                    pre-installs the DuckDB httpfs extension into /app/duckdb_ext
 #   3. data-stage  : bakes /app/data/nyaya-core.sqlite from a verified release URL
 #                    (.zst + SHA-256) or falls back offline to mini_corpus fixture
 #   4. runtime     : hardened non-root python:3.12-slim-bookworm image serving
-#                    SPA + REST + /mcp + optional /chat from one origin (:8000)
+#                    SPA + REST + /mcp + /preview from one origin (:8000)
 
 # --- Stage 1: build the SPA (static export -> /web/out) -----------------------
 # node:20-alpine pinned by linux/amd64 manifest digest.
 FROM node:20-alpine@sha256:afdf98210b07b586eb71fa22ba2e432e058e4cd1304d31ed60888755b8c865fb AS web-builder
 ENV NODE_ENV=production
-# Build-time feature flag embedded in the Next.js static export. Defaults to
-# true; runtime mounts /chat whenever NVIDIA_API_KEY is configured.
-ARG NEXT_PUBLIC_CHAT_ENABLED=true
-ENV NEXT_PUBLIC_CHAT_ENABLED=${NEXT_PUBLIC_CHAT_ENABLED}
 WORKDIR /web
 # Install deps first for layer caching. Use `npm install` (not `npm ci`) so
 # Linux-specific optional bindings are resolved cleanly.
@@ -48,20 +44,6 @@ COPY mcp/pyproject.toml mcp/uv.lock mcp/README.md ./
 # from mcp/uv.lock. --locked fails loudly if the lockfile is stale.
 RUN uv export --locked --no-dev --extra http --no-emit-project --no-editable --format requirements-txt > requirements.txt \
     && uv pip install --system --no-cache -r requirements.txt
-
-# Install the chat sub-app (chat/nyaya_chat) constrained by mcp's exported
-# pins (-c ../requirements.txt) so any shared-dependency drift fails loudly.
-ARG CHAT_LANGFUSE=false
-COPY chat/pyproject.toml chat/uv.lock chat/README.md ./chat/
-COPY chat/nyaya_chat/ ./chat/nyaya_chat/
-RUN cd chat \
-    && if [ "$CHAT_LANGFUSE" = "true" ]; then \
-        uv export --locked --no-dev --extra langfuse --no-emit-project --no-editable --format requirements-txt > /tmp/chat-requirements.txt; \
-    else \
-        uv export --locked --no-dev --no-emit-project --no-editable --format requirements-txt > /tmp/chat-requirements.txt; \
-    fi \
-    && uv pip install --system --no-cache -r /tmp/chat-requirements.txt -c ../requirements.txt \
-    && uv pip install --system --no-cache --no-deps .
 
 # Pre-install DuckDB httpfs extension into /app/duckdb_ext so the runtime
 # container works under `read_only: true` with autoinstall disabled.
@@ -143,7 +125,7 @@ COPY --from=py-builder --chown=nyaya:nyaya /app/duckdb_ext /app/duckdb_ext
 COPY --from=py-builder --chown=nyaya:nyaya /app/models /app/models
 COPY --from=data-stage --chown=nyaya:nyaya /app/data /app/data
 
-# Apache-2.0 NOTICE, README, and built SPA (`nyaya` and `nyaya_chat` live in site-packages).
+# Apache-2.0 NOTICE, README, and built SPA (`nyaya` lives in site-packages).
 COPY --chown=nyaya:nyaya mcp/README.md NOTICE /app/
 COPY --from=web-builder --chown=nyaya:nyaya /web/out/ /app/web/out/
 

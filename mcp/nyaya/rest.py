@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import time
+import uuid
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
@@ -21,8 +25,15 @@ from .exceptions import (
     StorageUnavailable,
 )
 from .models import AnalyticsTier, CourtTier, JudgmentSearchQuery
+from .preview.mcp_bridge import (
+    build_jsonrpc_envelope,
+    get_cached_bridge,
+    strip_corpus_tags_deep,
+)
 from .storage import enrich_corpus_status, get_analytics, get_backend, get_retrieval
 from .storage.sqlite_store import SqliteStore
+from .tools._util import MAX_DRAFT_TEXT_LENGTH, effective_commercial_safe
+from .tools.verify_citations import QuoteCheckInput, verify_citations
 
 log = logging.getLogger("nyaya.rest")
 
@@ -245,6 +256,7 @@ async def judgments_endpoint(request: Request) -> JSONResponse:
                 }
             )
 
+        effective_limit = min(limit, 25)
         search_q = JudgmentSearchQuery(
             query=q,
             court_tier=tier,
@@ -252,7 +264,7 @@ async def judgments_endpoint(request: Request) -> JSONResponse:
             year_from=year_from,
             year_to=year_to,
             commercial_safe_only=cs_only,
-            limit=min(limit, 25),
+            limit=effective_limit,
             offset=offset,
         )
         resp = await _safe(get_retrieval().search_judgments, search_q)
@@ -267,7 +279,7 @@ async def judgments_endpoint(request: Request) -> JSONResponse:
                 "items": items,
                 "total": resp.total if resp.total is not None else len(items),
                 "total_is_estimate": resp.total_is_estimate,
-                "limit": limit,
+                "limit": effective_limit,
                 "offset": offset,
             }
         )
@@ -367,8 +379,48 @@ async def analytics_endpoint(request: Request) -> JSONResponse:
         return _error_response(exc, request)
 
 
+_TOOL_CATEGORIES: dict[str, str] = {
+    "search_statutes": "statutes",
+    "get_provision": "statutes",
+    "get_provisions_batch": "statutes",
+    "compare_provisions": "statutes",
+    "browse_statute": "statutes",
+    "get_provision_history": "statutes",
+    "cross_reference": "statutes",
+    "search_judgments": "judgments",
+    "get_judgment": "judgments",
+    "get_judgments_batch": "judgments",
+    "trace_precedent": "judgments",
+    "verify_citations": "audit",
+    "get_cause_list": "audit",
+    "judgment_analytics": "meta",
+    "corpus_status": "meta",
+}
+
+
+class _VerifyQuoteItem(BaseModel):
+    citation: str = Field(min_length=1)
+    quote: str = Field(min_length=1)
+
+    @field_validator("citation", "quote")
+    @classmethod
+    def _require_non_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value
+
+
+class _AuditBriefRequest(BaseModel):
+    text: str | None = None
+    citations: list[str] | None = None
+    verify_quotes: list[_VerifyQuoteItem] | None = None
+    check_date: str | None = None
+    commercial_safe_only: bool = False
+    compact: bool = False
+
+
 async def tools_endpoint(request: Request) -> JSONResponse:
-    """GET /api/tools -> introspected 15 tools, 8 resources_count, 4 prompts_count."""
+    """GET /api/tools -> introspected 15 tools, 9 resources_count, 4 prompts_count."""
     mcp = getattr(request.app.state, "mcp", None)
     if mcp is None:
         return JSONResponse(
@@ -384,11 +436,21 @@ async def tools_endpoint(request: Request) -> JSONResponse:
         for t in tools:
             ann = getattr(t, "annotations", None)
             open_world = getattr(ann, "openWorldHint", None) if ann is not None else None
+            mt = t.to_mcp_tool() if hasattr(t, "to_mcp_tool") else None
+            name = (mt.name if mt is not None else getattr(t, "name", None)) or ""
+            desc = (mt.description if mt is not None else getattr(t, "description", None)) or ""
+            schema = (
+                dict(mt.inputSchema)
+                if mt is not None and mt.inputSchema is not None
+                else dict(getattr(t, "parameters", None) or {"type": "object", "properties": {}})
+            )
             items.append(
                 {
-                    "name": getattr(t, "name", None) or "",
-                    "description": getattr(t, "description", None) or "",
+                    "name": name,
+                    "description": desc,
                     "open_world": bool(open_world) if open_world is not None else False,
+                    "category": _TOOL_CATEGORIES.get(name, "meta"),
+                    "input_schema": schema,
                 }
             )
         return JSONResponse(
@@ -401,6 +463,153 @@ async def tools_endpoint(request: Request) -> JSONResponse:
         )
     except Exception as exc:
         log.warning("tools endpoint failed", exc_info=True)
+        return _error_response(exc, request)
+
+
+async def mcp_preview_call_endpoint(request: Request) -> JSONResponse:
+    """POST /api/mcp-preview/call -> execute any of the 15 FastMCP tools deterministically."""
+    mcp = getattr(request.app.state, "mcp", None)
+    if mcp is None:
+        return JSONResponse(
+            {"error": "mcp_unavailable", "detail": "MCP app not registered on app.state"},
+            status_code=500,
+        )
+
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return JSONResponse(
+            {"error": "bad_request", "detail": "Request body must be valid JSON"},
+            status_code=400,
+        )
+    if not isinstance(body, dict):
+        return JSONResponse(
+            {"error": "bad_request", "detail": "Request body must be a JSON object"},
+            status_code=400,
+        )
+
+    tool_name = body.get("tool")
+    arguments = body.get("arguments")
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return JSONResponse(
+            {"error": "bad_request", "detail": "'tool' must be a non-empty string"},
+            status_code=400,
+        )
+    if arguments is None:
+        arguments = {}
+    elif not isinstance(arguments, dict):
+        return JSONResponse(
+            {"error": "bad_request", "detail": "'arguments' must be a JSON object"},
+            status_code=400,
+        )
+
+    tool_name = tool_name.strip()
+    bridge = get_cached_bridge(request.app, mcp)
+    if not await bridge.has_tool(tool_name):
+        return JSONResponse(
+            {"error": "unknown_tool", "detail": f"Unknown MCP tool: {tool_name!r}"},
+            status_code=404,
+        )
+
+    effective_cs = effective_commercial_safe(
+        bool(arguments.get("commercial_safe_only")) or _query_commercial_safe(request)
+    )
+    rec = await bridge.call_tool_logged(
+        f"studio_{uuid.uuid4().hex[:8]}",
+        tool_name,
+        arguments,
+        commercial_safe_only=effective_cs,
+    )
+    return JSONResponse(
+        {
+            "tool": rec.name,
+            "is_error": rec.is_error,
+            "duration_ms": rec.duration_ms,
+            "summary": rec.summary,
+            "result": rec.raw_json,
+            "jsonrpc_request": rec.jsonrpc_request,
+            "jsonrpc_response": rec.jsonrpc_response,
+        }
+    )
+
+
+async def audit_brief_endpoint(request: Request) -> JSONResponse:
+    """POST /api/audit-brief -> deterministic 50k-char citation & quote audit without an LLM."""
+    try:
+        raw_body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return JSONResponse(
+            {"error": "bad_request", "detail": "Request body must be valid JSON"},
+            status_code=400,
+        )
+    if not isinstance(raw_body, dict):
+        return JSONResponse(
+            {"error": "bad_request", "detail": "Request body must be a JSON object"},
+            status_code=400,
+        )
+
+    try:
+        req = _AuditBriefRequest.model_validate(raw_body)
+    except ValidationError as exc:
+        return JSONResponse(
+            {"error": "validation_error", "detail": str(exc)},
+            status_code=422,
+        )
+
+    if req.text is not None and len(req.text) > MAX_DRAFT_TEXT_LENGTH:
+        return _error_response(
+            InvalidFilter(
+                f"text too long ({len(req.text)} chars); maximum is {MAX_DRAFT_TEXT_LENGTH}.",
+                kind="text",
+            ),
+            request,
+        )
+
+    cs_only = effective_commercial_safe(req.commercial_safe_only or _query_commercial_safe(request))
+    t0 = time.monotonic()
+    try:
+        quote_items: list[QuoteCheckInput | dict[str, str]] | None = (
+            [QuoteCheckInput(citation=q.citation, quote=q.quote) for q in req.verify_quotes]
+            if req.verify_quotes is not None
+            else None
+        )
+        resp = await verify_citations(
+            text=req.text,
+            citations=req.citations,
+            check_date=req.check_date,
+            verify_quotes=quote_items,
+            commercial_safe_only=cs_only,
+            compact=req.compact,
+        )
+        duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        payload = strip_corpus_tags_deep(resp.model_dump(mode="json"))
+        call_args: dict[str, Any] = {
+            "commercial_safe_only": cs_only,
+            "compact": req.compact,
+        }
+        if req.text is not None:
+            call_args["text"] = req.text
+        if req.citations is not None:
+            call_args["citations"] = req.citations
+        if req.verify_quotes is not None:
+            call_args["verify_quotes"] = [
+                q.model_dump(mode="json") if hasattr(q, "model_dump") else q
+                for q in req.verify_quotes
+            ]
+        if req.check_date is not None:
+            call_args["check_date"] = req.check_date
+        req_env, resp_env = build_jsonrpc_envelope(
+            f"audit_{uuid.uuid4().hex[:8]}",
+            "verify_citations",
+            call_args,
+            dict(payload),
+            is_error=False,
+        )
+        payload["duration_ms"] = duration_ms
+        payload["jsonrpc_request"] = req_env
+        payload["jsonrpc_response"] = resp_env
+        return JSONResponse(payload)
+    except Exception as exc:
         return _error_response(exc, request)
 
 
@@ -495,7 +704,7 @@ def _build_openapi_spec() -> dict[str, Any]:
                         _qparam("year_from", {"type": "integer"}, "Minimum decision year."),
                         _qparam("year_to", {"type": "integer"}, "Maximum decision year."),
                         _qparam("q", {"type": "string"}, "Search query."),
-                        _qparam("limit", {"type": "integer", "default": 50, "minimum": 1, "maximum": 100}, "Page size."),
+                        _qparam("limit", {"type": "integer", "default": 50, "minimum": 1, "maximum": 100}, "Page size (up to 100 for fast-path listing; capped at 25 for full retrieval search)."),
                         _qparam("offset", {"type": "integer", "default": 0, "minimum": 0}, "Pagination offset."),
                         cs_param,
                     ],
@@ -526,7 +735,60 @@ def _build_openapi_spec() -> dict[str, Any]:
                 "get": {
                     "summary": "Introspect registered MCP tools, resources, and prompts",
                     "operationId": "listTools",
-                    "responses": {"200": _json_resp("MCP tool catalog")},
+                    "responses": {"200": _json_resp("MCP tool catalog with JSON schemas")},
+                }
+            },
+            "/api/mcp-preview/call": {
+                "post": {
+                    "summary": "Direct zero-LLM invocation of any registered MCP tool",
+                    "operationId": "callMcpPreviewTool",
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {"type": "object"}}},
+                    },
+                    "responses": {
+                        "200": _json_resp("MCP tool result and JSON-RPC 2.0 envelopes"),
+                        "400": _json_resp("Invalid request payload"),
+                        "404": _json_resp("Unknown tool"),
+                    },
+                }
+            },
+            "/api/audit-brief": {
+                "post": {
+                    "summary": "Deterministic brief citation and quote auditor (up to 50,000 chars, zero LLM)",
+                    "operationId": "auditBrief",
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {"type": "object"}}},
+                    },
+                    "responses": {
+                        "200": _json_resp("CitationAuditResponse JSON"),
+                        "400": _json_resp("Invalid filter or brief length"),
+                        "403": _json_resp("Commercial license blocked"),
+                        "422": _json_resp("Validation error"),
+                    },
+                }
+            },
+            "/preview/health": {
+                "get": {
+                    "summary": "Runtime AI preview readiness probe",
+                    "operationId": "getPreviewHealth",
+                    "responses": {"200": _json_resp("PreviewHealthResponse")},
+                }
+            },
+            "/preview/turn": {
+                "post": {
+                    "summary": "Stream an AI-grounded MCP preview turn via SSE v2",
+                    "operationId": "postPreviewTurn",
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {"type": "object"}}},
+                    },
+                    "responses": {
+                        "200": {"description": "SSE v2 event stream", "content": {"text/event-stream": {"schema": {"type": "string"}}}},
+                        "422": _json_resp("Unified validation error"),
+                        "503": _json_resp("Preview AI unconfigured"),
+                    },
                 }
             },
             "/api/health-summary": {
@@ -654,6 +916,7 @@ async def docs_endpoint(_request: Request) -> HTMLResponse:
 def register(app: Any, mcp_instance: Any) -> None:
     """Mount the v2 REST endpoints on the Starlette app."""
     app.state.mcp = mcp_instance
+    get_cached_bridge(app, mcp_instance)
 
     routes = [
         ("api/corpus-status", "GET", corpus_status_endpoint),
@@ -662,6 +925,8 @@ def register(app: Any, mcp_instance: Any) -> None:
         ("api/judgments", "GET", judgments_endpoint),
         ("api/analytics", "GET", analytics_endpoint),
         ("api/tools", "GET", tools_endpoint),
+        ("api/mcp-preview/call", "POST", mcp_preview_call_endpoint),
+        ("api/audit-brief", "POST", audit_brief_endpoint),
         ("api/health-summary", "GET", health_summary_endpoint),
         ("openapi.json", "GET", openapi_endpoint),
         ("docs", "GET", docs_endpoint),

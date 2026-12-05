@@ -1,4 +1,4 @@
-"""Starlette HTTP/ASGI factory wrapping FastMCP v2.0, REST v2 endpoints, security middleware, and optional /chat."""
+"""Starlette HTTP/ASGI factory wrapping FastMCP v2.2, REST v2 endpoints, security middleware, and /preview."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
 from . import config as _config
+from . import preview as _preview
 from . import rest as _rest
 from . import storage as _storage
 from .mcp_app import create_mcp
@@ -85,19 +86,6 @@ class _CachedStaticFiles(StaticFiles):
         return response
 
 
-def _maybe_mount_chat(app: Any) -> None:
-    if not os.environ.get("NVIDIA_API_KEY"):
-        log.info("NVIDIA_API_KEY not set; chat sub-app not mounted (/chat will 404)")
-        return
-    try:
-        from nyaya_chat.server import create_app as _create_chat_app
-    except ImportError:
-        log.info("nyaya_chat package not installed; chat sub-app not mounted (/chat will 404)")
-        return
-    chat_app = _create_chat_app()
-    app.mount("/chat", chat_app, name="chat")
-    log.info("chat sub-app mounted at /chat")
-
 
 def create_http_app(
     backend: CorpusBackend | None = None,
@@ -110,18 +98,6 @@ def create_http_app(
     async def _http_lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
         if backend is not None:
             _storage.set_backend(backend)
-        if not os.environ.get("NVIDIA_API_KEY"):
-            log.info("NVIDIA_API_KEY not set; chat graph not pre-warmed")
-        else:
-            try:
-                from nyaya_chat.graph import get_graph as _get_chat_graph
-
-                await _get_chat_graph()
-                log.info("chat graph pre-warmed at startup")
-            except ImportError:
-                log.info("nyaya_chat package not installed; chat graph not pre-warmed")
-            except Exception:
-                log.warning("chat graph pre-warm failed (will retry on first request)", exc_info=True)
 
         async def _warmup_storage() -> None:
             def _warm() -> None:
@@ -221,7 +197,7 @@ def create_http_app(
     )
 
     _rest.register(app, mcp_instance)
-    _maybe_mount_chat(app)
+    _preview.register(app, mcp_instance)
 
     web_out = _config.WEB_OUT
     if web_out == "web/out" and not os.path.isdir(web_out) and os.path.isdir("/app/web/out"):

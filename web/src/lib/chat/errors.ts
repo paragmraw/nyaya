@@ -19,8 +19,16 @@ export function humanizeError(code: string, detail = ""): string {
   if (/failed to fetch|networkerror|load failed|network request failed/i.test(c)) {
     return withDetail("Couldn't reach the Nyaya service. Check your connection and try again.");
   }
-  if (/^no response body$|^empty response$/i.test(c)) {
-    return "Nyaya returned an empty response.";
+  if (/^no response body$|^empty response$|^empty_response$/i.test(c)) {
+    return withDetail("Nyaya returned an empty response.");
+  }
+  if (/^(preview_ai_unconfigured|ai_disabled)$/i.test(c)) {
+    return withDetail(
+      "AI Preview is not configured on this server. Use Direct MCP Runner or Brief Citation Auditor tabs.",
+    );
+  }
+  if (/^validation_error$/i.test(c)) {
+    return withDetail("Nyaya couldn't process this request.");
   }
 
   // HTTP status lines from the non-2xx handler ("503 Service Unavailable").
@@ -33,7 +41,7 @@ export function humanizeError(code: string, detail = ""): string {
   if (/^4\d\d\b/.test(c)) {
     return withDetail("Nyaya couldn't process this request.");
   }
-  if (/rate_limit/.test(c)) {
+  if (/rate_limit|upstream_rate_limit/i.test(c)) {
     return withDetail("Nyaya is handling a lot of requests right now. Try again in a moment.");
   }
 
@@ -44,8 +52,8 @@ export function humanizeError(code: string, detail = ""): string {
   const looksHuman = c.includes(" ") && /[a-z]{3}/.test(c) && !/^[a-z0-9_]+$/.test(c);
   if (looksHuman) return withDetail(c);
 
-  // Machine codes the backend sends in `message` (NyayaError taxonomy + chat agent).
-  if (/timed?\s?out|timeout/i.test(c)) {
+  // Machine codes the backend sends in `message` (NyayaError taxonomy + preview agent).
+  if (/timed?\s?out|timeout|upstream_timeout/i.test(c)) {
     return withDetail("Nyaya took too long to respond. Try resending your question.");
   }
   if (/^(storage_unavailable|database_unavailable|bucket_unavailable)$/i.test(c)) {

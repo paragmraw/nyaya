@@ -86,7 +86,7 @@ uv run nyaya-mcp --transport http --host 127.0.0.1 --port 8000
 
 Optional `.env` loading: set `NYAYA_DOTENV=1` with the `dotenv` extra (`uv sync --extra dotenv`). Real environment variables always take precedence.
 
-### HTTP & REST API Endpoints (`mcp/nyaya/http_app.py`, `mcp/nyaya/rest.py`)
+### HTTP, REST & Preview Endpoints (`mcp/nyaya/http_app.py`, `mcp/nyaya/rest.py`, `mcp/nyaya/preview/routes.py`)
 
 | Endpoint | Method | Parameters & Purpose |
 |---|---|---|
@@ -96,10 +96,15 @@ Optional `.env` loading: set `NYAYA_DOTENV=1` with the `dotenv` extra (`uv sync 
 | `/api/acts` | `GET` | Paginated statute & regulator catalog (`?jurisdiction=&category=&q=&limit=50&offset=0&commercial_safe_only=`, `limit` 1–200) |
 | `/api/judgments` | `GET` | Multi-tier judgment search (`?tier=sc\|hc\|tribunal\|district\|all&court=&year_from=&year_to=&q=&limit=50&offset=0&commercial_safe_only=`; `tier` defaults to `supreme_court`, `limit` clamped 1–100 with `JudgmentSearchQuery` returning up to 25 per page) |
 | `/api/analytics` | `GET` | Closed-schema DuckDB Parquet aggregations (`?dataset=sc\|hc\|district\|tribunal\|regulator&group_by=year\|disposal_nature\|court\|court_tier\|bench\|act\|case_type\|judge\|state\|district\|regulator&court=&state=&judge=&act=&year_from=&year_to=&top_n=25&commercial_safe_only=`; defaults `dataset=high_court`, `group_by=year`, `top_n` 1–100; 10s `con.interrupt()` timeout) |
-| `/api/tools` | `GET` | Introspected MCP surface (`total: 15`, `resources_count: 9`, `prompts_count: 4`) |
+| `/api/tools` | `GET` | Introspected MCP surface (`total: 15`, `resources_count: 9`, `prompts_count: 4`) with `category` and `input_schema` |
+| `/api/mcp-preview/call` | `POST` | Zero-LLM deterministic invocation of any of the 15 FastMCP tools (`{"tool": ..., "arguments": {...}}`), returning `result` and JSON-RPC 2.0 envelopes |
+| `/api/audit-brief` | `POST` | Zero-LLM deterministic brief citation & quote auditor (`text` up to `50,000` chars, optional `citations`, `verify_quotes`, `check_date`, `commercial_safe_only`, `compact`), stripping `<corpus_text>` tags from UI excerpts |
 | `/api/health-summary` | `GET` | Always-200 health + corpus summary for frontend SWR hydration |
+| `/preview/health` | `GET` | Always-200 runtime AI preview readiness probe (`status`, `ai_enabled`, `model`, `provider_base_url`, `is_nvidia_provider`, `tools_loaded`) |
+| `/preview/turn` | `POST` | Optional model-agnostic OpenAI-compatible SSE v2 AI preview (`message` up to `16,000` chars, `history` up to `8` turns, all 15 FastMCP tools via `FastMCPBridge`) |
+| `/openapi.json`, `/docs` | `GET` | OpenAPI 3.1.0 schema and self-contained interactive API docs |
 
-When `NVIDIA_API_KEY` is set and `nyaya_chat` is installed, `http_app.py` also mounts the FastAPI chat sub-app at `/chat` (and serves the static Next.js SPA at `/` if `web/out` or `/app/web/out` exists).
+`http_app.py` mounts `/preview/health`, `/preview/turn`, `/api/*`, and `/mcp` unconditionally (and serves the static Next.js SPA at `/` if `web/out` or `/app/web/out` exists). Zero-LLM `Direct MCP Runner` (`/api/mcp-preview/call`) and `Brief Citation Auditor` (`/api/audit-brief`) work with no API keys; `/preview/turn` requires an OpenAI-compatible API key (`NYAYA_PREVIEW_API_KEY`, `NVIDIA_API_KEY`, or `OPENAI_API_KEY`).
 
 ## Environment Variables
 
@@ -127,7 +132,20 @@ All runtime settings are read lazily in `mcp/nyaya/config.py` (zero import-time 
 | `NYAYA_LIVE_DOCKET_API_URL` | unset | Optional BYO official/licensed live docket & cause-list endpoint URL for `get_cause_list(live=True)` (also accepts `NYAYA_LIVE_DOCKET_URL` fallback) |
 | `NYAYA_LIVE_DOCKET_API_KEY` | unset | Optional bearer API key for `NYAYA_LIVE_DOCKET_API_URL` |
 | `REDIS_URL` | unset | Optional Redis URL for distributed rate limiting across workers (`[http]` extra) |
-| `NVIDIA_API_KEY` | unset | Optional NVIDIA API Catalog key (`nvapi-...`); mounts `/chat` sub-app when set |
+| `NYAYA_PREVIEW_API_KEY` | unset | Optional API key for `/preview/turn` (falls back to `NVIDIA_API_KEY`, then `OPENAI_API_KEY`) |
+| `NVIDIA_API_KEY` | unset | Optional NVIDIA API Catalog key (`nvapi-...`); fallback key for `/preview/turn` |
+| `OPENAI_API_KEY` | unset | Optional OpenAI-compatible API key; final fallback for `/preview/turn` |
+| `NYAYA_PREVIEW_BASE_URL` | `https://integrate.api.nvidia.com/v1` | OpenAI-compatible `/chat/completions` base URL for `/preview/turn` (NIM, OpenAI, OpenRouter, vLLM, Ollama) |
+| `NYAYA_PREVIEW_MODEL` | `nvidia/nemotron-3.5-lightning-30b-a3b` | Model ID for `/preview/turn` |
+| `NYAYA_PREVIEW_TEMPERATURE` | `0.1` | Sampling temperature for `/preview/turn` |
+| `NYAYA_PREVIEW_MAX_TOKENS` | `6144` | Max completion tokens per LLM leg |
+| `NYAYA_PREVIEW_TIMEOUT_S` | `45.0` | Per-attempt upstream LLM timeout in seconds |
+| `NYAYA_PREVIEW_TURN_BUDGET_S` | `90.0` | Total multi-round turn budget in seconds |
+| `NYAYA_PREVIEW_MAX_HISTORY` | `8` | Max prior conversation turns sent to `/preview/turn` |
+| `NYAYA_PREVIEW_MAX_TOOL_ROUNDS` | `3` | Max tool-calling rounds per `/preview/turn` request |
+| `NYAYA_PREVIEW_MAX_TOOL_CHARS` | `16000` | Structure-aware per-tool context budget (`prune_for_model`) |
+| `NYAYA_PREVIEW_SSE_KEEPALIVE_S` | `15.0` | Keepalive `ping` event interval on `/preview/turn` |
+| `NYAYA_PREVIEW_THINKING` | `false` | Enable NVIDIA NIM `chat_template_kwargs.enable_thinking` when targeting `nvidia.com` |
 | `GITHUB_TOKEN` / `GH_TOKEN`, `GITHUB_REPOSITORY` | unset | Used by `nyaya-ingest publish --target gh-release` via `gh` CLI |
 
 ## Storage, PDF Fetcher & HTTP Security
@@ -136,8 +154,8 @@ All runtime settings are read lazily in `mcp/nyaya/config.py` (zero import-time 
   - `sqlite_store.py`: Read-only immutable SQLite FTS5 core (`nyaya-core.sqlite`) with statutes, Constitution Amendments 1–106, CPC First Schedule (58 Orders / 104 rules), 148 criminal (`IPC/CrPC/IEA ↔ BNS/BNSS/BSA`) + 33 tax (`ITAct1961 ↔ ITAct2025`) concordance mappings, judicial invalidations, point-in-time reconstruction (`point_in_time.py`), SC metadata, `cause_lists` table, citation edges (`treatment` column), and 63-entry courts directory (`data_status`).
   - `lance_store.py`: Lazy LanceDB reader over **6** tables (`2,277,037` chunks: `core_provisions` `40,939`, `sc_chunks` `115,486`, `hc_hot_chunks` `200,000`, `tribunal_chunks` `813,250`, and `cad_debates` `45,022` with float16 384-dim `BAAI/bge-small-en-v1.5` vectors + native Rust BM25 FTS; `state_acts_regulators` `1,062,340` BM25 FTS), local or on Railway Bucket (`s3://<bucket>/lancedb`), supporting hybrid RRF (`retrieval/hybrid.py`, enabled by default via `NYAYA_HYBRID_SEARCH=true`).
   - `duckdb_store.py` & `manifest.py`: Partition-pruned DuckDB `httpfs` over compacted ZSTD Parquet (`102,663,418` rows across `442` partitions; `256MB` memory limit, `192MB` temp spill cap, `10s` `con.interrupt()` timeout). HC scans require a narrowing filter (`court`, `cnr`, `judge`, `act`, `party`, or `<=5`-year window); DDL District scans (`state=*/year=*.parquet`, `287` partitions) require `state`, `court`, `cnr`, or `<=5`-year window.
-- **Direct AWS S3 & Portal PDF Fetcher (`mcp/nyaya/storage/pdf_fetcher.py`):** `DirectS3PdfFetcher` fetches judgment PDFs directly over anonymous HTTPS from strictly allowlisted buckets (`indian-supreme-court-judgments`, `indian-high-court-judgments` under `data/pdf/year=...`) and official tribunal portals (incl. `efiling.nclat.gov.in`, `nclat.nic.in`), enforcing `15 MiB` / `500`-page limits, `%PDF-` magic checks, `pypdfium2` text extraction with SCR header stripping & ligature repair, **15-page bounded Apache-2.0 OCR** by default (`NYAYA_ENABLE_OCR=true`: first 10 + last 5 pages with `page_start`/`page_end` hint), and a slice/OCR-aware `256 MiB` zstd disk LRU (`lru.sqlite`).
-- **HTTP Middleware (`mcp/nyaya/ratelimit.py`, `mcp/nyaya/security_headers.py`):** Per-IP fixed-window rate limits (`120` reads, `30` MCP `POST`, `20` analytics, `15` chat `POST` req/min/IP; `50k`-key LRU or Redis via `REDIS_URL`, right-most `X-Forwarded-For`, unproxied loopback bypass), `1 MiB` (`1,048,576` B) streaming body-size cap, `X-Request-ID`, and CSP/XFO/COOP/CORP/proxy-aware HSTS headers.
+- **Direct AWS S3 & Portal PDF Fetcher (`mcp/nyaya/storage/pdf_fetcher.py`):** `DirectS3PdfFetcher` fetches judgment PDFs directly over anonymous HTTPS from strictly allowlisted buckets (`indian-supreme-court-judgments`, `indian-high-court-judgments` under `data/pdf/year=...`) and official tribunal portals (incl. `efiling.nclat.gov.in`, `nclat.nic.in`), enforcing `50 MiB` / `1,200`-page limits, `%PDF-` magic checks, `pypdfium2` text extraction with SCR header stripping & ligature repair, **15-page bounded Apache-2.0 OCR** by default (`NYAYA_ENABLE_OCR=true`: first 10 + last 5 pages with `page_start`/`page_end` hint), and a slice/OCR-aware `256 MiB` zstd disk LRU (`lru.sqlite`).
+- **HTTP Middleware (`mcp/nyaya/ratelimit.py`, `mcp/nyaya/security_headers.py`):** Per-IP fixed-window rate limits (`120` reads, `30` MCP `POST` including `/mcp`, `/api/mcp-preview/call`, and `/api/audit-brief`, `20` analytics, `15` preview AI `POST /preview/*` req/min/IP; `50k`-key LRU or Redis via `REDIS_URL`, right-most `X-Forwarded-For`, unproxied loopback bypass), `1 MiB` (`1,048,576` B) streaming body-size cap, `X-Request-ID`, and CSP/XFO/COOP/CORP/proxy-aware HSTS headers.
 
 ## Ingestion Pipeline (`nyaya-ingest`)
 
@@ -231,9 +249,10 @@ asyncio.run(main())
 ```bash
 cd mcp
 uv sync --extra http --extra ingest --dev
-uv run ruff check nyaya/ tests/
+uv run ruff check nyaya/ tests/ eval/
 uv run mypy nyaya/
 uv run pytest --cov=nyaya --cov-fail-under=78
+uv run python eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus
 uv lock --check
 ```
 
@@ -254,7 +273,7 @@ mcp/
 ├── nyaya/
 │   ├── cli.py                      # nyaya-mcp / nyaya entrypoint (--transport stdio|http, sync)
 │   ├── mcp_app.py                  # Import-pure create_mcp() factory (zero stdout/env side effects)
-│   ├── http_app.py                 # create_http_app() Starlette stack (/health, /mcp, /api/*, /chat, SPA)
+│   ├── http_app.py                 # create_http_app() Starlette stack (/health, /mcp, /api/*, /preview/*, SPA)
 │   ├── server.py                   # Compatibility shim delegating to cli.py / http_app.py
 │   ├── config.py                   # Runtime Settings & rate-limit configuration
 │   ├── exceptions.py               # 9 canonical NyayaError subclasses
@@ -263,16 +282,16 @@ mcp/
 │   ├── sanitize.py                 # OWASP LLM01 <corpus_text> framing, Tag strip & pub-ban checks
 │   ├── ratelimit.py                # Right-most XFF, 50k-key LRU, streaming BodySizeLimitMiddleware
 │   ├── security_headers.py         # Pure-ASGI CSP, XFO, COOP/CORP, proxy-aware HSTS
-│   ├── rest.py                     # /api/corpus-status, /acts, /judgments, /analytics, /tools, /health-summary
+│   ├── rest.py                     # /api/corpus-status, /acts, /judgments, /analytics, /tools, /mcp-preview/call, /audit-brief, /health-summary
+│   ├── preview/                    # Native OpenAI-compatible 15-tool preview (/preview/health, /preview/turn)
 │   ├── storage/                    # sqlite_store, lance_store, duckdb_store, pdf_fetcher, point_in_time, cause_list_store, live_docket, manifest, memory_backend
 │   ├── retrieval/                  # query_analyzer, lexical_engine, hybrid, paragraph_bm25, ranking (RRF)
 │   ├── ingest/                     # lockfile, state, fetchers/, extract/, builders/, gate, publish, data/
 │   ├── tools/                      # 15 v2.2 MCP tool modules + fail-fast registry
 │   ├── resources/                  # 9 nyaya:// resources (incl. fir-portals)
 │   └── prompts/                    # 4 practitioner/student MCP prompts
-└── tests/
-    ├── fixtures/mini_corpus/       # Synthetic offline SQLite + LanceDB + Parquet + PDF builder
-    └── ingest/                     # Lockfile, delta state, PDF/chunker, builder, gate & publish tests
+├── eval/                           # Offline retrieval eval (retrieval_eval.py + 90-case golden.jsonl)
+└── tests/                          # Offline unit, contract, preview, studio & mini_corpus fixture tests
 ```
 
 ## License

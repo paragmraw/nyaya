@@ -96,7 +96,7 @@ export default function CorpusPage() {
               <div className="cadence-row">
                 <span className="cad-when">On-demand PDFs</span>
                 <span className="cad-what">
-                  Full judgment text for uncached SC/HC &amp; NCLAT decisions streams directly over anonymous HTTPS via <code>pypdfium2</code> with <code>%PDF-</code> validation, 15 MB / 500-page caps, a slice/OCR-aware 256 MB disk zstd LRU cache, and 15-page bounded Apache-2.0 OCR enabled by default (<code>NYAYA_ENABLE_OCR=true</code>).
+                  Full judgment text for uncached SC/HC &amp; NCLAT decisions streams directly over anonymous HTTPS via <code>pypdfium2</code> with <code>%PDF-</code> validation, 50 MiB / 1,200-page caps, a slice/OCR-aware 256 MB disk zstd LRU cache, and 15-page bounded Apache-2.0 OCR enabled by default (<code>NYAYA_ENABLE_OCR=true</code>).
                 </span>
               </div>
             </div>

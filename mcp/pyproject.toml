@@ -94,11 +94,6 @@ markers = [
 source = ["nyaya"]
 omit = ["*/tests/*"]
 
-# Shared-dependency alignment with chat/uv.lock (see the matching block in
-# chat/pyproject.toml). The Docker image installs mcp's exported pins first,
-# then chat's exported lock *constrained by* mcp's requirements
-# (-c requirements.txt), so any shared-pin disagreement between the two locks
-# fails the image build loudly instead of silently re-pinning.
 [tool.uv]
 constraint-dependencies = [
     "authlib>=1.9.1",

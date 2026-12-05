@@ -1,6 +1,6 @@
 // Unit tests for the auto-scroller (chat/auto-scroll.ts).
 //
-// The old ChatPanel effect read scrollHeight/clientHeight on every message
+// The old chat panel effect read scrollHeight/clientHeight on every message
 // flush (forced layout per frame). createAutoScroller maintains a
 // near-bottom flag from a PASSIVE scroll listener instead; onContentChanged
 // only writes scrollTop when near bottom. Fake elements make it node-testable.

@@ -9,7 +9,6 @@ import {
   type AnalyticsQuery,
   type AnalyticsResponse,
   type CorpusStatusResponse,
-  type HealthSummary,
   type JudgmentsQuery,
   type JudgmentsResponse,
   type ToolsResponse,
@@ -63,8 +62,4 @@ export function useAnalytics(params?: AnalyticsQuery, fallbackData?: AnalyticsRe
 
 export function useTools(fallbackData?: ToolsResponse) {
   return useSWR<ToolsResponse>("/api/tools", api.tools, { ...SWR_OPTS, fallbackData });
-}
-
-export function useHealthSummary(fallbackData?: HealthSummary) {
-  return useSWR<HealthSummary>("/api/health-summary", api.healthSummary, { ...SWR_OPTS, fallbackData });
 }

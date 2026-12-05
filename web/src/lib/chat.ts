@@ -16,10 +16,11 @@
 //                             machine (fetch, SSE loop, batching, tools,
 //                             correction rebase, errors, timeout, cancel)
 //   chat/use-chat.ts        : useChat, the thin React adapter
+//   chat/studio-helpers.ts  : 3-tab MCP Preview helpers, schemas & formatters
 //
-// All existing imports (MarkdownContent via "@/lib/chat", ChatPanel through
-// the "@/lib" barrel that re-exports this facade, and the node test suites
-// under tests/) keep working unchanged.
+// All existing imports (MarkdownContent via "@/lib/chat", McpPreviewPanel /
+// AskTab through the "@/lib" barrel that re-exports this facade, and the node
+// test suites under tests/) keep working unchanged.
 
 export * from "./chat/errors";
 export * from "./chat/citations";
@@ -29,3 +30,4 @@ export * from "./chat/sse";
 export * from "./chat/retry";
 export * from "./chat/session";
 export * from "./chat/use-chat";
+export * from "./chat/studio-helpers";

@@ -199,13 +199,15 @@ class RateLimitMiddleware:
         self._redis_failed = False
 
     def _is_mcp_request(self, request: Request) -> bool:
-        return "/mcp" in request.url.path and request.method == "POST"
+        return (
+            "/mcp" in request.url.path or request.url.path == "/api/audit-brief"
+        ) and request.method == "POST"
 
     def _is_analytics_request(self, request: Request) -> bool:
         return request.url.path.startswith("/api/analytics")
 
     def _is_chat_request(self, request: Request) -> bool:
-        return request.url.path.startswith("/chat") and request.method == "POST"
+        return request.url.path.startswith("/preview") and request.method == "POST"
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -269,7 +271,7 @@ class RateLimitMiddleware:
         await self.app(scope, receive, send)
 
 
-class _BodyTooLargeError(Exception):
+class _BodyTooLargeError(BaseException):
     """Internal sentinel raised when streamed request body exceeds max_bytes."""
 
 

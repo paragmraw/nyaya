@@ -1,12 +1,12 @@
 # nyaya-web
 
-Next.js 16 + React 19 static-export frontend (**v2.2.0**) for [nyaya](../README.md). Builds into static HTML/CSS/JS (`web/out/`) served from the same Starlette origin (`mcp/nyaya/http_app.py`) as the MCP server, `/api/*` REST routes, and optional `/chat` assistant.
+Next.js 16 + React 19 static-export frontend (**v2.2.0**) for [nyaya](../README.md). Builds into static HTML/CSS/JS (`web/out/`) served from the same Starlette origin (`mcp/nyaya/http_app.py`) as the MCP server, `/api/*` REST routes, and native `/preview` 15-tool studio.
 
 ## Routes
 
 | Route | Purpose | Data Source |
 |---|---|---|
-| `/` | Home workspace: capabilities summary, live corpus counters, `uvx`/HTTP MCP config generator, and optional `/chat` panel | `/api/corpus-status`, `/chat/health`, `/chat/turn` (SSE) |
+| `/` | Home workspace: capabilities summary, live corpus counters, `uvx`/HTTP MCP config generator, and 3-tab MCP Preview Studio (`Ask` up to 16,000 chars, zero-LLM `Direct MCP Runner` across all 15 tools, and zero-LLM `Brief Citation Auditor` up to 50,000 chars) | `/api/corpus-status`, `/api/tools`, `/api/mcp-preview/call`, `/api/audit-brief`, `/preview/health`, `/preview/turn` (SSE v2) |
 | `/corpus/` | Open-India-Law corpus explorer with category/status/commercial-safe filters, deep-link highlighting (`?act=...&ref=...`), and licensing notice | `/api/corpus-status`, `/api/acts`, build-time `corpus-stats.json` |
 | `/citations/` | Interactive citation anatomy (`nyaya/citations.py`), supported Indian citation formats, 4-stage verification pipeline, and audit status reference | Static documentation |
 | `/architecture/` | Embedded & object-storage architecture overview, interactive pipeline stages, runtime/governance stack, MCP config, and live tool/resource/prompt surface | `/api/tools` (with `MCP_TOOLS_FALLBACK`) |
@@ -40,13 +40,13 @@ npm install
 npm run dev
 ```
 
-During `npm run dev`, `next.config.mjs` proxies `/api/:path*`, `/mcp`, and `/chat/:path*` to `http://localhost:8000/...`. In production builds (`output: "export"`), Starlette serves `web/out/` directly from the same origin.
+During `npm run dev`, `next.config.mjs` proxies `/api/:path*`, `/mcp`, and `/preview/:path*` to `http://localhost:8000/...`. In production builds (`output: "export"`), Starlette serves `web/out/` directly from the same origin.
 
-## Environment Variables
+## Runtime Behavior (Zero Build-Time Feature Flags)
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `NEXT_PUBLIC_CHAT_ENABLED` | unset (`false` in `page.tsx`; `true` in `Dockerfile` build arg) | Build-time feature flag baked into the static export to enable/disable the `/chat` panel on `/`. Even when `"true"`, the backend mounts `/chat` only if `NVIDIA_API_KEY` is set. |
+No `NEXT_PUBLIC_*` build flags are required. The 3-tab `McpPreviewPanel` (`Ask`, `Direct MCP Runner`, `Brief Citation Auditor`) always renders on `/`:
+- `Direct MCP Runner` (`/api/mcp-preview/call`) and `Brief Citation Auditor` (`/api/audit-brief`) operate deterministically with zero LLM keys.
+- `Ask` checks `GET /preview/health` at runtime (`ai_enabled`) and gracefully displays an unconfigured notice with quick-switch buttons to `Direct MCP Runner` and `Brief Citation Auditor` when no API key is set on the server.
 
 ## Build-Time Data & Asset Generators
 
@@ -59,7 +59,7 @@ During `npm run dev`, `next.config.mjs` proxies `/api/:path*`, `/mcp`, and `/cha
 ```bash
 cd web
 npx eslint .      # ESLint 9 flat config (also `npm run lint`)
-npm test          # Runs generate:corpus-stats + 18 node:test suites via tsx
+npm test          # Runs generate:corpus-stats + 19 node:test suites via tsx
 npm run build     # Runs generate:corpus-stats + next build + next-sitemap -> out/
 ```
 
@@ -75,8 +75,8 @@ web/
 │   ├── app/                    # App Router pages (/, /corpus/, /citations/, /architecture/, /faq/, /privacy/, /terms/, /disclaimer/, /accessibility/, /contact/)
 │   ├── components/             # UI, chat, MCP config/tools, corpus table, and JSON-LD components
 │   ├── data/corpus-stats.json  # Build-time CorpusStatusResponse snapshot
-│   └── lib/                    # API client, SWR hooks, curated metadata, schemas, chat state
-├── tests/                      # 18 node:test unit & structural validation suites
+│   └── lib/                    # API client, SWR hooks, curated metadata, schemas, preview session state
+├── tests/                      # 19 node:test unit & structural validation suites
 ├── eslint.config.mjs           # ESLint 9 flat configuration
 ├── next.config.mjs             # Static export + dev-only proxy rewrites
 └── next-sitemap.config.cjs     # Sitemap & robots.txt configuration

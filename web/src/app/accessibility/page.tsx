@@ -59,14 +59,14 @@ export default function AccessibilityPage() {
               (header <code>nav</code>, <code>main</code>, breadcrumb{" "}
               <code>nav</code>) with labelled regions; navigation links mark
               the active page with <code>aria-current=&quot;page&quot;</code>.
-              The chat panel labels its controls with{" "}
-              <code>aria-label</code> and announces streaming status phases
+              The 3-tab MCP Preview workspace (Ask, Direct MCP Runner, and Brief Citation Auditor) uses <code>role=&quot;tablist&quot;</code> and <code>role=&quot;tab&quot;</code> with Left/Right arrow-key navigation, labels its controls with{" "}
+              <code>aria-label</code>, and announces streaming status phases
               and completion through an off-screen <code>aria-live</code>{" "}
               region; once done, the reply is read from the messages list
-              like any other content. When a message nears the cap, the
+              like any other content. When an Ask message nears the cap, the
               remaining character count is exposed as text: currently
-              once fewer than 500 characters remain, before the
-              4000-character cap stops further input.
+              once fewer than 2,000 characters remain, before the
+              16,000-character cap stops further input (and Brief Citation Auditor accepts up to 50,000 characters).
             </p>
             <p>
               <strong>Visual design.</strong> The interface automatically

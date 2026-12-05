@@ -61,7 +61,7 @@ export const SERVICES: StackRow[] = [
   },
   {
     name: "On-Demand PDF & OCR Extractor",
-    role: "Direct anonymous HTTPS reads from AWS Open Data S3 & NCLAT portals with %PDF- magic gate, 15 MB / 500p limits, slice/OCR-aware 256 MB disk zstd LRU cache, and 15-page bounded Apache-2.0 OCR (NYAYA_ENABLE_OCR=true default).",
+    role: "Direct anonymous HTTPS reads from AWS Open Data S3 & NCLAT portals with %PDF- magic gate, 50 MiB / 1,200-page limits, slice/OCR-aware 256 MB disk zstd LRU cache, and 15-page bounded Apache-2.0 OCR (NYAYA_ENABLE_OCR=true default).",
     tool: "pypdfium2 + Tesseract OCR",
   },
   {
@@ -70,16 +70,16 @@ export const SERVICES: StackRow[] = [
     tool: "nyaya/citations",
   },
   {
-    name: "Optional Chat LLM",
-    role: "Stateless LangGraph agent over 8 allowlisted tools with OWASP <corpus_text> data isolation (mounted only when NVIDIA_API_KEY is set).",
-    tool: "Nemotron-3.5 Lightning 30B",
+    name: "Native MCP Preview Studio",
+    role: "Stateless OpenAI-compatible AI Ask preview over all 15 FastMCP tools with OWASP <corpus_text> data isolation, plus zero-LLM Direct MCP Runner and Brief Citation Auditor.",
+    tool: "FastMCP + OpenAI-Compat",
   },
 ];
 
 export const INFRA: StackRow[] = [
   {
     name: "Single-Container Runtime",
-    role: "Digest-pinned python:3.12-slim-bookworm container with pre-baked BAAI/bge-small-en-v1.5 ONNX (/app/models) and tesseract-ocr, serving FastMCP HTTP (/mcp), REST (/api/*), static SPA (/), and optional /chat under 1 GB RAM.",
+    role: "Digest-pinned python:3.12-slim-bookworm container with pre-baked BAAI/bge-small-en-v1.5 ONNX (/app/models) and tesseract-ocr, serving FastMCP HTTP (/mcp), REST (/api/*), static SPA (/), and /preview under 1 GB RAM.",
     tool: "Railway / Docker",
   },
   {
@@ -107,7 +107,7 @@ export const INFRA: StackRow[] = [
 export const FLOW: FlowStep[] = [
   {
     num: "1",
-    text: "Query enters via local editor (uvx nyaya-mcp over stdio), remote Streamable HTTP (/mcp), REST (/api/*), or the optional web chat (/chat).",
+    text: "Query enters via local editor (uvx nyaya-mcp over stdio), remote Streamable HTTP (/mcp), REST (/api/*), or the 3-tab MCP Preview Studio (Ask, Direct MCP Runner, Brief Citation Auditor).",
   },
   {
     num: "2",
@@ -123,7 +123,7 @@ export const FLOW: FlowStep[] = [
   },
   {
     num: "5",
-    text: "MCP exposes 15 read-only tools, 9 nyaya:// resources (incl. 36-State/UT CCTNS fir-portals), and 4 practitioner prompts; optional /chat runs verify_inline_markers before rendering grounded citation chips.",
+    text: "MCP exposes 15 read-only tools, 9 nyaya:// resources (incl. 36-State/UT CCTNS fir-portals), and 4 practitioner prompts; AI Ask (/preview/turn) runs verify_inline_markers before rendering grounded citation chips.",
   },
 ];
 

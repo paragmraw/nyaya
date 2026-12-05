@@ -14,6 +14,14 @@ import { createPersistWriter, deserializeMessages, readStore, writeStore } from 
 import { trimForRetry, uid } from "./retry";
 import { createChatSession, type ChatSessionPatch } from "./session";
 
+const MAX_HISTORY_TURNS = 8;
+const MAX_HISTORY_TURN_CHARS = 16_000;
+
+function compactHistoryTurn(content: string): string {
+  if (content.length <= MAX_HISTORY_TURN_CHARS) return content;
+  return `${content.slice(0, MAX_HISTORY_TURN_CHARS - 16)}\n...[truncated]`;
+}
+
 export type UseChat = {
   messages: ChatMessage[];
   isStreaming: boolean;
@@ -28,8 +36,8 @@ export function useChat(): UseChat {
   // Lazy initializer restores the persisted thread (sessionStorage) at first
   // render, so a mid-conversation refresh preserves the conversation without
   // a first-tick flash of the greeting. useChat is used only inside
-  // ChatPanel, which is dynamically imported with ssr:false, so this runs
-  // client-side only; readStore() guards / try-catches for other contexts.
+  // McpPreviewPanel / AskTab, which are dynamically imported with ssr:false,
+  // so this runs client-side only; readStore() guards / try-catches anyway.
   const [messages, setMessages] = useState<ChatMessage[]>(() => deserializeMessages(readStore()));
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,7 +75,9 @@ export function useChat(): UseChat {
   }, [session]);
 
   const reset = useCallback(() => {
+    ++runIdRef.current;
     cancel();
+    messagesRef.current = [];
     persist.flushNow([]);
     setMessages([]);
     setError(null);
@@ -106,10 +116,11 @@ export function useChat(): UseChat {
       // its own truncated output as context, and a half-answer can mislead
       // the next turn.
       .filter((m) => m.content && !m.error && (m.role === "user" || m.role === "assistant"))
-      .slice(-8)
-      .map((m) => ({ role: m.role, content: m.content }));
+      .slice(-MAX_HISTORY_TURNS)
+      .map((m) => ({ role: m.role, content: compactHistoryTurn(m.content) }));
 
     const updateAssistant = (patch: ChatSessionPatch) => {
+      if (runId !== runIdRef.current) return;
       setMessages((prev) =>
         prev.map((m) => (m.id === assistantId ? { ...m, ...patch } : m)),
       );
@@ -120,18 +131,17 @@ export function useChat(): UseChat {
         message: trimmed,
         history,
         onPatch: updateAssistant,
-        onError: (human) => setError(human),
+        onError: (human) => {
+          if (runId !== runIdRef.current) return;
+          setError(human);
+        },
       });
     } finally {
-      // Persist synchronously at run end (the debounced writer covers the
-      // per-frame tail; a pending debounce re-writes the final state if the
-      // last patches landed after this read).
-      persist.flushNow(messagesRef.current);
-      // Shared streaming state only resets while this is still the current
-      // run: in the cancel-then-send sequence this finally fires after a new
-      // send has claimed them, and resetting would unlock the composer
-      // mid-stream.
+      // Shared streaming state & persistence only update while this is still
+      // the current run: in cancel-then-send or reset-while-streaming, this
+      // finally fires after a newer turn or reset has claimed the refs.
       if (runId === runIdRef.current) {
+        persist.flushNow(messagesRef.current);
         isStreamingFlagRef.current = false;
         isStreamingRef.current = false;
         setIsStreaming(false);
@@ -147,6 +157,14 @@ export function useChat(): UseChat {
       void send(text);
     }
   }, [retryTrigger, isStreaming, send]);
+
+  // Cancel any in-flight SSE stream and pending debounced write on unmount.
+  useEffect(() => {
+    return () => {
+      session.cancel();
+      persist.cancel();
+    };
+  }, [session, persist]);
 
   return { messages, isStreaming, error, send, cancel, reset, retry };
 }
