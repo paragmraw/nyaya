@@ -30,6 +30,8 @@ export function phaseLabel(status: string): string {
     analyzing: "Analysing your question…",
     searching: "Searching legal corpus…",
     composing: "Composing answer…",
+    retrying: "Retrying to get your answer…",
+    fallback: "Summarizing retrieved sources…",
   };
   return labels[status] ?? `${status}…`;
 }
@@ -106,7 +108,7 @@ function ChatMessageViewImpl({ msg, isStreaming = false, onRetry }: { msg: ChatM
           <ErrorRow
             message={msg.error}
             requestId={msg.requestId}
-            showHalted={!msg.content && !msg.status}
+            showHalted={!msg.content && !msg.status && msg.error === "Response cancelled."}
             onRetry={onRetry}
             retryDisabled={isStreaming}
           />

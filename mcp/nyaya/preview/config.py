@@ -85,6 +85,9 @@ class PreviewSettings:
     max_history: int = 8
     max_tool_rounds: int = 3
     max_tool_chars: int = 16_000
+    per_tool_timeout_s: float = 25.0
+    max_total_tool_chars: int = 24_000
+    max_context_chars: int = 40_000
     sse_keepalive_s: float = 15.0
     thinking: bool = False
 
@@ -128,6 +131,9 @@ def get_preview_settings() -> PreviewSettings:
         max_history=max(0, _env_int("NYAYA_PREVIEW_MAX_HISTORY", 8)),
         max_tool_rounds=max(1, _env_int("NYAYA_PREVIEW_MAX_TOOL_ROUNDS", 3)),
         max_tool_chars=max(2000, _env_int("NYAYA_PREVIEW_MAX_TOOL_CHARS", 16_000)),
+        per_tool_timeout_s=max(1.0, _env_float("NYAYA_PREVIEW_TOOL_TIMEOUT_S", 25.0)),
+        max_total_tool_chars=max(2000, _env_int("NYAYA_PREVIEW_MAX_TOTAL_TOOL_CHARS", 24_000)),
+        max_context_chars=max(4000, _env_int("NYAYA_PREVIEW_MAX_CONTEXT_CHARS", 40_000)),
         sse_keepalive_s=max(0.0, _env_float("NYAYA_PREVIEW_SSE_KEEPALIVE_S", 15.0)),
         thinking=bool(_is_truthy(os.environ.get("NYAYA_PREVIEW_THINKING"))),
     )

@@ -61,6 +61,9 @@ def test_preview_settings_zero_secrets_and_env_fallback(monkeypatch: pytest.Monk
         "NYAYA_PREVIEW_TIMEOUT_S",
         "NYAYA_PREVIEW_TURN_BUDGET_S",
         "NYAYA_PREVIEW_MAX_TOOL_ROUNDS",
+        "NYAYA_PREVIEW_TOOL_TIMEOUT_S",
+        "NYAYA_PREVIEW_MAX_TOTAL_TOOL_CHARS",
+        "NYAYA_PREVIEW_MAX_CONTEXT_CHARS",
     ):
         monkeypatch.delenv(k, raising=False)
     reset_preview_settings_cache()
@@ -70,6 +73,9 @@ def test_preview_settings_zero_secrets_and_env_fallback(monkeypatch: pytest.Monk
     assert s.timeout_s == 45.0
     assert s.max_tool_rounds == 3
     assert s.max_tool_chars == 16_000
+    assert s.per_tool_timeout_s == 25.0
+    assert s.max_total_tool_chars == 24_000
+    assert s.max_context_chars == 40_000
     assert s.is_nvidia_provider is True
 
     monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test-key-1234567890")

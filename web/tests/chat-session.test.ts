@@ -329,6 +329,7 @@ test("the stream timeout fires the timeout copy", async () => {
   const timers = manualTimeouts();
   const session = createChatSession({
     streamTimeoutMs: 90_000,
+    maxRetries: 0,
     ...timers,
     fetchFn: async () => ({
       ok: true,
@@ -390,6 +391,7 @@ test("ping SSE events do not reset the idle stream timeout", async () => {
   const errors: string[] = [];
   const session = createChatSession({
     streamTimeoutMs: 50_000,
+    maxRetries: 0,
     ...timers,
     fetchFn: async () => ({ ok: true, body: ctl.body.stream }),
   });
@@ -437,6 +439,7 @@ test("initial fetch connect timeout before headers return fires timeout copy and
   let aborted = false;
   const session = createChatSession({
     connectTimeoutMs: 5_000,
+    maxRetries: 0,
     ...timers,
     fetchFn: (_input, init) =>
       new Promise(() => {
@@ -498,4 +501,309 @@ test("CRLF SSE delimiters split across chunks and UTF-8 EOF flush parse cleanly"
   const finalPatch = patches.find((p) => p.contentFinal);
   assert.ok(finalPatch);
   assert.equal(finalPatch!.content, "Fee ₹");
+});
+
+// ─── Resilience, state isolation & bounded auto-retry ───────────────
+
+test("tools list resets cleanly across consecutive session.run() turns and manual retries", async () => {
+  let call = 0;
+  const session = createChatSession({
+    fetchFn: async () => {
+      call++;
+      if (call === 1) {
+        return sseResponse([
+          ["tool_start", { id: "t1", name: "search_statutes", args: { query: "theft" } }],
+          ["tool_result", { id: "t1", name: "search_statutes", summary: "3 hits" }],
+          ["token", { content: "Turn 1 answer" }],
+          ["done", {}],
+        ]) as never;
+      }
+      return sseResponse([
+        ["tool_start", { id: "t2", name: "browse_statute", args: { act: "BNS" } }],
+        ["tool_result", { id: "t2", name: "browse_statute", summary: "Section 303" }],
+        ["token", { content: "Turn 2 answer" }],
+        ["done", {}],
+      ]) as never;
+    },
+  });
+
+  const turn1Patches: ChatSessionPatch[] = [];
+  await session.run({ message: "q1", history: [], onPatch: (p) => turn1Patches.push(p), onError: () => {} });
+  const turn1Tools = last(turn1Patches, "tools") as ChatMessage["tools"];
+  assert.equal(turn1Tools.length, 1);
+  assert.equal(turn1Tools[0].id, "t1");
+
+  const turn2Patches: ChatSessionPatch[] = [];
+  await session.run({ message: "q2", history: [], onPatch: (p) => turn2Patches.push(p), onError: () => {} });
+  const turn2Tools = last(turn2Patches, "tools") as ChatMessage["tools"];
+  assert.equal(turn2Tools.length, 1);
+  assert.equal(turn2Tools[0].id, "t2");
+  assert.ok(!turn2Tools.some((t) => t.id === "t1"), "old turn tools must not leak into new turn");
+});
+
+test("transient zero-content failures auto-retry once cleanly and clear stale tools", async () => {
+  const scenarios: Array<{
+    name: string;
+    attempt1: () => Promise<unknown>;
+  }> = [
+    {
+      name: "empty_response SSE event",
+      attempt1: async () =>
+        sseResponse([
+          ["meta", { request_id: "req-fail" }],
+          ["tool_start", { id: "stale-t", name: "search_statutes" }],
+          ["error", { message: "empty_response", rid: "req-fail" }],
+          ["done", {}],
+        ]),
+    },
+    {
+      name: "503 non-unconfigured",
+      attempt1: async () =>
+        errorResponse(503, { message: "agent_unavailable", detail: "warming", rid: "r503" }),
+    },
+    {
+      name: "mid-stream interrupted with 0 chars",
+      attempt1: async () => sseResponse([["status", { msg: "searching" }]]),
+    },
+  ];
+
+  for (const s of scenarios) {
+    let calls = 0;
+    const patches: ChatSessionPatch[] = [];
+    const errors: Array<{ human: string; rid: string }> = [];
+    const session = createChatSession({
+      retryDelayMs: 0,
+      fetchFn: async () => {
+        calls++;
+        if (calls === 1) return s.attempt1() as never;
+        return sseResponse([
+          ["meta", { request_id: "req-ok" }],
+          ["token", { content: "Recovered answer" }],
+          ["done", {}],
+        ]) as never;
+      },
+    });
+    await session.run({
+      message: "q",
+      history: [],
+      onPatch: (p) => patches.push(p),
+      onError: (human, rid) => errors.push({ human, rid }),
+    });
+    assert.equal(calls, 2, `${s.name}: should perform exactly 1 auto-retry`);
+    assert.equal(errors.length, 0, `${s.name}: should not surface attempt 1 error`);
+    const retryPatch = patches.find((p) => p.status === "retrying");
+    assert.ok(retryPatch, `${s.name}: emits status=retrying patch`);
+    assert.deepEqual(retryPatch!.tools, []);
+    assert.equal(retryPatch!.content, "");
+    assert.equal(retryPatch!.error, undefined);
+    assert.equal(retryPatch!.requestId, undefined);
+    const finalPatch = patches[patches.length - 1];
+    assert.equal(finalPatch.contentFinal, true);
+    assert.equal(finalPatch.content, "Recovered answer");
+    assert.equal(last(patches, "error"), undefined);
+  }
+});
+
+test("stream_timeout with 0 content auto-retries once and delivers final answer", async () => {
+  let calls = 0;
+  let timeoutFired = false;
+  const timers = {
+    setTimeoutFn: (cb: () => void, ms: number) => {
+      if (ms > 100 && !timeoutFired) {
+        return setTimeout(() => {
+          timeoutFired = true;
+          cb();
+        }, 5);
+      }
+      return setTimeout(cb, ms);
+    },
+    clearTimeoutFn: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>),
+  };
+
+  const patches: ChatSessionPatch[] = [];
+  const errors: string[] = [];
+  const session = createChatSession({
+    connectTimeoutMs: 200,
+    retryDelayMs: 0,
+    ...timers,
+    fetchFn: async () => {
+      calls++;
+      if (calls === 1) {
+        return new Promise(() => {
+          /* hangs until connect timeout fires */
+        });
+      }
+      return sseResponse([
+        ["token", { content: "Recovered after timeout" }],
+        ["done", {}],
+      ]) as never;
+    },
+  });
+
+  await session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (h) => errors.push(h),
+  });
+  assert.equal(calls, 2);
+  assert.equal(errors.length, 0);
+  assert.ok(patches.some((p) => p.status === "retrying"));
+  assert.equal(patches[patches.length - 1].content, "Recovered after timeout");
+});
+
+test("auto-retry is bounded to 1 retry even when attempt 2 also fails", async () => {
+  let calls = 0;
+  const patches: ChatSessionPatch[] = [];
+  const errors: string[] = [];
+  const session = createChatSession({
+    retryDelayMs: 0,
+    fetchFn: async () => {
+      calls++;
+      return sseResponse([["error", { message: "empty_response", rid: `r${calls}` }], ["done", {}]]) as never;
+    },
+  });
+  await session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (h) => errors.push(h),
+  });
+  assert.equal(calls, 2);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /empty response/i);
+  assert.equal(last(patches, "status"), undefined);
+});
+
+test("cancel during retry backoff aborts immediately without running attempt 2", async () => {
+  let calls = 0;
+  const patches: ChatSessionPatch[] = [];
+  const errors: string[] = [];
+  const session = createChatSession({
+    retryDelayMs: 5_000,
+    fetchFn: async () => {
+      calls++;
+      return sseResponse([["error", { message: "empty_response" }], ["done", {}]]) as never;
+    },
+  });
+  const runP = session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (h) => errors.push(h),
+  });
+  await tick();
+  session.cancel();
+  await runP;
+  assert.equal(calls, 1, "must not launch attempt 2 after cancel during backoff");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /cancelled/i);
+  assert.equal(last(patches, "status"), undefined);
+});
+
+test("non-retryable failures and mid-stream drops after partial content do NOT auto-retry", async () => {
+  const nonRetryables: Array<{ name: string; run: (sessionFactory: (fn: () => Promise<unknown>) => void) => Promise<number> }> = [
+    {
+      name: "422 validation_error",
+      run: async (check) => {
+        let calls = 0;
+        await check(async () => {
+          calls++;
+          return errorResponse(422, { message: "validation_error", detail: "too long" });
+        });
+        return calls;
+      },
+    },
+    {
+      name: "503 preview_ai_unconfigured",
+      run: async (check) => {
+        let calls = 0;
+        await check(async () => {
+          calls++;
+          return errorResponse(503, { message: "preview_ai_unconfigured" });
+        });
+        return calls;
+      },
+    },
+    {
+      name: "429 rate limited",
+      run: async (check) => {
+        let calls = 0;
+        await check(async () => {
+          calls++;
+          return errorResponse(429, { message: "429 Too Many Requests" });
+        });
+        return calls;
+      },
+    },
+  ];
+
+  for (const item of nonRetryables) {
+    let errorsCount = 0;
+    const calls = await item.run(async (fn) => {
+      const session = createChatSession({ retryDelayMs: 0, fetchFn: fn as never });
+      await session.run({
+        message: "q",
+        history: [],
+        onPatch: () => {},
+        onError: () => {
+          errorsCount++;
+        },
+      });
+    });
+    assert.equal(calls, 1, `${item.name} must not auto-retry`);
+    assert.equal(errorsCount, 1, `${item.name} surfaces 1 error`);
+  }
+
+  // Mid-stream drop AFTER partial content must not auto-retry
+  let partialCalls = 0;
+  const ctl = controlledStream();
+  const partialErrors: string[] = [];
+  const partialSession = createChatSession({
+    retryDelayMs: 0,
+    fetchFn: async () => {
+      partialCalls++;
+      return { ok: true, body: ctl.body.stream };
+    },
+  });
+  const p = partialSession.run({
+    message: "q",
+    history: [],
+    onPatch: () => {},
+    onError: (h) => partialErrors.push(h),
+  });
+  ctl.push("token", { content: "Substantive partial text" });
+  await tick();
+  ctl.error(new Error("socket closed"));
+  await p;
+  assert.equal(partialCalls, 1);
+  assert.equal(partialErrors.length, 1);
+  assert.match(partialErrors[0], /interrupted/i);
+});
+
+test("Retry-After header surfaces cleanly in 429 detail", async () => {
+  const errors: string[] = [];
+  const patches: ChatSessionPatch[] = [];
+  const session = createChatSession({
+    retryDelayMs: 0,
+    fetchFn: async () => ({
+      ok: false,
+      status: 429,
+      statusText: "Too Many Requests",
+      headers: {
+        get: (name: string) => (name.toLowerCase() === "retry-after" ? "12" : null),
+      },
+      json: async () => ({ detail: "Rate limit exceeded" }),
+    }),
+  });
+  await session.run({
+    message: "q",
+    history: [],
+    onPatch: (p) => patches.push(p),
+    onError: (h) => errors.push(h),
+  });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /handling a lot of requests/);
+  assert.match(errors[0], /Retry after 12s/);
+  assert.match(last(patches, "error") as string, /Retry after 12s/);
 });

@@ -83,4 +83,12 @@ test("preview studio error codes are humanized cleanly", () => {
     humanizeError("validation_error", "message: too long"),
     "Nyaya couldn't process this request. (message: too long)",
   );
+  assert.equal(
+    humanizeError("tool_timeout"),
+    "A legal database lookup timed out before completing. Please retry your question.",
+  );
+  assert.equal(
+    humanizeError("tool_timeout", "search_judgments"),
+    "A legal database lookup timed out before completing. Please retry your question. (search_judgments)",
+  );
 });

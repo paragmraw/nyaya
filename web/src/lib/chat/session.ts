@@ -27,6 +27,7 @@ export type ChatFetchResult = {
   ok: boolean;
   status?: number;
   statusText?: string;
+  headers?: { get(name: string): string | null };
   body?: { getReader(): { read(): Promise<{ done: boolean; value?: Uint8Array }> } };
   json?: () => Promise<unknown>;
 };
@@ -48,6 +49,8 @@ export type ChatSessionOptions = {
   connectTimeoutMs?: number;
   streamTimeoutMs?: number;
   hardTimeoutMs?: number;
+  retryDelayMs?: number;
+  maxRetries?: number;
 };
 
 export type ChatSession = {
@@ -58,6 +61,50 @@ export type ChatSession = {
 const CONNECT_TIMEOUT_MS = 15_000;
 const IDLE_TIMEOUT_MS = 50_000;
 const HARD_TURN_DEADLINE_MS = 110_000;
+const DEFAULT_RETRY_DELAY_MS = 400;
+const DEFAULT_MAX_RETRIES = 1;
+const MAX_AUTO_RETRY_AFTER_MS = 10_000;
+
+function parseRetryAfter(raw: string | null | undefined): { label: string; ms: number } | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    const sec = Math.max(0, Math.ceil(num));
+    return { label: `Retry after ${sec}s`, ms: Math.max(0, num * 1000) };
+  }
+  const ts = Date.parse(trimmed);
+  if (!Number.isNaN(ts)) {
+    const ms = Math.max(0, ts - Date.now());
+    const sec = Math.ceil(ms / 1000);
+    return { label: `Retry after ${sec}s`, ms };
+  }
+  return { label: `Retry after ${trimmed}`, ms: 0 };
+}
+
+function isTransientFailure(code: string, httpStatus?: number): boolean {
+  const c = code.trim();
+  if (/^(cancelled|aborted|aborterror)$/i.test(c)) return false;
+  if (/^(preview_ai_unconfigured|ai_disabled)$/i.test(c)) return false;
+  if (/^validation_error$/i.test(c)) return false;
+  if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500) return false;
+  if (/^4\d\d\b/.test(c)) return false;
+  if (/^rate_limit$/i.test(c)) return false;
+
+  if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) return true;
+  if (/^(502|503|504)\b/.test(c)) return true;
+  if (
+    /^(empty_response|empty response|no response body|interrupted|stream_timeout|upstream_timeout|upstream_rate_limit|agent_error|agent_unavailable|internal_error|degraded|storage_unavailable|database_unavailable|bucket_unavailable)$/i.test(
+      c,
+    )
+  ) {
+    return true;
+  }
+  if (/timed?\s?out|timeout/i.test(c)) return true;
+  if (/failed to fetch|networkerror|load failed|network request failed|network/i.test(c)) return true;
+  return false;
+}
 
 function formatErrorDetail(raw: unknown): string {
   if (typeof raw === "string") return raw;
@@ -87,10 +134,14 @@ function formatErrorDetail(raw: unknown): string {
 class RequestError extends Error {
   detail: string;
   rid: string;
-  constructor(code: string, detail = "", rid = "") {
+  httpStatus?: number;
+  retryAfterMs?: number;
+  constructor(code: string, detail = "", rid = "", httpStatus?: number, retryAfterMs?: number) {
     super(code);
     this.detail = detail;
     this.rid = rid;
+    this.httpStatus = httpStatus;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -148,6 +199,8 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
   const connectTimeoutMs = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
   const streamTimeoutMs = options.streamTimeoutMs ?? IDLE_TIMEOUT_MS;
   const hardTimeoutMs = options.hardTimeoutMs ?? Math.max(HARD_TURN_DEADLINE_MS, streamTimeoutMs);
+  const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+  const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
 
   // Current run's abort plumbing: cancel() (and the connect/stream timeouts)
   // abort the fetch AND reject the pending connect/reader promise directly, so
@@ -159,11 +212,14 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
   let abortController: AbortController | null = null;
   let rejectConnectFn: ((err: Error) => void) | null = null;
   let rejectReadFn: ((err: Error) => void) | null = null;
+  let rejectRetryWaitFn: ((err: Error) => void) | null = null;
   let timedOut = false;
   let connectTimeoutHandle: unknown = null;
   let idleTimeoutHandle: unknown = null;
   let hardTimeoutHandle: unknown = null;
+  let retryTimerHandle: unknown = null;
   let runSeq = 0;
+  let cancelledRunSeq = 0;
 
   const fireTimeout = () => {
     timedOut = true;
@@ -201,12 +257,14 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
     idleTimeoutHandle = setT(fireTimeout, streamTimeoutMs);
   };
 
-  let tools: ChatToolEvent[] = [];
-
-  async function run(params: RunParams): Promise<void> {
+  async function _runOnce(
+    params: RunParams,
+    myRun: number,
+    canRetry: boolean,
+  ): Promise<{ shouldRetry: boolean; retryAfterMs?: number }> {
     const { message, history, onPatch, onError } = params;
-    const myRun = ++runSeq;
     timedOut = false;
+    let tools: ChatToolEvent[] = [];
 
     // Token/reasoning/plan deltas accumulate and are flushed to onPatch at
     // most once per animation frame: per-token patches would re-render the
@@ -227,6 +285,9 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
     let sawDone = false;
     let sawError = false;
     let sawCorrection = false;
+    const pendingSseError: {
+      current: { code: string; detail: string; rid: string; human: string } | null;
+    } = { current: null };
     // The `citations` event carries the backend's VERIFIED citation list (the
     // verification pass may have stripped ungrounded markers, so it can
     // disagree with a re-parse of the answer text). It is authoritative: the
@@ -281,7 +342,9 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
         // Non-2xx responses carry the unified error shape {message, detail, rid}
         // (e.g. 503 preview_ai_unconfigured or 422 validation_error), or a
         // FastAPI list-shaped `detail`. Fall back to the status line otherwise.
-        let code = `${res.status} ${res.statusText}`;
+        const statusPart = res.status !== undefined ? String(res.status) : "";
+        const statusTextPart = res.statusText ?? "";
+        let code = [statusPart, statusTextPart].filter(Boolean).join(" ") || "request_failed";
         let detail = "";
         let rid = "";
         let hasMessageField = false;
@@ -305,7 +368,20 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
         if (!hasMessageField && res.status === 422) {
           code = "validation_error";
         }
-        throw new RequestError(code, detail, rid);
+        let retryAfterMs: number | undefined;
+        if (res.status === 429 || res.status === 503) {
+          const retryHeader = res.headers?.get("Retry-After") ?? res.headers?.get("retry-after");
+          const parsedRetry = parseRetryAfter(retryHeader);
+          if (parsedRetry) {
+            retryAfterMs = parsedRetry.ms;
+            if (!detail) {
+              detail = parsedRetry.label;
+            } else if (!/retry[\s-]*after|\bin\s+\d+\s*s|\b\d+\s*(?:s|sec|seconds?)\b/i.test(detail)) {
+              detail = `${detail}; ${parsedRetry.label}`;
+            }
+          }
+        }
+        throw new RequestError(code, detail, rid, res.status, retryAfterMs);
       }
       if (!res.body) throw new RequestError("no response body");
 
@@ -456,13 +532,19 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
             const detail = (payload.detail as string) || "";
             const rid = (payload.rid as string) || "";
             const human = humanizeError(code, detail);
-            onError(human, rid);
-            onPatch({
-              // The human phrasing is what gets rendered; the request id
-              // (rid) is surfaced next to it for support/debugging.
-              error: human,
-              ...(rid ? { requestId: rid } : {}),
-            });
+            if (canRetry && accContent.trim() === "" && isTransientFailure(code)) {
+              pendingSseError.current = { code, detail, rid, human };
+            } else {
+              pendingSseError.current = null;
+              onError(human, rid);
+              onPatch({
+                // The human phrasing is what gets rendered; the request id
+                // (rid) is surfaced next to it for support/debugging.
+                error: human,
+                status: undefined,
+                ...(rid ? { requestId: rid } : {}),
+              });
+            }
             break;
           }
           case "done":
@@ -499,14 +581,41 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
         buffer += decoder.decode(value, { stream: true });
         drainSseBuffer(false);
       }
+
+      batcher.cancel();
+      if (cancelledRunSeq === myRun) {
+        const human = humanizeError("cancelled");
+        onError(human, "");
+        onPatch({ error: human, status: undefined });
+        return { shouldRetry: false };
+      }
+      if (myRun !== runSeq) {
+        return { shouldRetry: false };
+      }
+
+      if (pendingSseError.current) {
+        if (canRetry && accContent.trim() === "") {
+          return { shouldRetry: true };
+        }
+        const sseErr = pendingSseError.current;
+        onError(sseErr.human, sseErr.rid);
+        onPatch({
+          error: sseErr.human,
+          status: undefined,
+          ...(sseErr.rid ? { requestId: sseErr.rid } : {}),
+        });
+      }
+
       // Stream complete: flush the final accumulated text authoritatively.
       // With `done` seen, ONE full parseCitations pass (markdown links +
       // citations list), and the bubble switches from streaming-plain to markdown
       // render. Without `done` the connection dropped before the bookend:
       // finalizeAssistantPatch keeps the partial text plain and marks the run
       // interrupted (retryable) instead of rendering truncated markdown.
-      batcher.cancel();
       const { patch, interrupted } = finalizeAssistantPatch(accContent, sawDone || sawCorrection, sawError);
+      if (interrupted && canRetry && accContent.trim() === "") {
+        return { shouldRetry: true };
+      }
       if (eventCitations && !(patch.citations && patch.citations.length > 0)) {
         patch.citations = eventCitations;
       }
@@ -514,6 +623,7 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
         onError(patch.error as string, "");
       }
       onPatch(patch);
+      return { shouldRetry: false };
     } catch (err) {
       // Humanize the failure for both the footer note and the failed assistant
       // bubble: stream timeouts (the deliberate abort must keep the timeout
@@ -523,10 +633,29 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
       // it reads as an interruption (partial, retryable) rather than surfacing
       // the raw transport error text.
       const isAbort = err instanceof Error && err.name === "AbortError";
+      const isCancelled = cancelledRunSeq === myRun || (isAbort && !timedOut);
       const isDrop = streamOpen && !(err instanceof RequestError);
+      const hasSubstantiveContent = accContent.trim() !== "";
+      const retryAfterTooLong =
+        err instanceof RequestError &&
+        err.retryAfterMs !== undefined &&
+        err.retryAfterMs > MAX_AUTO_RETRY_AFTER_MS;
+      const isTransient =
+        !isCancelled &&
+        !hasSubstantiveContent &&
+        !retryAfterTooLong &&
+        (timedOut ||
+          isDrop ||
+          (err instanceof RequestError ? isTransientFailure(err.message, err.httpStatus) : true));
+      if (canRetry && myRun === runSeq && isTransient) {
+        return {
+          shouldRetry: true,
+          retryAfterMs: err instanceof RequestError ? err.retryAfterMs : undefined,
+        };
+      }
       const human = timedOut
         ? humanizeError("stream_timeout")
-        : isAbort
+        : isCancelled
           ? humanizeError("cancelled")
           : isDrop
             ? humanizeError("interrupted")
@@ -537,8 +666,10 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
       onError(human, rid);
       onPatch({
         error: human,
+        status: undefined,
         ...(rid ? { requestId: rid } : {}),
       });
+      return { shouldRetry: false };
     } finally {
       // No pending frame may fire after abort/error/timeout: a late flush would
       // write partial accumulated text into the aborted assistant bubble.
@@ -557,13 +688,63 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
     }
   }
 
+  async function waitForRetry(ms: number): Promise<void> {
+    if (ms <= 0) return;
+    await new Promise<void>((resolve, reject) => {
+      rejectRetryWaitFn = reject;
+      retryTimerHandle = setT(() => {
+        retryTimerHandle = null;
+        rejectRetryWaitFn = null;
+        resolve();
+      }, ms);
+    });
+  }
+
+  async function run(params: RunParams): Promise<void> {
+    const myRun = ++runSeq;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (cancelledRunSeq === myRun || myRun !== runSeq) return;
+      const canRetry = attempt < maxRetries;
+      const { shouldRetry, retryAfterMs } = await _runOnce(params, myRun, canRetry);
+      if (!shouldRetry || cancelledRunSeq === myRun || myRun !== runSeq) return;
+
+      params.onPatch({
+        status: "retrying",
+        error: undefined,
+        content: "",
+        tools: [],
+        citations: [],
+        reasoning: undefined,
+        plan: undefined,
+        requestId: undefined,
+      });
+
+      const waitMs = retryAfterMs !== undefined ? Math.max(retryDelayMs, retryAfterMs) : retryDelayMs;
+      try {
+        await waitForRetry(waitMs);
+      } catch {
+        // Cancelled during retry backoff: report cancelled and abort immediately.
+        if (myRun === runSeq) {
+          const human = humanizeError("cancelled");
+          params.onError(human, "");
+          params.onPatch({ error: human, status: undefined });
+        }
+        return;
+      }
+    }
+  }
+
   return {
-    run(params) {
-      tools = []; // each run starts with its own tool list
-      return run(params);
-    },
+    run,
     cancel() {
+      cancelledRunSeq = runSeq;
       clearStreamTimeout();
+      if (retryTimerHandle !== null) {
+        clearT(retryTimerHandle);
+        retryTimerHandle = null;
+      }
+      rejectRetryWaitFn?.(Object.assign(new Error("cancelled"), { name: "AbortError" }));
+      rejectRetryWaitFn = null;
       abortController?.abort();
       abortController = null;
       rejectConnectFn?.(Object.assign(new Error("cancelled"), { name: "AbortError" }));
