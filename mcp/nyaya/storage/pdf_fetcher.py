@@ -55,6 +55,9 @@ PDF_KEY_RE = re.compile(
 MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MiB
 MAX_PDF_PAGES = 1200
 MAX_OCR_PAGES_PER_REQUEST = 15
+OVERVIEW_SLICE_THRESHOLD_PAGES = 80
+OVERVIEW_HEAD_PAGES = 25
+OVERVIEW_TAIL_PAGES = 15
 DEFAULT_LRU_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB
 MIN_CHARS_PER_PAGE = 50.0
 MIN_PRINTABLE_RATIO = 0.70
@@ -512,8 +515,8 @@ def _split_oversized_block(text: str, *, max_len: int = _CHUNK_TARGET_CHARS) -> 
     return packed
 
 
-def _split_paragraphs(pages: list[str]) -> list[str]:
-    cleaned_pages = [_clean_pdf_text(p) for p in pages]
+def _split_paragraphs(pages: list[str], *, already_cleaned: bool = False) -> list[str]:
+    cleaned_pages = pages if already_cleaned else [_clean_pdf_text(p) for p in pages]
     joined = "\n\n".join(p for p in cleaned_pages if p)
     if not joined:
         return []
@@ -569,6 +572,7 @@ def _extract_pdf_sync(
     enable_ocr: bool = False,
     ocr_engine: OcrEngine | None = None,
     enforce_page_cap: bool = False,
+    overview_only: bool = False,
 ) -> dict[str, Any]:
     doc = pdfium.PdfDocument(pdf_bytes)
     try:
@@ -579,12 +583,18 @@ def _extract_pdf_sync(
                 reason="size_limit",
             )
         truncated_pages = total_pages > MAX_PDF_PAGES
+        overview_sliced = False
         if page_start is not None or page_end is not None:
             start_idx = max(0, (page_start or 1) - 1)
             end_idx = min(total_pages, page_end or min(total_pages, start_idx + 10))
             indices = list(range(start_idx, max(start_idx, end_idx)))
         elif truncated_pages:
             indices = list(range(0, 50)) + list(range(max(50, total_pages - 20), total_pages))
+        elif overview_only and total_pages > OVERVIEW_SLICE_THRESHOLD_PAGES:
+            overview_sliced = True
+            indices = list(range(0, OVERVIEW_HEAD_PAGES)) + list(
+                range(total_pages - OVERVIEW_TAIL_PAGES, total_pages)
+            )
         else:
             indices = list(range(total_pages))
 
@@ -654,8 +664,8 @@ def _extract_pdf_sync(
             cleaned_pages = pages_text
         else:
             quality = "truncated" if (truncated_pages or ocr_truncated) else "verified"
-            paragraphs = _split_paragraphs(pages_text)
             cleaned_pages = [_clean_pdf_text(p) for p in pages_text]
+            paragraphs = _split_paragraphs(cleaned_pages, already_cleaned=True)
 
         return {
             "total_pages": total_pages,
@@ -667,6 +677,7 @@ def _extract_pdf_sync(
             "used_ocr": used_ocr,
             "ocr_engine_name": ocr_engine_name,
             "ocr_truncated": ocr_truncated,
+            "overview_sliced": overview_sliced,
             "warning": ocr_warning,
             "sha256": hashlib.sha256(pdf_bytes).hexdigest(),
         }
@@ -847,11 +858,14 @@ class DirectS3PdfFetcher:
         ocr_engine_hint: str,
         page_start: int | None,
         page_end: int | None,
+        overview_only: bool = False,
     ) -> str:
         raw = (
             f"{base_key}:ocr={int(enable_ocr)}:eng={ocr_engine_hint}"
             f":ps={page_start}:pe={page_end}"
         )
+        if overview_only:
+            raw += ":ov=1"
         return hashlib.sha256(raw.encode()).hexdigest()
 
     @staticmethod
@@ -890,12 +904,25 @@ class DirectS3PdfFetcher:
             else "default"
         )
         has_slice = page_start is not None or page_end is not None
+        overview_mode = mode == "overview" and not has_slice
         full_cache_key = self._effective_cache_key(
             cache_key,
             enable_ocr=eff_ocr,
             ocr_engine_hint=engine_hint,
             page_start=None,
             page_end=None,
+        )
+        overview_cache_key = (
+            self._effective_cache_key(
+                cache_key,
+                enable_ocr=eff_ocr,
+                ocr_engine_hint=engine_hint,
+                page_start=None,
+                page_end=None,
+                overview_only=True,
+            )
+            if overview_mode
+            else ""
         )
         effective_key = (
             self._effective_cache_key(
@@ -910,6 +937,8 @@ class DirectS3PdfFetcher:
         )
 
         extracted = self.cache.get(effective_key)
+        if extracted is None and overview_mode:
+            extracted = self.cache.get(overview_cache_key)
         if extracted is None and has_slice:
             full_extracted = self.cache.get(full_cache_key)
             if (
@@ -931,10 +960,14 @@ class DirectS3PdfFetcher:
                     enable_ocr=eff_ocr,
                     ocr_engine=eff_engine,
                     enforce_page_cap=enforce_page_cap,
+                    overview_only=overview_mode,
                 )
             extracted = fresh_extracted
             if extracted["extraction_quality"] != "scanned_image_only":
-                self.cache.put(effective_key, extracted)
+                if overview_mode and extracted.get("overview_sliced"):
+                    self.cache.put(overview_cache_key, extracted)
+                else:
+                    self.cache.put(effective_key, extracted)
 
         quality = str(extracted["extraction_quality"])
         chars_per_page = float(extracted["chars_per_page"])
@@ -980,6 +1013,8 @@ class DirectS3PdfFetcher:
                     break
                 excerpts.append(JudgmentExcerpt(para_num=pnum, text=txt))
                 used += len(txt)
+            if extracted.get("overview_sliced"):
+                has_more = True
 
         elif mode == "paragraphs":
             start = max(1, para_start or 1)

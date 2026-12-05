@@ -7,7 +7,7 @@ import re
 from datetime import date as Date
 from typing import Any, Literal
 
-from ..citations import court_display_name, extract_fir_references, parse_cnr
+from ..citations import court_display_name, extract_fir_references, parse_cnr, parse_single_citation
 from ..exceptions import (
     AmbiguousReference,
     InvalidFilter,
@@ -288,6 +288,14 @@ def resolve_judgment_across_tiers(
             return metas
     except StorageUnavailable as exc:
         backend_unavail = exc
+
+    if backend_unavail is None:
+        parsed = parse_single_citation(ident)
+        if parsed is not None and (
+            parsed.kind in {"sc_neutral", "scc", "scr"}
+            or (parsed.kind == "air" and (parsed.act_or_court or "").upper() == "SC")
+        ):
+            return []
 
     try:
         lance = getattr(get_retrieval(), "lance", None)

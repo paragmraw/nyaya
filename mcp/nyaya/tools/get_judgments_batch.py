@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+from typing import Any, Literal
 
 from ..exceptions import AmbiguousReference, InvalidFilter, NotFound, NyayaError
 from ..models import BatchJudgmentsResponse, JudgmentViewResponse
@@ -45,38 +46,55 @@ async def get_judgments_batch(
     ambiguous: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
-    for raw_ident in identifiers:
+    sem = asyncio.Semaphore(4)
+
+    async def _fetch_one(
+        raw_ident: str,
+    ) -> tuple[Literal["ok", "not_found", "ambiguous", "error"], Any]:
         ident = str(raw_ident or "").strip()
         if not ident:
-            errors.append(
+            return (
+                "error",
                 {
                     "identifier": raw_ident,
                     "code": "invalid_filter",
                     "message": "Blank judgment identifier.",
-                }
+                },
             )
-            continue
-        try:
-            res = await get_judgment(
-                identifier=ident,
-                view=view,
-                commercial_safe_only=cs_only,
-            )
-            results.append(res)
-        except NotFound:
-            not_found.append(ident)
-        except AmbiguousReference as exc:
-            ambiguous.append(
-                {
-                    "identifier": ident,
-                    "message": exc.message,
-                    "candidates": exc.candidates,
-                }
-            )
-        except NyayaError as exc:
-            err_dict = exc.to_dict()
-            err_dict["identifier"] = ident
-            errors.append(err_dict)
+        async with sem:
+            try:
+                res = await get_judgment(
+                    identifier=ident,
+                    view=view,
+                    commercial_safe_only=cs_only,
+                )
+                return ("ok", res)
+            except NotFound:
+                return ("not_found", ident)
+            except AmbiguousReference as exc:
+                return (
+                    "ambiguous",
+                    {
+                        "identifier": ident,
+                        "message": exc.message,
+                        "candidates": exc.candidates,
+                    },
+                )
+            except NyayaError as exc:
+                err_dict = exc.to_dict()
+                err_dict["identifier"] = ident
+                return ("error", err_dict)
+
+    outcomes = await asyncio.gather(*(_fetch_one(raw_ident) for raw_ident in identifiers))
+    for kind, payload in outcomes:
+        if kind == "ok":
+            results.append(payload)
+        elif kind == "not_found":
+            not_found.append(payload)
+        elif kind == "ambiguous":
+            ambiguous.append(payload)
+        else:
+            errors.append(payload)
 
     return BatchJudgmentsResponse(
         total_requested=len(identifiers),

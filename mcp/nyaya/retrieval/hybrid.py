@@ -11,6 +11,7 @@ import os
 import re
 import tempfile
 import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -24,6 +25,42 @@ DEFAULT_FASTEMBED_DIM = 384
 
 _FASTEMBED_LOCK = threading.Lock()
 _FASTEMBED_SINGLETONS: dict[tuple[str, str | None], Any] = {}
+
+
+class _QueryEmbeddingCache:
+    """Thread-safe LRU cache for query embeddings returning shallow copies."""
+
+    def __init__(self, max_size: int = 256) -> None:
+        self._max_size = max(1, int(max_size))
+        self._cache: OrderedDict[tuple[str, ...], list[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[str, ...]) -> list[float] | None:
+        with self._lock:
+            vec = self._cache.get(key)
+            if vec is None:
+                return None
+            self._cache.move_to_end(key)
+            return list(vec)
+
+    def put(self, key: tuple[str, ...], vec: Sequence[float]) -> None:
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+            self._cache[key] = [float(x) for x in vec]
+            while len(self._cache) > self._max_size:
+                self._cache.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._cache)
+
+
+_QUERY_EMBEDDING_CACHE = _QueryEmbeddingCache(max_size=256)
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -183,8 +220,21 @@ class OpenAICompatibleEmbeddingProvider:
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
-        vecs = self.embed([text])
-        return vecs[0] if vecs else [0.0] * self.dim
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return [0.0] * self.dim
+        cache_key = (self.endpoint, self.model, cleaned)
+        cached = _QUERY_EMBEDDING_CACHE.get(cache_key)
+        if cached is not None:
+            if cached:
+                self.dim = len(cached)
+            return cached
+        vecs = self.embed([cleaned])
+        if not vecs or not vecs[0]:
+            return [0.0] * self.dim
+        vec = vecs[0]
+        _QUERY_EMBEDDING_CACHE.put(cache_key, vec)
+        return list(vec)
 
     def close(self) -> None:
         if self._owns_client:
@@ -293,6 +343,12 @@ class FastEmbedEmbeddingProvider:
         cleaned = (text or "").strip()
         if not cleaned:
             return [0.0] * self.dim
+        cache_key = (self.model_name, cleaned)
+        cached = _QUERY_EMBEDDING_CACHE.get(cache_key)
+        if cached is not None:
+            if cached:
+                self.dim = len(cached)
+            return cached
         model = self._get_model()
         if model is None:
             raise RuntimeError(f"FastEmbed model {self.model_name!r} is unavailable.")
@@ -303,9 +359,11 @@ class FastEmbedEmbeddingProvider:
         if not raw_vecs:
             return [0.0] * self.dim
         normed = _normalize_vector([float(x) for x in raw_vecs[0]])
-        if normed:
-            self.dim = len(normed)
-        return normed
+        if not normed:
+            return [0.0] * self.dim
+        self.dim = len(normed)
+        _QUERY_EMBEDDING_CACHE.put(cache_key, normed)
+        return list(normed)
 
 
 def get_default_embedding_provider(settings: Any) -> EmbeddingProvider:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +48,22 @@ class LanceStore:
         self.embedding_provider = embedding_provider
         self._db: Any = None
         self._tables: dict[str, Any] = {}
+        self._lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=6, thread_name_prefix="nyaya-lance"
+        )
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        executor = self._executor
+        if executor is None or getattr(executor, "_shutdown", False):
+            with self._lock:
+                executor = self._executor
+                if executor is None or getattr(executor, "_shutdown", False):
+                    executor = ThreadPoolExecutor(
+                        max_workers=6, thread_name_prefix="nyaya-lance"
+                    )
+                    self._executor = executor
+        return executor
 
     def _effective_cs(self, commercial_safe_only: bool | None) -> bool:
         return (
@@ -57,36 +75,46 @@ class LanceStore:
     def _connect(self) -> Any:
         if self._db is not None:
             return self._db
-        if self.local_dir is not None and self.local_dir.is_dir():
-            self._db = lancedb.connect(str(self.local_dir))
-            return self._db
-        if self.bucket_uri and not self.offline_only:
-            try:
-                self._db = lancedb.connect(self.bucket_uri, storage_options=self.storage_options)
+        with self._lock:
+            if self._db is not None:
                 return self._db
-            except Exception as exc:
-                raise StorageUnavailable(
-                    f"Failed to connect to LanceDB bucket {self.bucket_uri}: {exc}",
-                    degraded_capabilities=["lance_fts"],
-                ) from exc
-        raise StorageUnavailable(
-            "LanceDB store is unavailable locally and no remote bucket is configured.",
-            degraded_capabilities=["lance_fts"],
-        )
+            if self.local_dir is not None and self.local_dir.is_dir():
+                self._db = lancedb.connect(str(self.local_dir))
+                return self._db
+            if self.bucket_uri and not self.offline_only:
+                try:
+                    self._db = lancedb.connect(
+                        self.bucket_uri, storage_options=self.storage_options
+                    )
+                    return self._db
+                except Exception as exc:
+                    raise StorageUnavailable(
+                        f"Failed to connect to LanceDB bucket {self.bucket_uri}: {exc}",
+                        degraded_capabilities=["lance_fts"],
+                    ) from exc
+            raise StorageUnavailable(
+                "LanceDB store is unavailable locally and no remote bucket is configured.",
+                degraded_capabilities=["lance_fts"],
+            )
 
     def _open_table(self, name: str) -> Any:
-        if name in self._tables:
-            return self._tables[name]
+        tbl = self._tables.get(name)
+        if tbl is not None:
+            return tbl
         db = self._connect()
-        try:
-            tbl = db.open_table(name)
-        except Exception as exc:
-            raise StorageUnavailable(
-                f"LanceDB table {name!r} could not be opened: {exc}",
-                degraded_capabilities=["lance_fts"],
-            ) from exc
-        self._tables[name] = tbl
-        return tbl
+        with self._lock:
+            tbl = self._tables.get(name)
+            if tbl is not None:
+                return tbl
+            try:
+                tbl = db.open_table(name)
+            except Exception as exc:
+                raise StorageUnavailable(
+                    f"LanceDB table {name!r} could not be opened: {exc}",
+                    degraded_capabilities=["lance_fts"],
+                ) from exc
+            self._tables[name] = tbl
+            return tbl
 
     def is_available(self) -> bool:
         if self.local_dir is not None and self.local_dir.is_dir():
@@ -315,6 +343,7 @@ class LanceStore:
         *,
         filters: list[str] | None = None,
         embedding_provider: EmbeddingProvider | None = None,
+        query_vector: list[float] | None = None,
         commercial_safe_only: bool | None = None,
         k: int = 60,
         alpha: float = 0.5,
@@ -329,19 +358,41 @@ class LanceStore:
             eff_filters.append("commercial_safe = true")
 
         candidate_limit = max(eff_limit * 3, 20)
-        lex_hits = self._fts_query(table_name, query, filters=eff_filters, limit=candidate_limit)
-
         provider = embedding_provider if embedding_provider is not None else self.embedding_provider
-        if provider is None:
-            return lex_hits[:eff_limit]
+        if query_vector is None and provider is None:
+            return self._fts_query(
+                table_name, query, filters=eff_filters, limit=candidate_limit
+            )[:eff_limit]
 
         tbl = self._open_table(table_name)
         if "vector" not in tbl.schema.names:
-            return lex_hits[:eff_limit]
+            return self._fts_query(
+                table_name, query, filters=eff_filters, limit=candidate_limit
+            )[:eff_limit]
 
+        executor = self._get_executor()
+        fts_future = executor.submit(
+            self._fts_query, table_name, query, filters=eff_filters, limit=candidate_limit
+        )
+
+        def _run_vector() -> list[dict[str, Any]]:
+            q_vec = (
+                query_vector
+                if query_vector is not None
+                else provider.embed_query(query.strip())  # type: ignore[union-attr]
+            )
+            return self._vector_query(
+                table_name, q_vec, filters=eff_filters, limit=candidate_limit
+            )
+
+        vec_future = executor.submit(_run_vector)
         try:
-            q_vec = provider.embed_query(query.strip())
-            vec_hits = self._vector_query(table_name, q_vec, filters=eff_filters, limit=candidate_limit)
+            lex_hits = fts_future.result()
+        except Exception:
+            vec_future.cancel()
+            raise
+        try:
+            vec_hits = vec_future.result()
         except Exception:
             return lex_hits[:eff_limit]
 
@@ -425,5 +476,10 @@ class LanceStore:
         return None, []
 
     def close(self) -> None:
-        self._tables.clear()
-        self._db = None
+        with self._lock:
+            self._tables.clear()
+            self._db = None
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False)
