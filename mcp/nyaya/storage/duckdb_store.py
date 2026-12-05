@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import date as Date
 from pathlib import Path
@@ -229,6 +231,30 @@ def _enrich_court_name(row_dict: dict[str, Any]) -> dict[str, Any]:
     return row_dict
 
 
+def _interleave_by_court(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Round-robin interleave judgment rows by ``court_code`` preserving per-court order."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        key = str(row.get("court_code") or "")
+        grouped.setdefault(key, []).append(row)
+    queues = list(grouped.values())
+    interleaved: list[dict[str, Any]] = []
+    idx = 0
+    while True:
+        progressed = False
+        for q in queues:
+            if idx < len(q):
+                interleaved.append(q[idx])
+                progressed = True
+        if not progressed:
+            break
+        idx += 1
+    return interleaved
+
+
+_SCHEMA_CACHE_MAX = 64
+
+
 class DuckDBStore:
     """Bounded-memory, timeout-guarded DuckDB Parquet query & analytics engine."""
 
@@ -257,6 +283,7 @@ class DuckDBStore:
         self._lock = threading.Lock()
         self._con: duckdb.DuckDBPyConnection | None = None
         self._secret_configured = False
+        self._schema_cache: OrderedDict[tuple[str, tuple[str, ...]], set[str]] = OrderedDict()
 
     def _effective_cs(self, commercial_safe_only: bool | None) -> bool:
         return (
@@ -334,6 +361,36 @@ class DuckDBStore:
                 ) from exc
             finally:
                 timer.cancel()
+
+    def _describe_partitions(
+        self,
+        dataset: str,
+        partitions: Sequence[str],
+        *,
+        require_httpfs: bool,
+    ) -> set[str]:
+        """Return unioned column names for ``partitions``, LRU-cached up to 64 entries."""
+        if not partitions:
+            return set()
+        key = (dataset, tuple(partitions))
+        with self._lock:
+            cached = self._schema_cache.get(key)
+            if cached is not None:
+                self._schema_cache.move_to_end(key)
+                return set(cached)
+
+        pq_list = ", ".join(_sql_literal(p) for p in partitions)
+        _, desc_rows = self._execute_with_timeout(
+            f"DESCRIBE SELECT * FROM read_parquet([{pq_list}], union_by_name=true)",
+            require_httpfs=require_httpfs,
+        )
+        cols_set = {str(r[0]) for r in desc_rows}
+        with self._lock:
+            self._schema_cache[key] = set(cols_set)
+            self._schema_cache.move_to_end(key)
+            while len(self._schema_cache) > _SCHEMA_CACHE_MAX:
+                self._schema_cache.popitem(last=False)
+        return cols_set
 
     def _validate_breadth(
         self,
@@ -441,19 +498,7 @@ class DuckDBStore:
 
         require_httpfs = any(p.startswith(("s3://", "http://", "https://")) for p in partitions)
         pq_list = ", ".join(_sql_literal(p) for p in partitions)
-        avail_cols: set[str] | None = None
-
-        def _get_avail_cols() -> set[str]:
-            nonlocal avail_cols
-            if avail_cols is None:
-                _, desc_rows = self._execute_with_timeout(
-                    f"DESCRIBE SELECT * FROM read_parquet([{pq_list}], union_by_name=true)",
-                    require_httpfs=require_httpfs,
-                )
-                avail_cols = {str(r[0]) for r in desc_rows}
-            return avail_cols
-
-        cols_set = _get_avail_cols()
+        cols_set = self._describe_partitions(dataset, partitions, require_httpfs=require_httpfs)
         where = ["1=1"]
         params: list[Any] = []
         if cnr:
@@ -566,6 +611,8 @@ class DuckDBStore:
             require_httpfs=require_httpfs,
         )
         total = int(cnt_rows[0][0]) if cnt_rows else 0
+        if total <= 0:
+            return [], 0
 
         order_parts: list[str] = []
         if "year" in cols_set:
@@ -580,31 +627,61 @@ class DuckDBStore:
             and court is None
             and "court_code" in cols_set
         )
-        if use_hc_diversity:
-            win_order = f"ORDER BY {order_clause}" if order_clause else "ORDER BY case_id"
-            outer_order = f", {order_clause}" if order_clause else ""
-            select_sql = (
-                f"SELECT * EXCLUDE (_rn) FROM ("
-                f"SELECT *, ROW_NUMBER() OVER (PARTITION BY court_code {win_order}) AS _rn "
-                f"FROM read_parquet([{pq_list}], union_by_name=true) "
-                f"WHERE {where_sql} "
-                f"ORDER BY _rn ASC{outer_order} LIMIT ? OFFSET ?"
-                f")"
+        should_interleave = False
+        cols: list[str] = []
+        rows: list[tuple[Any, ...]] = []
+        if use_hc_diversity and len(partitions) > 1:
+            per_part = min(
+                limit + offset,
+                max(4, math.ceil((limit + offset) * 2 / max(1, len(partitions))) + 3),
             )
+            chunk_size = 8
+            for i in range(0, len(partitions), chunk_size):
+                chunk = partitions[i : i + chunk_size]
+                branches = [
+                    f"(SELECT * FROM read_parquet([{_sql_literal(p)}], union_by_name=true) "
+                    f"WHERE {where_sql}{order_sql} LIMIT {per_part})"
+                    for p in chunk
+                ]
+                chunk_sql = " UNION ALL BY NAME ".join(branches)
+                chunk_httpfs = any(
+                    p.startswith(("s3://", "http://", "https://")) for p in chunk
+                )
+                c_cols, c_rows = self._execute_with_timeout(
+                    chunk_sql,
+                    params * len(chunk),
+                    require_httpfs=chunk_httpfs,
+                )
+                if c_cols:
+                    cols = c_cols
+                rows.extend(c_rows)
+            if len(rows) < min(limit + offset, total):
+                cols, rows = self._execute_with_timeout(
+                    f"SELECT * FROM read_parquet([{pq_list}], union_by_name=true) "
+                    f"WHERE {where_sql}{order_sql} LIMIT ? OFFSET ?",
+                    [*params, limit + offset, 0],
+                    require_httpfs=require_httpfs,
+                )
+            should_interleave = True
         else:
             select_sql = (
                 f"SELECT * FROM read_parquet([{pq_list}], union_by_name=true) "
                 f"WHERE {where_sql}{order_sql} LIMIT ? OFFSET ?"
             )
-
-        cols, rows = self._execute_with_timeout(
-            select_sql,
-            [*params, limit, offset],
-            require_httpfs=require_httpfs,
-        )
-        results: list[dict[str, Any]] = []
-        for r in rows:
-            results.append(_enrich_court_name(dict(zip(cols, r))))
+            if use_hc_diversity:
+                fetch_cap = min(total, max(limit + offset, 100))
+                exec_params = [*params, fetch_cap, 0]
+                should_interleave = True
+            else:
+                exec_params = [*params, limit, offset]
+            cols, rows = self._execute_with_timeout(
+                select_sql,
+                exec_params,
+                require_httpfs=require_httpfs,
+            )
+        results = [_enrich_court_name(dict(zip(cols, r))) for r in rows]
+        if should_interleave:
+            results = _interleave_by_court(results)[offset : offset + limit]
         return results, total
 
     def _manifest_as_of(self) -> Date:
@@ -842,11 +919,7 @@ class DuckDBStore:
 
         require_httpfs = any(p.startswith(("s3://", "http://", "https://")) for p in partitions)
         pq_list = ", ".join(_sql_literal(p) for p in partitions)
-        _, desc_rows = self._execute_with_timeout(
-            f"DESCRIBE SELECT * FROM read_parquet([{pq_list}], union_by_name=true)",
-            require_httpfs=require_httpfs,
-        )
-        cols_set = {str(r[0]) for r in desc_rows}
+        cols_set = self._describe_partitions(ds_name, partitions, require_httpfs=require_httpfs)
 
         raw_col_map = {
             "court": "court_name",
@@ -925,20 +998,19 @@ class DuckDBStore:
         where_sql = " AND ".join(where)
         top_n = max(1, min(int(top_n), 100))
 
-        _, total_rows = self._execute_with_timeout(
-            f"SELECT count(*) FROM read_parquet([{pq_list}], union_by_name=true) WHERE {where_sql}",
-            params,
-            require_httpfs=require_httpfs,
-        )
-        total_matched = int(total_rows[0][0]) if total_rows else 0
-
         _, agg_rows = self._execute_with_timeout(
+            f"SELECT grp_key, cnt, SUM(cnt) OVER () AS total_cnt "
+            f"FROM ("
             f"SELECT coalesce(cast({effective_col_expr} AS VARCHAR), 'Unknown') AS grp_key, count(*) AS cnt "
             f"FROM read_parquet([{pq_list}], union_by_name=true) "
-            f"WHERE {where_sql} GROUP BY 1 ORDER BY cnt DESC LIMIT ?",
+            f"WHERE {where_sql} "
+            f"GROUP BY 1"
+            f") "
+            f"ORDER BY cnt DESC LIMIT ?",
             [*params, top_n],
             require_httpfs=require_httpfs,
         )
+        total_matched = int(agg_rows[0][2]) if agg_rows else 0
         buckets = [
             AnalyticsBucket(
                 key=str(k),
@@ -946,18 +1018,49 @@ class DuckDBStore:
                 share_pct=round((int(c) / total_matched * 100.0), 2) if total_matched else 0.0,
                 samples=[],
             )
-            for k, c in agg_rows
+            for k, c, _ in agg_rows
         ]
         if sample_cases > 0 and buckets:
-            sample_rows, _ = self.search_judgments(
-                tier=ds_name,
-                court=court,
-                state=state,
-                year_from=year_from,
-                year_to=year_to,
-                limit=min(5, sample_cases),
-                commercial_safe_only=cs_only,
-            )
+            sample_limit = min(5, int(sample_cases))
+            needed_cols = [
+                c
+                for c in ("case_id", "cnr", "neutral_citation", "title", "court_name", "court_code")
+                if c in cols_set
+            ]
+            sample_rows_dicts: list[dict[str, Any]] = []
+            if needed_cols:
+                sample_proj = ", ".join(needed_cols)
+
+                def _query_samples(
+                    sample_parts: Sequence[str],
+                    extra_clause: str,
+                    extra_params: list[Any],
+                ) -> list[dict[str, Any]]:
+                    s_pqs = ", ".join(_sql_literal(p) for p in sample_parts)
+                    s_httpfs = any(
+                        p.startswith(("s3://", "http://", "https://")) for p in sample_parts
+                    )
+                    s_cols, s_rows = self._execute_with_timeout(
+                        f"SELECT {sample_proj} FROM read_parquet([{s_pqs}], union_by_name=true) "
+                        f"WHERE {where_sql}{extra_clause} LIMIT ?",
+                        [*params, *extra_params, sample_limit],
+                        require_httpfs=s_httpfs,
+                    )
+                    return [_enrich_court_name(dict(zip(s_cols, r))) for r in s_rows]
+
+                if buckets[0].key != "Unknown" and target_col in cols_set:
+                    for i in range(0, len(partitions), 8):
+                        batch_rows = _query_samples(
+                            partitions[i : i + 8],
+                            f" AND coalesce(cast({effective_col_expr} AS VARCHAR), 'Unknown') = ?",
+                            [buckets[0].key],
+                        )
+                        sample_rows_dicts.extend(batch_rows)
+                        if len(sample_rows_dicts) >= sample_limit:
+                            break
+                else:
+                    sample_rows_dicts = _query_samples(partitions[:2], "", [])
+
             ds_meta = self.manifest.datasets[ds_name]
             prov = SourceProvenance(
                 source_id=f"parquet-{ds_name}",
@@ -970,16 +1073,16 @@ class DuckDBStore:
             )
             cards = [
                 JudgmentCard(
-                    case_id=str(sr.get("case_id", "")),
+                    case_id=str(sr.get("case_id") or ""),
                     cnr=sr.get("cnr"),
                     neutral_citation=sr.get("neutral_citation"),
-                    title=str(sr.get("title", "Untitled")),
-                    court=str(sr.get("court_name", "")),
+                    title=str(sr.get("title") or "Untitled"),
+                    court=str(sr.get("court_name") or ""),
                     court_code=sr.get("court_code"),
                     court_tier=ds_name if ds_name in ("supreme_court", "high_court", "tribunal", "district_court") else "tribunal",  # type: ignore[arg-type]
                     provenance=prov,
                 )
-                for sr in sample_rows[:sample_cases]
+                for sr in sample_rows_dicts[:sample_limit]
             ]
             buckets[0].samples = cards
 
@@ -1036,6 +1139,7 @@ class DuckDBStore:
 
     def close(self) -> None:
         with self._lock:
+            self._schema_cache.clear()
             if self._con is not None:
                 try:
                     self._con.close()

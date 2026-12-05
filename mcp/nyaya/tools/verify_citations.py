@@ -242,8 +242,11 @@ def _audit_parsed_citation(
     card = SqliteStore._meta_to_card(meta)
     larger_cnt = 0
     try:
-        tr = backend.trace_precedent(meta.case_id, limit=1, commercial_safe_only=cs_only)
-        larger_cnt = tr.cited_by_larger_bench_count
+        if hasattr(backend, "count_larger_bench_citations"):
+            larger_cnt = int(backend.count_larger_bench_citations(meta.case_id, meta.bench_strength))
+        else:
+            tr = backend.trace_precedent(meta.case_id, limit=1, commercial_safe_only=cs_only)
+            larger_cnt = tr.cited_by_larger_bench_count
     except Exception:
         larger_cnt = 0
 
@@ -300,18 +303,32 @@ def _run_verify_citations(
 
     findings: list[AuditFinding] = []
     pdf_candidates: list[tuple[int, QuoteCheckInput, JudgmentMeta]] = []
+    audit_cache: dict[tuple[str, str, str], AuditFinding] = {}
+
+    def _audit_cached(p: ParsedCitation) -> AuditFinding:
+        cache_key = (p.kind, (p.act_or_court or "").lower(), p.base_ref.lower())
+        cached = audit_cache.get(cache_key)
+        if cached is not None:
+            return cached.model_copy(
+                update={
+                    "raw_citation": p.raw_text,
+                    "span": p.span,
+                    "parsed": None if compact else p.model_dump(mode="json"),
+                }
+            )
+        finding = _audit_parsed_citation(
+            p,
+            backend=backend,
+            check_date=effective_date,
+            cs_only=cs_only,
+            compact=compact,
+        )
+        audit_cache[cache_key] = finding
+        return finding
 
     if text and text.strip():
         for p in parse_citations(text, alias_map=alias_map):
-            findings.append(
-                _audit_parsed_citation(
-                    p,
-                    backend=backend,
-                    check_date=effective_date,
-                    cs_only=cs_only,
-                    compact=compact,
-                )
-            )
+            findings.append(_audit_cached(p))
 
     if citations:
         for raw in citations:
@@ -328,15 +345,7 @@ def _run_verify_citations(
                     )
                 )
             else:
-                findings.append(
-                    _audit_parsed_citation(
-                        parsed.model_copy(update={"raw_text": clean}),
-                        backend=backend,
-                        check_date=effective_date,
-                        cs_only=cs_only,
-                        compact=compact,
-                    )
-                )
+                findings.append(_audit_cached(parsed.model_copy(update={"raw_text": clean})))
 
     if verify_quotes:
         excerpt_cap = _excerpt_cap(compact)
@@ -524,33 +533,48 @@ async def verify_citations(
                 fetcher = None
             if fetcher is not None:
                 excerpt_cap = _excerpt_cap(compact)
-                upgraded = False
-                for idx, q_in, jm in pdf_candidates:
+                sem = asyncio.Semaphore(4)
+
+                async def _check_pdf(
+                    idx: int, q_in: QuoteCheckInput, jm: JudgmentMeta
+                ) -> tuple[int, int, str] | None:
                     norm_needle = _norm_quote(q_in.quote)
                     if not norm_needle:
-                        continue
-                    try:
-                        content = await fetcher.fetch_and_read(
-                            jm,
-                            mode="search_within",
-                            query=q_in.quote,
-                            max_chars=24_000,
-                        )
-                    except (PdfFetchError, StorageUnavailable):
-                        continue
+                        return None
+                    async with sem:
+                        try:
+                            content = await fetcher.fetch_and_read(
+                                jm,
+                                mode="search_within",
+                                query=q_in.quote,
+                                max_chars=24_000,
+                            )
+                        except (PdfFetchError, StorageUnavailable):
+                            return None
                     for ex in content.excerpts:
                         if ex.text and norm_needle in _norm_quote(ex.text):
-                            finding = resp.findings[idx]
-                            finding.status = "QUOTE_VERIFIED"
-                            finding.matched_para_num = ex.para_num or 1
-                            finding.matched_excerpt = _framed_or_raw(
+                            framed = _framed_or_raw(
                                 ex.text,
                                 cap=excerpt_cap,
                                 doc_id=jm.case_id,
                                 provenance=jm.provenance,
                             )
-                            upgraded = True
-                            break
+                            return (idx, ex.para_num or 1, framed)
+                    return None
+
+                results = await asyncio.gather(
+                    *(_check_pdf(idx, q_in, jm) for idx, q_in, jm in pdf_candidates)
+                )
+                upgraded = False
+                for res in results:
+                    if res is None:
+                        continue
+                    idx, para_num, framed = res
+                    finding = resp.findings[idx]
+                    finding.status = "QUOTE_VERIFIED"
+                    finding.matched_para_num = para_num
+                    finding.matched_excerpt = framed
+                    upgraded = True
                 if upgraded:
                     resp.summary = _summarize_findings(resp.findings)
     return resp

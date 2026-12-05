@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import date as Date
 from pathlib import Path
 from typing import Any
@@ -447,6 +447,10 @@ class SqliteStore:
         self._lock = threading.Lock()
         self._conns: set[sqlite3.Connection] = set()
         self._closed = False
+        self._alias_map_cache: dict[str, str] | None = None
+        self._act_lookup_cache: dict[tuple[str, str], str] | None = None
+        self._act_lookup_any_juris: dict[str, str] | None = None
+        self._table_cols_cache: dict[str, set[str]] = {}
 
     def is_available(self) -> bool:
         return not self._closed and self.db_path.is_file()
@@ -454,10 +458,19 @@ class SqliteStore:
     def _effective_cs(self, commercial_safe_only: bool | None) -> bool:
         return self.default_commercial_safe_only if commercial_safe_only is None else bool(commercial_safe_only)
 
-    @staticmethod
-    def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+    def _table_columns(self, con: sqlite3.Connection, table: str) -> set[str]:
+        with self._lock:
+            cached = self._table_cols_cache.get(table)
+            if cached is not None:
+                return cached
         rows = con.execute(f"PRAGMA table_info({table})").fetchall()
-        return {str(r[1]) for r in rows}
+        cols = {str(r[1]) for r in rows}
+        with self._lock:
+            existing = self._table_cols_cache.get(table)
+            if existing is not None:
+                return existing
+            self._table_cols_cache[table] = cols
+            return cols
 
     def _conn(self) -> sqlite3.Connection:
         if self._closed:
@@ -483,8 +496,14 @@ class SqliteStore:
                 degraded_capabilities=["sqlite_core"],
             ) from exc
         with self._lock:
+            if self._closed:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise StorageUnavailable("SqliteStore is closed", degraded_capabilities=["sqlite_core"])
             self._conns.add(conn)
-        self._local.conn = conn
+            self._local.conn = conn
         return conn
 
     def close(self) -> None:
@@ -492,6 +511,10 @@ class SqliteStore:
         with self._lock:
             conns = list(self._conns)
             self._conns.clear()
+            self._alias_map_cache = None
+            self._act_lookup_cache = None
+            self._act_lookup_any_juris = None
+            self._table_cols_cache.clear()
         for conn in conns:
             try:
                 conn.close()
@@ -503,6 +526,9 @@ class SqliteStore:
     def get_alias_map(self) -> dict[str, str]:
         if not self.is_available():
             return {}
+        with self._lock:
+            if self._alias_map_cache is not None:
+                return dict(self._alias_map_cache)
         con = self._conn()
         alias_map: dict[str, str] = {}
         act_rows = con.execute("SELECT short_name, full_name FROM acts").fetchall()
@@ -523,32 +549,55 @@ class SqliteStore:
         ).fetchall()
         for r in rows:
             alias_map[str(r["alias_lower"])] = str(r["short_name"])
-        return alias_map
+        with self._lock:
+            if self._alias_map_cache is None:
+                self._alias_map_cache = alias_map
+            return dict(self._alias_map_cache)
+
+    def _ensure_act_lookup_cache(self) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
+        with self._lock:
+            if self._act_lookup_cache is not None and self._act_lookup_any_juris is not None:
+                return self._act_lookup_cache, self._act_lookup_any_juris
+        con = self._conn()
+        by_juris: dict[tuple[str, str], str] = {}
+        any_juris: dict[str, str] = {}
+        # Populate acts.short_name / acts.act_id before act_aliases to preserve exact priority.
+        act_rows = con.execute("SELECT act_id, short_name, jurisdiction FROM acts").fetchall()
+        for r in act_rows:
+            act_id = str(r["act_id"])
+            juris_low = str(r["jurisdiction"] or "").lower()
+            for key in (str(r["short_name"] or "").lower(), act_id.lower()):
+                if not key:
+                    continue
+                by_juris.setdefault((key, juris_low), act_id)
+                any_juris.setdefault(key, act_id)
+        alias_rows = con.execute(
+            "SELECT aa.alias_lower, aa.act_id, a.jurisdiction "
+            "FROM act_aliases aa JOIN acts a ON aa.act_id = a.act_id"
+        ).fetchall()
+        for r in alias_rows:
+            alias_low = str(r["alias_lower"] or "").lower()
+            if not alias_low:
+                continue
+            act_id = str(r["act_id"])
+            juris_low = str(r["jurisdiction"] or "").lower()
+            by_juris.setdefault((alias_low, juris_low), act_id)
+            any_juris.setdefault(alias_low, act_id)
+        with self._lock:
+            if self._act_lookup_cache is None or self._act_lookup_any_juris is None:
+                self._act_lookup_cache = by_juris
+                self._act_lookup_any_juris = any_juris
+            return self._act_lookup_cache, self._act_lookup_any_juris
 
     def _resolve_act_id(self, act: str, *, jurisdiction: str | None = None) -> str | None:
         clean = BIDI_RE.sub("", strip_control_chars(act)).strip().lower()
         if not clean:
             return None
-        con = self._conn()
+        by_juris, any_juris = self._ensure_act_lookup_cache()
         norm_juris = normalize_jurisdiction(jurisdiction)
-        params: list[Any] = [clean, clean]
-        juris_sql = ""
         if norm_juris:
-            juris_sql = " AND lower(a.jurisdiction) = lower(?)"
-            params.append(norm_juris)
-        row = con.execute(
-            f"SELECT a.act_id FROM acts a WHERE (lower(a.short_name) = ? OR lower(a.act_id) = ?){juris_sql} LIMIT 1",
-            params,
-        ).fetchone()
-        if row:
-            return str(row["act_id"])
-        row = con.execute(
-            "SELECT aa.act_id FROM act_aliases aa "
-            "JOIN acts a ON aa.act_id = a.act_id "
-            f"WHERE aa.alias_lower = ?{juris_sql} LIMIT 1",
-            [clean, *([norm_juris] if norm_juris else [])],
-        ).fetchone()
-        return str(row["act_id"]) if row else None
+            return by_juris.get((clean, norm_juris.lower()))
+        return any_juris.get(clean)
 
     def _build_validity(self, con: sqlite3.Connection, row: sqlite3.Row) -> StatutoryValidity:
         doc_id = str(row["doc_id"])
@@ -1145,21 +1194,37 @@ class SqliteStore:
             total=total,
         )
 
+    def _provision_refs_for_ids(
+        self,
+        con: sqlite3.Connection,
+        doc_ids: Sequence[str],
+    ) -> dict[str, ProvisionRef]:
+        """Batch-load ProvisionRef objects for a sequence of provision doc_ids."""
+        unique_ids = list(dict.fromkeys(did for did in doc_ids if did))
+        if not unique_ids:
+            return {}
+        refs: dict[str, ProvisionRef] = {}
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = con.execute(
+                "SELECT p.doc_id, p.ref, p.title, p.kind, a.short_name, a.jurisdiction "
+                "FROM provisions p JOIN acts a ON p.act_id = a.act_id "
+                f"WHERE p.doc_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                refs[str(r["doc_id"])] = ProvisionRef(
+                    act=str(r["short_name"]),
+                    jurisdiction=str(r["jurisdiction"] or "Central"),
+                    ref=str(r["ref"]),
+                    title=r["title"],
+                    kind=r["kind"],
+                )
+        return refs
+
     def _provision_ref_for_id(self, con: sqlite3.Connection, doc_id: str) -> ProvisionRef | None:
-        r = con.execute(
-            "SELECT p.ref, p.title, p.kind, a.short_name, a.jurisdiction "
-            "FROM provisions p JOIN acts a ON p.act_id = a.act_id WHERE p.doc_id = ?",
-            (doc_id,),
-        ).fetchone()
-        if not r:
-            return None
-        return ProvisionRef(
-            act=str(r["short_name"]),
-            jurisdiction=str(r["jurisdiction"] or "Central"),
-            ref=str(r["ref"]),
-            title=r["title"],
-            kind=r["kind"],
-        )
+        return self._provision_refs_for_ids(con, [doc_id]).get(doc_id)
 
     def get_cross_refs(
         self,
@@ -1175,34 +1240,69 @@ class SqliteStore:
         limit = max(1, min(int(limit), 100))
         offset = max(0, int(offset))
 
-        where_parts: list[str] = []
-        params: list[Any] = []
+        rel_clause = " AND relation = ?" if relation else ""
+        rel_params: list[Any] = [relation] if relation else []
         if direction == "from":
-            where_parts.append("from_id = ?")
-            params.append(doc_id)
+            total = int(
+                con.execute(
+                    f"SELECT count(*) FROM citation_edges WHERE from_id = ?{rel_clause}",
+                    [doc_id, *rel_params],
+                ).fetchone()[0]
+            )
+            rows = con.execute(
+                f"SELECT * FROM citation_edges WHERE from_id = ?{rel_clause} "
+                "ORDER BY coalesce(from_year, 0) DESC, edge_id LIMIT ? OFFSET ?",
+                [doc_id, *rel_params, limit, offset],
+            ).fetchall()
         elif direction == "to":
-            where_parts.append("to_id = ?")
-            params.append(doc_id)
+            total = int(
+                con.execute(
+                    f"SELECT count(*) FROM citation_edges WHERE to_id = ?{rel_clause}",
+                    [doc_id, *rel_params],
+                ).fetchone()[0]
+            )
+            rows = con.execute(
+                f"SELECT * FROM citation_edges WHERE to_id = ?{rel_clause} "
+                "ORDER BY coalesce(from_year, 0) DESC, edge_id LIMIT ? OFFSET ?",
+                [doc_id, *rel_params, limit, offset],
+            ).fetchall()
         else:
-            where_parts.append("(from_id = ? OR to_id = ?)")
-            params.extend([doc_id, doc_id])
-        if relation:
-            where_parts.append("relation = ?")
-            params.append(relation)
-
-        where_sql = " AND ".join(where_parts)
-        total = int(con.execute(f"SELECT count(*) FROM citation_edges WHERE {where_sql}", params).fetchone()[0])
-        rows = con.execute(
-            f"SELECT * FROM citation_edges WHERE {where_sql} ORDER BY coalesce(from_year, 0) DESC, edge_id LIMIT ? OFFSET ?",
-            [*params, limit, offset],
-        ).fetchall()
+            from_cnt = int(
+                con.execute(
+                    f"SELECT count(*) FROM citation_edges WHERE from_id = ?{rel_clause}",
+                    [doc_id, *rel_params],
+                ).fetchone()[0]
+            )
+            to_cnt = int(
+                con.execute(
+                    f"SELECT count(*) FROM citation_edges WHERE to_id = ? AND from_id != ?{rel_clause}",
+                    [doc_id, doc_id, *rel_params],
+                ).fetchone()[0]
+            )
+            total = from_cnt + to_cnt
+            rows = con.execute(
+                "SELECT * FROM ("
+                f"SELECT * FROM citation_edges WHERE from_id = ?{rel_clause} "
+                "UNION ALL "
+                f"SELECT * FROM citation_edges WHERE to_id = ? AND from_id != ?{rel_clause}"
+                ") ORDER BY coalesce(from_year, 0) DESC, edge_id LIMIT ? OFFSET ?",
+                [doc_id, *rel_params, doc_id, doc_id, *rel_params, limit, offset],
+            ).fetchall()
 
         edge_cols = self._table_columns(con, "citation_edges")
         has_treatment = "treatment" in edge_cols
+        prov_ids: list[str] = []
+        for r in rows:
+            if r["from_kind"] == "provision":
+                prov_ids.append(str(r["from_id"]))
+            if r["to_kind"] == "provision":
+                prov_ids.append(str(r["to_id"]))
+        prov_refs = self._provision_refs_for_ids(con, prov_ids)
+
         records: list[CitationEdgeRecord] = []
         for r in rows:
-            from_ref = self._provision_ref_for_id(con, str(r["from_id"])) if r["from_kind"] == "provision" else None
-            to_ref = self._provision_ref_for_id(con, str(r["to_id"])) if r["to_kind"] == "provision" else None
+            from_ref = prov_refs.get(str(r["from_id"])) if r["from_kind"] == "provision" else None
+            to_ref = prov_refs.get(str(r["to_id"])) if r["to_kind"] == "provision" else None
             records.append(
                 CitationEdgeRecord(
                     from_id=str(r["from_id"]),
@@ -1283,46 +1383,66 @@ class SqliteStore:
             "FROM judgments_meta jm JOIN sources s ON jm.source_id = s.source_id "
         )
 
-        # 1. Exact case_id / CNR / Neutral / AIR / SCC / SCR lookup
-        parsed = parse_single_citation(ident)
-        exact_rows: list[sqlite3.Row] = []
+        # Step 1: exact PK seek
+        exact_rows = con.execute(base_sql + "WHERE jm.case_id = ?", (ident,)).fetchall()
 
-        exact_rows = con.execute(
-            base_sql
-            + "WHERE jm.case_id = ? OR upper(jm.cnr) = upper(?) "
-            + "OR lower(jm.neutral_citation) = lower(?) "
-            + "OR lower(jm.air_citation) = lower(?) "
-            + "OR lower(jm.scc_citation) = lower(?) "
-            + "OR lower(jm.scr_citation) = lower(?)",
-            (ident, ident, ident, ident, ident, ident),
-        ).fetchall()
-
+        # Step 2: targeted indexed probe for parsed citation kind
+        parsed = parse_single_citation(ident) if not exact_rows else None
         if not exact_rows and parsed is not None:
             if parsed.kind == "cnr":
-                exact_rows = con.execute(
-                    base_sql + "WHERE upper(jm.cnr) = upper(?)",
-                    (parsed.base_ref,),
-                ).fetchall()
-            elif parsed.kind in {"sc_neutral", "hc_neutral"}:
-                exact_rows = con.execute(
-                    base_sql + "WHERE lower(jm.neutral_citation) = lower(?)",
-                    (parsed.base_ref,),
-                ).fetchall()
-            elif parsed.kind == "air":
-                exact_rows = con.execute(
-                    base_sql + "WHERE lower(jm.air_citation) = lower(?)",
-                    (parsed.base_ref,),
-                ).fetchall()
-            elif parsed.kind == "scc":
-                exact_rows = con.execute(
-                    base_sql + "WHERE lower(jm.scc_citation) = lower(?)",
-                    (parsed.base_ref,),
-                ).fetchall()
-            elif parsed.kind == "scr":
-                exact_rows = con.execute(
-                    base_sql + "WHERE lower(jm.scr_citation) = lower(?)",
-                    (parsed.base_ref,),
-                ).fetchall()
+                cnr_cands = [ident]
+                upper_ident = ident.upper()
+                if upper_ident != ident:
+                    cnr_cands.append(upper_ident)
+                if parsed.base_ref and parsed.base_ref not in cnr_cands:
+                    cnr_cands.append(parsed.base_ref)
+                for cand in cnr_cands:
+                    exact_rows = con.execute(base_sql + "WHERE jm.cnr = ?", (cand,)).fetchall()
+                    if exact_rows:
+                        break
+                if not exact_rows:
+                    exact_rows = con.execute(
+                        base_sql + "WHERE upper(jm.cnr) = upper(?)",
+                        (parsed.base_ref or ident,),
+                    ).fetchall()
+            else:
+                col_by_kind = {
+                    "sc_neutral": "neutral_citation",
+                    "hc_neutral": "neutral_citation",
+                    "air": "air_citation",
+                    "scc": "scc_citation",
+                    "scr": "scr_citation",
+                }
+                col = col_by_kind.get(parsed.kind)
+                if col is not None:
+                    cands = [ident]
+                    if parsed.base_ref and parsed.base_ref != ident:
+                        cands.append(parsed.base_ref)
+                    for cand in cands:
+                        exact_rows = con.execute(
+                            base_sql + f"WHERE lower(jm.{col}) = lower(?)",
+                            (cand,),
+                        ).fetchall()
+                        if exact_rows:
+                            break
+
+        # Step 3: unparsed fallback probes (separate targeted queries, no giant OR)
+        if not exact_rows and parsed is None:
+            probe_clauses: list[tuple[str, str]] = [("jm.cnr = ?", ident)]
+            if ident.upper() != ident:
+                probe_clauses.append(("jm.cnr = upper(?)", ident))
+            probe_clauses.extend(
+                [
+                    ("lower(jm.neutral_citation) = lower(?)", ident),
+                    ("lower(jm.air_citation) = lower(?)", ident),
+                    ("lower(jm.scc_citation) = lower(?)", ident),
+                    ("lower(jm.scr_citation) = lower(?)", ident),
+                ]
+            )
+            for clause, param in probe_clauses:
+                exact_rows = con.execute(base_sql + f"WHERE {clause}", (param,)).fetchall()
+                if exact_rows:
+                    break
 
         if exact_rows:
             filtered: list[JudgmentMeta] = []
@@ -1335,8 +1455,13 @@ class SqliteStore:
                 filtered.append(self._row_to_judgment_meta(r))
             return filtered
 
-        # 2. Case name / title substring lookup (when >= 4 chars)
-        if len(ident) < 4:
+        # 2. Case name / title substring lookup (when >= 4 chars, and never for formal judicial citations or structured prefixes)
+        judicial_kinds = {"cnr", "sc_neutral", "hc_neutral", "air", "scc", "scr"}
+        if (
+            (parsed is not None and parsed.kind in judicial_kinds)
+            or ident.lower().startswith(("hc:", "trib:", "reg:"))
+            or len(ident) < 4
+        ):
             return []
         where = ["lower(jm.title) LIKE ?"]
         params: list[Any] = [f"%{ident.lower()}%"]
@@ -1355,6 +1480,61 @@ class SqliteStore:
             params,
         ).fetchall()
         return [self._row_to_judgment_meta(r) for r in rows]
+
+    def resolve_judgment_ids_batch(
+        self,
+        case_ids: Sequence[str],
+        *,
+        commercial_safe_only: bool | None = None,
+    ) -> dict[str, JudgmentMeta]:
+        """Batch-resolve judgment metadata by exact case_id without N+1 queries."""
+        unique_ids = list(dict.fromkeys(cid.strip() for cid in case_ids if cid and cid.strip()))
+        if not unique_ids:
+            return {}
+        con = self._conn()
+        cs_only = self._effective_cs(commercial_safe_only)
+        base_sql = (
+            "SELECT jm.*, s.name AS src_name, s.url AS src_url, s.license_spdx AS src_license, "
+            "s.terms_status AS src_terms_status, s.as_of AS src_as_of "
+            "FROM judgments_meta jm JOIN sources s ON jm.source_id = s.source_id "
+        )
+        result: dict[str, JudgmentMeta] = {}
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = con.execute(
+                f"{base_sql}WHERE jm.case_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                if cs_only and not bool(r["commercial_safe"]):
+                    continue
+                meta = self._row_to_judgment_meta(r)
+                result[meta.case_id] = meta
+        return result
+
+    def count_larger_bench_citations(
+        self,
+        case_id: str,
+        target_bench_strength: int | None = None,
+    ) -> int:
+        """Count citing judgments with bench strength strictly greater than target."""
+        con = self._conn()
+        if target_bench_strength is None:
+            row = con.execute(
+                "SELECT bench_strength FROM judgments_meta WHERE case_id = ? LIMIT 1",
+                (case_id,),
+            ).fetchone()
+            bench = int(row["bench_strength"]) if row and row["bench_strength"] is not None else 0
+        else:
+            bench = int(target_bench_strength)
+        cnt_row = con.execute(
+            "SELECT count(*) FROM citation_edges "
+            "WHERE to_id = ? AND to_kind = 'judgment' AND from_kind = 'judgment' "
+            "AND coalesce(from_bench_str, 0) > ?",
+            (case_id, bench),
+        ).fetchone()
+        return int(cnt_row[0]) if cnt_row else 0
 
     @staticmethod
     def _meta_to_card(
@@ -1436,13 +1616,7 @@ class SqliteStore:
             ).fetchone()[0]
         )
         target_bench = target_meta.bench_strength or 0
-        larger_cnt = int(
-            con.execute(
-                "SELECT count(*) FROM citation_edges WHERE to_id = ? AND to_kind = 'judgment' "
-                "AND from_kind = 'judgment' AND coalesce(from_bench_str, 0) > ?",
-                (target_meta.case_id, target_bench),
-            ).fetchone()[0]
-        )
+        larger_cnt = self.count_larger_bench_citations(target_meta.case_id, target_bench)
 
         edges_rows: list[tuple[str, sqlite3.Row]] = []
         if direction in ("cited_by", "both"):
@@ -1462,13 +1636,17 @@ class SqliteStore:
 
         edge_cols = self._table_columns(con, "citation_edges")
         has_treatment = "treatment" in edge_cols
+        rel_ids = [
+            str(er["from_id"]) if edge_dir == "cited_by" else str(er["to_id"])
+            for edge_dir, er in edges_rows
+        ]
+        rel_meta_by_id = self.resolve_judgment_ids_batch(rel_ids, commercial_safe_only=False)
         filtered_edges: list[CitationEdgeRecord] = []
         for edge_dir, er in edges_rows:
             rel_id = str(er["from_id"]) if edge_dir == "cited_by" else str(er["to_id"])
-            rel_rows = self.resolve_judgment_id(rel_id, commercial_safe_only=False)
-            if not rel_rows:
+            rel_meta = rel_meta_by_id.get(rel_id)
+            if rel_meta is None:
                 continue
-            rel_meta = rel_rows[0]
             if cs_only and not rel_meta.provenance.commercial_safe:
                 continue
             if court:

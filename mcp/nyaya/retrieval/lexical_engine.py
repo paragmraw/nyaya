@@ -6,6 +6,9 @@ import base64
 import json
 import logging
 import re
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date as Date
 from typing import Any
 
@@ -351,6 +354,41 @@ def _cad_row_to_statute_hit(row: dict[str, Any]) -> StatuteHit:
     )
 
 
+def _call_hybrid_search(
+    lance: Any,
+    table_name: str,
+    query: str,
+    *,
+    filters: list[str],
+    embedding_provider: Any,
+    query_vector: list[float] | None,
+    commercial_safe_only: bool,
+    limit: int,
+) -> list[dict[str, Any]]:
+    if query_vector is not None:
+        try:
+            return lance.hybrid_search(
+                table_name,
+                query,
+                filters=filters,
+                embedding_provider=embedding_provider,
+                query_vector=query_vector,
+                commercial_safe_only=commercial_safe_only,
+                limit=limit,
+            )
+        except TypeError as exc:
+            if "query_vector" not in str(exc):
+                raise
+    return lance.hybrid_search(
+        table_name,
+        query,
+        filters=filters,
+        embedding_provider=embedding_provider,
+        commercial_safe_only=commercial_safe_only,
+        limit=limit,
+    )
+
+
 class LexicalRetrievalEngine:
     """Lexical + Metadata + Citation-Graph RetrievalEngine."""
 
@@ -370,6 +408,23 @@ class LexicalRetrievalEngine:
         self.duckdb = duckdb
         self.embedder = embedder
         self.reranker = reranker
+        self._executor_lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._executor_lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=6, thread_name_prefix="nyaya-retrieval"
+                )
+            return self._executor
+
+    def close(self) -> None:
+        with self._executor_lock:
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False)
 
     def _resolve_embedding_provider(self) -> Any:
         if not self.settings.hybrid_search:
@@ -447,11 +502,32 @@ class LexicalRetrievalEngine:
                         )
                     )
 
-        # 2. SQLite FTS5
+        # 2-3. Concurrent fan-out: SQLite FTS5 + LanceDB State Acts/Regulators, Core Provisions, CAD Debates
         sqlite_hits: list[StatuteHit] = []
-        if not cad_only:
+        lance_hits: list[StatuteHit] = []
+        core_hybrid_hits: list[StatuteHit] = []
+        hybrid_rrf_doc_ids: set[str] = set()
+        hybrid_provider = self._resolve_embedding_provider()
+
+        use_lance_hybrid = (
+            self.lance is not None
+            and hybrid_provider is not None
+            and hasattr(self.lance, "hybrid_search")
+        )
+        q_vec: list[float] | None = None
+        if (
+            use_lance_hybrid
+            and bool(q.query and q.query.strip())
+            and (not cad_only or (include_cad and hasattr(self.lance, "search_cad_debates")))
+        ):
+            try:
+                q_vec = hybrid_provider.embed_query(q.query.strip())
+            except Exception:
+                q_vec = None
+
+        def _run_sqlite() -> list[StatuteHit]:
             if isinstance(self.backend, SqliteStore):
-                sqlite_hits = self.backend.search_statutes_fts(
+                return self.backend.search_statutes_fts(
                     q.query,
                     act=q.act,
                     jurisdiction=q.jurisdiction,
@@ -463,123 +539,183 @@ class LexicalRetrievalEngine:
                     offset=0,
                     commercial_safe_only=cs_only,
                 )
-            elif isinstance(self.backend, InMemoryCorpusBackend):
-                sqlite_hits = self.backend.search_statutes_simple(
+            if isinstance(self.backend, InMemoryCorpusBackend):
+                return self.backend.search_statutes_simple(
                     q.query,
                     act=q.act,
                     commercial_safe_only=cs_only,
                     limit=max(50, offset + limit),
                 )
+            return []
 
-        # 3. LanceDB State Acts & Regulators (+ Core Provisions, CAD Debates & hybrid RRF)
-        lance_hits: list[StatuteHit] = []
-        core_hybrid_hits: list[StatuteHit] = []
-        hybrid_rrf_doc_ids: set[str] = set()
-        hybrid_provider = self._resolve_embedding_provider()
-        if self.lance is not None:
-            if not cad_only:
-                try:
-                    if hybrid_provider is not None and hasattr(self.lance, "hybrid_search"):
-                        sr_clauses: list[str] = []
-                        if cs_only:
-                            sr_clauses.append("commercial_safe = true")
-                        if q.act:
-                            sr_clauses.append(f"short_name = {_sql_str(q.act.strip())}")
-                        norm_juris = normalize_jurisdiction(q.jurisdiction)
-                        if norm_juris:
-                            sr_clauses.append(f"jurisdiction = {_sql_str(norm_juris)}")
-                        if q.category:
-                            sr_clauses.append(f"category = {_sql_str(q.category.strip())}")
-                        if q.status and q.status != "all":
-                            sr_clauses.append(f"status = {_sql_str(q.status.strip())}")
-                        l_rows = self.lance.hybrid_search(
-                            STATE_ACTS_REGULATORS_TABLE,
-                            q.query,
-                            filters=sr_clauses,
-                            embedding_provider=hybrid_provider,
-                            commercial_safe_only=cs_only,
-                            limit=max(25, offset + limit),
-                        )
-                    else:
-                        l_rows = self.lance.search_state_regulators(
-                            q.query,
-                            act=q.act,
-                            jurisdiction=q.jurisdiction,
-                            category=q.category,
-                            status=q.status,
-                            commercial_safe_only=cs_only,
-                            limit=max(25, offset + limit),
-                        )
-                    for r in l_rows:
-                        hit = _lance_row_to_statute_hit(r)
-                        if r.get("_rrf_score") is not None:
-                            hybrid_rrf_doc_ids.add(hit.doc_id)
-                        lance_hits.append(hit)
-                except StorageUnavailable:
-                    degraded.append("lance_fts")
+        def _run_state_reg() -> tuple[list[dict[str, Any]], bool]:
+            assert self.lance is not None
+            try:
+                if use_lance_hybrid:
+                    sr_clauses: list[str] = []
+                    if cs_only:
+                        sr_clauses.append("commercial_safe = true")
+                    if q.act:
+                        sr_clauses.append(f"short_name = {_sql_str(q.act.strip())}")
+                    norm_juris = normalize_jurisdiction(q.jurisdiction)
+                    if norm_juris:
+                        sr_clauses.append(f"jurisdiction = {_sql_str(norm_juris)}")
+                    if q.category:
+                        sr_clauses.append(f"category = {_sql_str(q.category.strip())}")
+                    if q.status and q.status != "all":
+                        sr_clauses.append(f"status = {_sql_str(q.status.strip())}")
+                    rows = _call_hybrid_search(
+                        self.lance,
+                        STATE_ACTS_REGULATORS_TABLE,
+                        q.query,
+                        filters=sr_clauses,
+                        embedding_provider=hybrid_provider,
+                        query_vector=q_vec,
+                        commercial_safe_only=cs_only,
+                        limit=max(25, offset + limit),
+                    )
+                else:
+                    rows = self.lance.search_state_regulators(
+                        q.query,
+                        act=q.act,
+                        jurisdiction=q.jurisdiction,
+                        category=q.category,
+                        status=q.status,
+                        commercial_safe_only=cs_only,
+                        limit=max(25, offset + limit),
+                    )
+                return rows, False
+            except StorageUnavailable:
+                return [], True
 
-                include_core_provisions = (
-                    hybrid_provider is not None
-                    and hasattr(self.lance, "hybrid_search")
-                    and (not q.category or q.category in ("central_act", "constitution"))
-                    and (not q.jurisdiction or q.jurisdiction.strip().lower() == "central")
+        def _run_core_prov() -> tuple[list[dict[str, Any]], bool]:
+            assert self.lance is not None
+            try:
+                core_clauses: list[str] = []
+                if cs_only:
+                    core_clauses.append("commercial_safe = true")
+                if q.act:
+                    core_clauses.append(f"short_name = {_sql_str(q.act.strip())}")
+                if q.category:
+                    core_clauses.append(f"category = {_sql_str(q.category.strip())}")
+                if q.status and q.status != "all":
+                    core_clauses.append(f"status = {_sql_str(q.status.strip())}")
+                rows = _call_hybrid_search(
+                    self.lance,
+                    CORE_PROVISIONS_TABLE,
+                    q.query,
+                    filters=core_clauses,
+                    embedding_provider=hybrid_provider,
+                    query_vector=q_vec,
+                    commercial_safe_only=cs_only,
+                    limit=max(25, offset + limit),
                 )
-                if include_core_provisions:
-                    try:
-                        core_clauses: list[str] = []
-                        if cs_only:
-                            core_clauses.append("commercial_safe = true")
-                        if q.act:
-                            core_clauses.append(f"short_name = {_sql_str(q.act.strip())}")
-                        if q.category:
-                            core_clauses.append(f"category = {_sql_str(q.category.strip())}")
-                        if q.status and q.status != "all":
-                            core_clauses.append(f"status = {_sql_str(q.status.strip())}")
-                        core_rows = self.lance.hybrid_search(
-                            CORE_PROVISIONS_TABLE,
-                            q.query,
-                            filters=core_clauses,
-                            embedding_provider=hybrid_provider,
-                            commercial_safe_only=cs_only,
-                            limit=max(25, offset + limit),
-                        )
-                        for r in core_rows:
-                            hit = _lance_row_to_statute_hit(r)
-                            if r.get("_rrf_score") is not None:
-                                hybrid_rrf_doc_ids.add(hit.doc_id)
-                            core_hybrid_hits.append(hit)
-                    except StorageUnavailable as exc:
-                        if "could not be opened" not in str(exc):
-                            degraded.append("lance_fts")
+                return rows, False
+            except StorageUnavailable as exc:
+                return [], ("could not be opened" not in str(exc))
 
-            if include_cad and hasattr(self.lance, "search_cad_debates"):
-                cad_query = expand_cad_article_query(q.query)
-                cad_limit = max(25, offset + limit) if cad_only else min(10, max(5, limit))
-                try:
-                    if hybrid_provider is not None and hasattr(self.lance, "hybrid_search"):
-                        cad_clauses = ["commercial_safe = true"] if cs_only else []
-                        cad_rows = self.lance.hybrid_search(
-                            CAD_DEBATES_TABLE,
-                            cad_query,
-                            filters=cad_clauses,
-                            embedding_provider=hybrid_provider,
-                            commercial_safe_only=cs_only,
-                            limit=cad_limit,
-                        )
-                    else:
-                        cad_rows = self.lance.search_cad_debates(
-                            cad_query,
-                            commercial_safe_only=cs_only,
-                            limit=cad_limit,
-                        )
-                    for r in cad_rows:
-                        hit = _cad_row_to_statute_hit(r)
-                        if r.get("_rrf_score") is not None:
-                            hybrid_rrf_doc_ids.add(hit.doc_id)
-                        lance_hits.append(hit)
-                except StorageUnavailable as exc:
-                    if "could not be opened" not in str(exc):
-                        degraded.append("lance_fts")
+        def _run_cad() -> tuple[list[dict[str, Any]], bool]:
+            assert self.lance is not None
+            cad_query = expand_cad_article_query(q.query)
+            cad_limit = max(25, offset + limit) if cad_only else min(10, max(5, limit))
+            cad_q_vec = q_vec if cad_query.strip() == q.query.strip() else None
+            try:
+                if use_lance_hybrid:
+                    cad_clauses = ["commercial_safe = true"] if cs_only else []
+                    rows = _call_hybrid_search(
+                        self.lance,
+                        CAD_DEBATES_TABLE,
+                        cad_query,
+                        filters=cad_clauses,
+                        embedding_provider=hybrid_provider,
+                        query_vector=cad_q_vec,
+                        commercial_safe_only=cs_only,
+                        limit=cad_limit,
+                    )
+                else:
+                    rows = self.lance.search_cad_debates(
+                        cad_query,
+                        commercial_safe_only=cs_only,
+                        limit=cad_limit,
+                    )
+                return rows, False
+            except StorageUnavailable as exc:
+                return [], ("could not be opened" not in str(exc))
+
+        include_sqlite = not cad_only and isinstance(
+            self.backend, (SqliteStore, InMemoryCorpusBackend)
+        )
+        include_state_reg = self.lance is not None and not cad_only
+        include_core_provisions = (
+            self.lance is not None
+            and not cad_only
+            and use_lance_hybrid
+            and (not q.category or q.category in ("central_act", "constitution"))
+            and (not q.jurisdiction or q.jurisdiction.strip().lower() == "central")
+        )
+        include_cad_task = (
+            self.lance is not None
+            and include_cad
+            and hasattr(self.lance, "search_cad_debates")
+        )
+
+        active_tasks: dict[str, Callable[[], Any]] = {}
+        if include_sqlite:
+            active_tasks["sqlite"] = _run_sqlite
+        if include_state_reg:
+            active_tasks["state_reg"] = _run_state_reg
+        if include_core_provisions:
+            active_tasks["core_prov"] = _run_core_prov
+        if include_cad_task:
+            active_tasks["cad"] = _run_cad
+
+        statute_results: dict[str, Any] = {}
+        if len(active_tasks) > 1:
+            executor = self._get_executor()
+            futures: dict[str, Future[Any]] = {
+                name: executor.submit(fn) for name, fn in active_tasks.items()
+            }
+            for name, fut in futures.items():
+                statute_results[name] = fut.result()
+        elif len(active_tasks) == 1:
+            only_name, only_fn = next(iter(active_tasks.items()))
+            statute_results[only_name] = only_fn()
+
+        if "sqlite" in statute_results:
+            sqlite_hits = statute_results["sqlite"]
+
+        if "state_reg" in statute_results:
+            l_rows, deg_sr = statute_results["state_reg"]
+            if deg_sr:
+                degraded.append("lance_fts")
+            else:
+                for r in l_rows:
+                    hit = _lance_row_to_statute_hit(r)
+                    if r.get("_rrf_score") is not None:
+                        hybrid_rrf_doc_ids.add(hit.doc_id)
+                    lance_hits.append(hit)
+
+        if "core_prov" in statute_results:
+            core_rows, deg_core = statute_results["core_prov"]
+            if deg_core:
+                degraded.append("lance_fts")
+            else:
+                for r in core_rows:
+                    hit = _lance_row_to_statute_hit(r)
+                    if r.get("_rrf_score") is not None:
+                        hybrid_rrf_doc_ids.add(hit.doc_id)
+                    core_hybrid_hits.append(hit)
+
+        if "cad" in statute_results:
+            cad_rows, deg_cad = statute_results["cad"]
+            if deg_cad:
+                degraded.append("lance_fts")
+            else:
+                for r in cad_rows:
+                    hit = _cad_row_to_statute_hit(r)
+                    if r.get("_rrf_score") is not None:
+                        hybrid_rrf_doc_ids.add(hit.doc_id)
+                    lance_hits.append(hit)
 
         # Stopword-aware multi-token word-boundary overlap guard to suppress LanceDB OR-noise
         # (preserve dense-vector RRF semantic matches so concept-only queries survive)
@@ -770,10 +906,45 @@ class LexicalRetrievalEngine:
             for m in metas:
                 exact_cards.append(SqliteStore._meta_to_card(m, matched_via="direct"))
 
-        # 2. SQLite judgment metadata FTS
+        # 2-4. Concurrent fan-out: SQLite FTS5, LanceDB (SC, HC, Tribunal, SC equiv, HC equiv), DuckDB
         sqlite_cards: list[JudgmentCard] = []
-        if isinstance(self.backend, SqliteStore) and tier in ("all", "supreme_court", "high_court", "tribunal"):
-            sqlite_cards = self.backend.search_judgments_fts(
+        lance_direct: list[JudgmentCard] = []
+        lance_equiv: list[JudgmentCard] = []
+        hybrid_rrf_case_ids: set[str] = set()
+        hybrid_provider = self._resolve_embedding_provider()
+
+        has_lance_query = self.lance is not None and bool(
+            q.query or analyzed.exact_statute_refs or analyzed.equivalent_statute_refs
+        )
+        base_q = (q.query or "").strip() if has_lance_query else ""
+        if has_lance_query and not base_q and analyzed.exact_statute_refs:
+            base_q = " ".join(f"{a} {r}" for a, r in analyzed.exact_statute_refs)
+
+        c_code: str | None = None
+        if isinstance(q.court, str):
+            variants = court_code_variants(q.court)
+            c_code = next((v for v in variants if "_" in v), None)
+
+        use_hybrid = bool(
+            self.lance is not None
+            and hybrid_provider is not None
+            and hasattr(self.lance, "hybrid_search")
+        )
+        q_vec: list[float] | None = None
+        if (
+            has_lance_query
+            and use_hybrid
+            and base_q
+            and tier in ("all", "supreme_court", "high_court", "tribunal")
+        ):
+            try:
+                q_vec = hybrid_provider.embed_query(base_q)
+            except Exception:
+                q_vec = None
+
+        def _run_sqlite_j() -> list[JudgmentCard]:
+            assert isinstance(self.backend, SqliteStore)
+            return self.backend.search_judgments_fts(
                 q.query,
                 court=q.court if isinstance(q.court, (str, list)) else None,
                 tier=tier,
@@ -789,171 +960,269 @@ class LexicalRetrievalEngine:
                 commercial_safe_only=cs_only,
             )
 
-        # 3. LanceDB SC, HC & Tribunal full-text BM25 (+ optional hybrid RRF & pari-materia expansion)
-        lance_direct: list[JudgmentCard] = []
-        lance_equiv: list[JudgmentCard] = []
-        hybrid_rrf_case_ids: set[str] = set()
-        hybrid_provider = self._resolve_embedding_provider()
-        if self.lance is not None and (q.query or analyzed.exact_statute_refs or analyzed.equivalent_statute_refs):
-            base_q = (q.query or "").strip()
-            if not base_q and analyzed.exact_statute_refs:
-                base_q = " ".join(f"{a} {r}" for a, r in analyzed.exact_statute_refs)
+        def _run_sc() -> tuple[list[dict[str, Any]], bool]:
+            assert self.lance is not None
             try:
-                c_code: str | None = None
-                if isinstance(q.court, str):
-                    # Pick Dattam numeric code if known
-                    variants = court_code_variants(q.court)
-                    c_code = next((v for v in variants if "_" in v), None)
-
-                use_hybrid = hybrid_provider is not None and hasattr(self.lance, "hybrid_search")
-
-                if base_q and tier in ("all", "supreme_court"):
-                    if use_hybrid:
-                        sc_clauses: list[str] = []
-                        if cs_only:
-                            sc_clauses.append("commercial_safe = true")
-                        if year_from is not None:
-                            sc_clauses.append(f"year >= {int(year_from)}")
-                        if year_to is not None:
-                            sc_clauses.append(f"year <= {int(year_to)}")
-                        if q.author_judge:
-                            sc_clauses.append(f"author_judge = {_sql_str(q.author_judge.strip())}")
-                        if q.min_bench_strength is not None:
-                            sc_clauses.append(f"bench_strength >= {int(q.min_bench_strength)}")
-                        sc_rows = self.lance.hybrid_search(
-                            SC_CHUNKS_TABLE,
-                            base_q,
-                            filters=sc_clauses,
-                            embedding_provider=hybrid_provider,
-                            commercial_safe_only=cs_only,
-                            limit=30,
-                        )
-                    else:
-                        sc_rows = self.lance.search_sc(
-                            base_q,
-                            year_from=year_from,
-                            year_to=year_to,
-                            author_judge=q.author_judge,
-                            min_bench_strength=q.min_bench_strength,
-                            commercial_safe_only=cs_only,
-                            limit=30,
-                        )
-                    for r in sc_rows:
-                        if r.get("_rrf_score") is not None:
-                            hybrid_rrf_case_ids.add(str(r["case_id"]))
-                        lance_direct.append(_lance_row_to_judgment_card(r, tier="supreme_court", matched_via="direct"))
-                if base_q and tier in ("all", "high_court"):
-                    hc_limit = 150 if (tier == "high_court" and q.court is None) else 30
-                    if use_hybrid:
-                        hc_clauses: list[str] = []
-                        if cs_only:
-                            hc_clauses.append("commercial_safe = true")
-                        if c_code:
-                            hc_clauses.append(f"court_code = {_sql_str(c_code.strip())}")
-                        if q.bench:
-                            hc_clauses.append(f"bench = {_sql_str(q.bench.strip())}")
-                        if year_from is not None:
-                            hc_clauses.append(f"year >= {int(year_from)}")
-                        if year_to is not None:
-                            hc_clauses.append(f"year <= {int(year_to)}")
-                        if q.min_bench_strength is not None:
-                            hc_clauses.append(f"bench_strength >= {int(q.min_bench_strength)}")
-                        if q.disposal_nature:
-                            hc_clauses.append(f"disposal_nature = {_sql_str(q.disposal_nature.strip())}")
-                        hc_rows = self.lance.hybrid_search(
-                            HC_HOT_CHUNKS_TABLE,
-                            base_q,
-                            filters=hc_clauses,
-                            embedding_provider=hybrid_provider,
-                            commercial_safe_only=cs_only,
-                            limit=hc_limit,
-                        )
-                    else:
-                        hc_rows = self.lance.search_hc(
-                            base_q,
-                            court_code=c_code,
-                            bench=q.bench,
-                            year_from=year_from,
-                            year_to=year_to,
-                            min_bench_strength=q.min_bench_strength,
-                            disposal_nature=q.disposal_nature,
-                            commercial_safe_only=cs_only,
-                            limit=hc_limit,
-                        )
-                    for r in hc_rows:
-                        if r.get("_rrf_score") is not None:
-                            hybrid_rrf_case_ids.add(str(r["case_id"]))
-                        lance_direct.append(_lance_row_to_judgment_card(r, tier="high_court", matched_via="direct"))
-
-                if base_q and tier in ("all", "tribunal") and hasattr(self.lance, "search_tribunals"):
-                    trib_court = str(q.court).strip() if isinstance(q.court, str) and q.court.strip() else None
-                    try:
-                        if use_hybrid:
-                            trib_clauses: list[str] = []
-                            if cs_only:
-                                trib_clauses.append("commercial_safe = true")
-                            if trib_court:
-                                trib_clauses.append(f"court_code = {_sql_str(trib_court)}")
-                            if year_from is not None:
-                                trib_clauses.append(f"year >= {int(year_from)}")
-                            if year_to is not None:
-                                trib_clauses.append(f"year <= {int(year_to)}")
-                            if q.disposal_nature:
-                                trib_clauses.append(f"disposal_nature = {_sql_str(q.disposal_nature.strip())}")
-                            trib_rows = self.lance.hybrid_search(
-                                TRIBUNAL_CHUNKS_TABLE,
-                                base_q,
-                                filters=trib_clauses,
-                                embedding_provider=hybrid_provider,
-                                commercial_safe_only=cs_only,
-                                limit=25,
-                            )
-                        else:
-                            trib_rows = self.lance.search_tribunals(
-                                base_q,
-                                court_code=trib_court,
-                                year_from=year_from,
-                                year_to=year_to,
-                                disposal_nature=q.disposal_nature,
-                                commercial_safe_only=cs_only,
-                                limit=25,
-                            )
-                        for r in trib_rows:
-                            if r.get("_rrf_score") is not None:
-                                hybrid_rrf_case_ids.add(str(r["case_id"]))
-                            lance_direct.append(_lance_row_to_judgment_card(r, tier="tribunal", matched_via="direct"))
-                    except StorageUnavailable as exc:
-                        if "could not be opened" not in str(exc):
-                            raise
-
-                if analyzed.equivalent_statute_refs:
-                    eq_q = " ".join(f"{base_q} {a} {r}".strip() for a, r in analyzed.equivalent_statute_refs)
-                    if tier in ("all", "supreme_court"):
-                        for r in self.lance.search_sc(
-                            eq_q,
-                            year_from=year_from,
-                            year_to=year_to,
-                            commercial_safe_only=cs_only,
-                            limit=10,
-                        ):
-                            lance_equiv.append(
-                                _lance_row_to_judgment_card(r, tier="supreme_court", matched_via="pari_materia_equivalent")
-                            )
-                    if tier in ("all", "high_court"):
-                        eq_hc_limit = 30 if (tier == "high_court" and q.court is None) else 10
-                        for r in self.lance.search_hc(
-                            eq_q,
-                            court_code=c_code,
-                            year_from=year_from,
-                            year_to=year_to,
-                            commercial_safe_only=cs_only,
-                            limit=eq_hc_limit,
-                        ):
-                            lance_equiv.append(
-                                _lance_row_to_judgment_card(r, tier="high_court", matched_via="pari_materia_equivalent")
-                            )
+                if use_hybrid:
+                    sc_clauses: list[str] = []
+                    if cs_only:
+                        sc_clauses.append("commercial_safe = true")
+                    if year_from is not None:
+                        sc_clauses.append(f"year >= {int(year_from)}")
+                    if year_to is not None:
+                        sc_clauses.append(f"year <= {int(year_to)}")
+                    if q.author_judge:
+                        sc_clauses.append(f"author_judge = {_sql_str(q.author_judge.strip())}")
+                    if q.min_bench_strength is not None:
+                        sc_clauses.append(f"bench_strength >= {int(q.min_bench_strength)}")
+                    rows = _call_hybrid_search(
+                        self.lance,
+                        SC_CHUNKS_TABLE,
+                        base_q,
+                        filters=sc_clauses,
+                        embedding_provider=hybrid_provider,
+                        query_vector=q_vec,
+                        commercial_safe_only=cs_only,
+                        limit=30,
+                    )
+                else:
+                    rows = self.lance.search_sc(
+                        base_q,
+                        year_from=year_from,
+                        year_to=year_to,
+                        author_judge=q.author_judge,
+                        min_bench_strength=q.min_bench_strength,
+                        commercial_safe_only=cs_only,
+                        limit=30,
+                    )
+                return rows, False
             except StorageUnavailable:
-                degraded.append("lance_fts")
+                return [], True
+
+        def _run_hc() -> tuple[list[dict[str, Any]], bool]:
+            assert self.lance is not None
+            hc_limit = 150 if (tier == "high_court" and q.court is None) else 30
+            try:
+                if use_hybrid:
+                    hc_clauses: list[str] = []
+                    if cs_only:
+                        hc_clauses.append("commercial_safe = true")
+                    if c_code:
+                        hc_clauses.append(f"court_code = {_sql_str(c_code.strip())}")
+                    if q.bench:
+                        hc_clauses.append(f"bench = {_sql_str(q.bench.strip())}")
+                    if year_from is not None:
+                        hc_clauses.append(f"year >= {int(year_from)}")
+                    if year_to is not None:
+                        hc_clauses.append(f"year <= {int(year_to)}")
+                    if q.min_bench_strength is not None:
+                        hc_clauses.append(f"bench_strength >= {int(q.min_bench_strength)}")
+                    if q.disposal_nature:
+                        hc_clauses.append(f"disposal_nature = {_sql_str(q.disposal_nature.strip())}")
+                    rows = _call_hybrid_search(
+                        self.lance,
+                        HC_HOT_CHUNKS_TABLE,
+                        base_q,
+                        filters=hc_clauses,
+                        embedding_provider=hybrid_provider,
+                        query_vector=q_vec,
+                        commercial_safe_only=cs_only,
+                        limit=hc_limit,
+                    )
+                else:
+                    rows = self.lance.search_hc(
+                        base_q,
+                        court_code=c_code,
+                        bench=q.bench,
+                        year_from=year_from,
+                        year_to=year_to,
+                        min_bench_strength=q.min_bench_strength,
+                        disposal_nature=q.disposal_nature,
+                        commercial_safe_only=cs_only,
+                        limit=hc_limit,
+                    )
+                return rows, False
+            except StorageUnavailable:
+                return [], True
+
+        trib_court = str(q.court).strip() if isinstance(q.court, str) and q.court.strip() else None
+
+        def _run_tribunal() -> tuple[list[dict[str, Any]], bool]:
+            assert self.lance is not None
+            try:
+                if use_hybrid:
+                    trib_clauses: list[str] = []
+                    if cs_only:
+                        trib_clauses.append("commercial_safe = true")
+                    if trib_court:
+                        trib_clauses.append(f"court_code = {_sql_str(trib_court)}")
+                    if year_from is not None:
+                        trib_clauses.append(f"year >= {int(year_from)}")
+                    if year_to is not None:
+                        trib_clauses.append(f"year <= {int(year_to)}")
+                    if q.disposal_nature:
+                        trib_clauses.append(f"disposal_nature = {_sql_str(q.disposal_nature.strip())}")
+                    rows = _call_hybrid_search(
+                        self.lance,
+                        TRIBUNAL_CHUNKS_TABLE,
+                        base_q,
+                        filters=trib_clauses,
+                        embedding_provider=hybrid_provider,
+                        query_vector=q_vec,
+                        commercial_safe_only=cs_only,
+                        limit=25,
+                    )
+                else:
+                    rows = self.lance.search_tribunals(
+                        base_q,
+                        court_code=trib_court,
+                        year_from=year_from,
+                        year_to=year_to,
+                        disposal_nature=q.disposal_nature,
+                        commercial_safe_only=cs_only,
+                        limit=25,
+                    )
+                return rows, False
+            except StorageUnavailable as exc:
+                return [], ("could not be opened" not in str(exc))
+
+        eq_q = (
+            " ".join(f"{base_q} {a} {r}".strip() for a, r in analyzed.equivalent_statute_refs)
+            if analyzed.equivalent_statute_refs
+            else ""
+        )
+
+        def _run_sc_equiv() -> tuple[list[dict[str, Any]], bool]:
+            assert self.lance is not None
+            try:
+                rows = self.lance.search_sc(
+                    eq_q,
+                    year_from=year_from,
+                    year_to=year_to,
+                    commercial_safe_only=cs_only,
+                    limit=10,
+                )
+                return rows, False
+            except StorageUnavailable:
+                return [], True
+
+        def _run_hc_equiv() -> tuple[list[dict[str, Any]], bool]:
+            assert self.lance is not None
+            eq_hc_limit = 30 if (tier == "high_court" and q.court is None) else 10
+            try:
+                rows = self.lance.search_hc(
+                    eq_q,
+                    court_code=c_code,
+                    year_from=year_from,
+                    year_to=year_to,
+                    commercial_safe_only=cs_only,
+                    limit=eq_hc_limit,
+                )
+                return rows, False
+            except StorageUnavailable:
+                return [], True
+
+        def _run_duckdb() -> tuple[list[dict[str, Any]], Exception | None]:
+            assert self.duckdb is not None
+            try:
+                d_rows, _ = self.duckdb.search_judgments(
+                    tier=tier,
+                    query=q.query,
+                    court=q.court,
+                    state=q.court if (tier == "district_court" and isinstance(q.court, str)) else None,
+                    bench=q.bench,
+                    judge=q.judge or q.author_judge,
+                    party=q.party,
+                    act=q.act,
+                    disposal_nature=q.disposal_nature,
+                    case_type=q.case_type,
+                    year_from=year_from,
+                    year_to=year_to,
+                    limit=25,
+                    commercial_safe_only=cs_only,
+                )
+                return d_rows, None
+            except (QueryTooBroad, StorageUnavailable) as exc:
+                return [], exc
+
+        j_tasks: dict[str, Callable[[], Any]] = {}
+        if isinstance(self.backend, SqliteStore) and tier in (
+            "all",
+            "supreme_court",
+            "high_court",
+            "tribunal",
+        ):
+            j_tasks["sqlite"] = _run_sqlite_j
+        if has_lance_query and base_q and tier in ("all", "supreme_court"):
+            j_tasks["sc"] = _run_sc
+        if has_lance_query and base_q and tier in ("all", "high_court"):
+            j_tasks["hc"] = _run_hc
+        if (
+            has_lance_query
+            and base_q
+            and tier in ("all", "tribunal")
+            and hasattr(self.lance, "search_tribunals")
+        ):
+            j_tasks["tribunal"] = _run_tribunal
+        if has_lance_query and analyzed.equivalent_statute_refs and tier in ("all", "supreme_court"):
+            j_tasks["sc_equiv"] = _run_sc_equiv
+        if has_lance_query and analyzed.equivalent_statute_refs and tier in ("all", "high_court"):
+            j_tasks["hc_equiv"] = _run_hc_equiv
+        if self.duckdb is not None and tier in ("high_court", "district_court", "tribunal"):
+            j_tasks["duckdb"] = _run_duckdb
+
+        j_results: dict[str, Any] = {}
+        if len(j_tasks) > 1:
+            executor = self._get_executor()
+            j_futures: dict[str, Future[Any]] = {
+                name: executor.submit(fn) for name, fn in j_tasks.items()
+            }
+            for name, fut in j_futures.items():
+                j_results[name] = fut.result()
+        elif len(j_tasks) == 1:
+            only_name, only_fn = next(iter(j_tasks.items()))
+            j_results[only_name] = only_fn()
+
+        if "sqlite" in j_results:
+            sqlite_cards = j_results["sqlite"]
+
+        lance_degraded = False
+        for key, card_tier in (
+            ("sc", "supreme_court"),
+            ("hc", "high_court"),
+            ("tribunal", "tribunal"),
+        ):
+            if key not in j_results:
+                continue
+            rows, deg = j_results[key]
+            if deg:
+                lance_degraded = True
+            else:
+                for r in rows:
+                    if r.get("_rrf_score") is not None:
+                        hybrid_rrf_case_ids.add(str(r["case_id"]))
+                    lance_direct.append(
+                        _lance_row_to_judgment_card(r, tier=card_tier, matched_via="direct")  # type: ignore[arg-type]
+                    )
+
+        for key, card_tier in (("sc_equiv", "supreme_court"), ("hc_equiv", "high_court")):
+            if key not in j_results:
+                continue
+            rows, deg = j_results[key]
+            if deg:
+                lance_degraded = True
+            else:
+                for r in rows:
+                    lance_equiv.append(
+                        _lance_row_to_judgment_card(
+                            r,
+                            tier=card_tier,  # type: ignore[arg-type]
+                            matched_via="pari_materia_equivalent",
+                        )
+                    )
+
+        if lance_degraded:
+            degraded.append("lance_fts")
 
         # Multi-token word-boundary precision guard for LanceDB direct judgment hits
         # (preserve dense-vector RRF semantic matches so concept-only queries survive)
@@ -1009,26 +1278,15 @@ class LexicalRetrievalEngine:
             lance_equiv = [c for c in lance_equiv if _has_anticipatory_bail_signal(c)]
             sqlite_cards = [c for c in sqlite_cards if _has_anticipatory_bail_signal(c)]
 
-        # 4. DuckDB Parquet metadata search when targeting specific tiers or metadata filters
+        # 4. Collect DuckDB Parquet metadata search result (executed concurrently above)
         duck_cards: list[JudgmentCard] = []
-        if self.duckdb is not None and tier in ("high_court", "district_court", "tribunal"):
-            try:
-                d_rows, _ = self.duckdb.search_judgments(
-                    tier=tier,
-                    query=q.query,
-                    court=q.court,
-                    state=q.court if (tier == "district_court" and isinstance(q.court, str)) else None,
-                    bench=q.bench,
-                    judge=q.judge or q.author_judge,
-                    party=q.party,
-                    act=q.act,
-                    disposal_nature=q.disposal_nature,
-                    case_type=q.case_type,
-                    year_from=year_from,
-                    year_to=year_to,
-                    limit=25,
-                    commercial_safe_only=cs_only,
-                )
+        if "duckdb" in j_results:
+            d_rows, duck_exc = j_results["duckdb"]
+            if duck_exc is not None:
+                logger.warning("DuckDB search_judgments fallback triggered: %s", duck_exc)
+                if not (sqlite_cards or lance_direct or lance_equiv or exact_cards):
+                    raise duck_exc
+            else:
                 for dr in d_rows:
                     d_raw = str(dr.get("decision_date") or "")[:10]
                     try:
@@ -1071,24 +1329,45 @@ class LexicalRetrievalEngine:
                             ),
                         )
                     )
-            except (QueryTooBroad, StorageUnavailable) as exc:
-                logger.warning("DuckDB search_judgments fallback triggered: %s", exc)
-                if not (sqlite_cards or lance_direct or lance_equiv or exact_cards):
-                    raise
 
-        # 5. Enrich metadata across sources, deduplicate by canonical judgment identity,
+        # 5. Enrich metadata across sources (batched when supported), deduplicate by canonical judgment identity,
         # weighted RRF (k=60), authority ranking, and exact-citation top-3 floor
         meta_sources = exact_cards + sqlite_cards
         known_meta_ids = {c.case_id for c in meta_sources}
+        missing_meta_ids: list[str] = []
         for c in (*lance_direct, *lance_equiv, *duck_cards):
             if c.case_id and c.case_id not in known_meta_ids and c.cited_by_count is None:
                 known_meta_ids.add(c.case_id)
+                missing_meta_ids.append(c.case_id)
+
+        if missing_meta_ids:
+            batch_fn = getattr(self.backend, "resolve_judgment_ids_batch", None)
+            if callable(batch_fn):
                 try:
-                    resolved = self.backend.resolve_judgment_id(c.case_id, commercial_safe_only=cs_only)
-                    for m in resolved:
-                        meta_sources.append(SqliteStore._meta_to_card(m, matched_via="metadata"))
+                    resolved_map = batch_fn(missing_meta_ids, commercial_safe_only=cs_only)
+                    for cid in missing_meta_ids:
+                        m = resolved_map.get(cid)
+                        if m is not None:
+                            for item in (m if isinstance(m, list) else [m]):
+                                meta_sources.append(
+                                    SqliteStore._meta_to_card(item, matched_via="metadata")
+                                )
                 except Exception as exc:
-                    logger.debug("resolve_judgment_id enrichment skipped for %s: %s", c.case_id, exc)
+                    logger.debug("resolve_judgment_ids_batch enrichment skipped: %s", exc)
+            else:
+                for cid in missing_meta_ids:
+                    try:
+                        resolved = self.backend.resolve_judgment_id(
+                            cid, commercial_safe_only=cs_only
+                        )
+                        for m in resolved:
+                            meta_sources.append(
+                                SqliteStore._meta_to_card(m, matched_via="metadata")
+                            )
+                    except Exception as exc:
+                        logger.debug(
+                            "resolve_judgment_id enrichment skipped for %s: %s", cid, exc
+                        )
         exact_cards = _dedup_cards(exact_cards)
         sqlite_cards = _dedup_cards(sqlite_cards)
         lance_direct = _dedup_cards(_enrich_cards_from_meta(lance_direct, meta_sources))

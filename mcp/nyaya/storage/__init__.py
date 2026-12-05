@@ -356,6 +356,13 @@ def get_backend() -> CorpusBackend:
 def set_backend(backend: CorpusBackend | None) -> None:
     global _backend, _retrieval
     with _lock:
+        if _retrieval is not None:
+            close_fn = getattr(_retrieval, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         if _backend is not None and _backend is not backend:
             try:
                 _backend.close()
@@ -391,6 +398,13 @@ def get_retrieval() -> RetrievalEngine:
 def set_retrieval(engine: RetrievalEngine | None) -> None:
     global _retrieval
     with _lock:
+        if _retrieval is not None and _retrieval is not engine:
+            close_fn = getattr(_retrieval, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         _retrieval = engine
 
 
@@ -431,12 +445,14 @@ def set_analytics(analytics: AnalyticsEngine | None) -> None:
 def close_all() -> None:
     global _backend, _retrieval, _pdf_fetcher, _analytics, _lance, _duckdb, _cold_settings
     with _lock:
-        for obj in (_backend, _lance, _duckdb, _analytics):
+        for obj in (_retrieval, _backend, _lance, _duckdb, _analytics):
             if obj is not None:
-                try:
-                    obj.close()
-                except Exception:
-                    pass
+                close_fn = getattr(obj, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
         _backend = None
         _retrieval = None
         _analytics = None
