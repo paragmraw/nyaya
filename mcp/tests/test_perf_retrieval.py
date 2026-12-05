@@ -691,3 +691,24 @@ def test_search_judgments_parallel_fanout_duckdb_and_batch_enrichment(
     finally:
         eng_fallback.close()
         sqlite.close()
+
+
+def test_storage_close_all_and_set_backend_close_retrieval(tmp_path: Path) -> None:
+    from nyaya import storage
+
+    paths = build_mini_corpus(tmp_path / "storage_close")
+    sqlite = SqliteStore(paths["sqlite"])
+    settings = _make_settings(paths["root"], hybrid_search=False)
+    engine = LexicalRetrievalEngine(settings, sqlite)
+    closed_calls: list[str] = []
+    orig_close = engine.close
+
+    def _spy_close() -> None:
+        closed_calls.append("closed")
+        orig_close()
+
+    engine.close = _spy_close  # type: ignore[method-assign]
+    storage.set_backend(sqlite)
+    storage.set_retrieval(engine)
+    storage.close_all()
+    assert closed_calls == ["closed"]

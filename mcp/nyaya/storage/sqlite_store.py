@@ -496,8 +496,14 @@ class SqliteStore:
                 degraded_capabilities=["sqlite_core"],
             ) from exc
         with self._lock:
+            if self._closed:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise StorageUnavailable("SqliteStore is closed", degraded_capabilities=["sqlite_core"])
             self._conns.add(conn)
-        self._local.conn = conn
+            self._local.conn = conn
         return conn
 
     def close(self) -> None:
@@ -1449,8 +1455,13 @@ class SqliteStore:
                 filtered.append(self._row_to_judgment_meta(r))
             return filtered
 
-        # 2. Case name / title substring lookup (when >= 4 chars, and never for parsed or structured prefixes)
-        if parsed is not None or ident.lower().startswith(("hc:", "trib:", "reg:")) or len(ident) < 4:
+        # 2. Case name / title substring lookup (when >= 4 chars, and never for formal judicial citations or structured prefixes)
+        judicial_kinds = {"cnr", "sc_neutral", "hc_neutral", "air", "scc", "scr"}
+        if (
+            (parsed is not None and parsed.kind in judicial_kinds)
+            or ident.lower().startswith(("hc:", "trib:", "reg:"))
+            or len(ident) < 4
+        ):
             return []
         where = ["lower(jm.title) LIKE ?"]
         params: list[Any] = [f"%{ident.lower()}%"]

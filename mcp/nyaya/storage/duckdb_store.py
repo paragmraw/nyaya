@@ -611,6 +611,8 @@ class DuckDBStore:
             require_httpfs=require_httpfs,
         )
         total = int(cnt_rows[0][0]) if cnt_rows else 0
+        if total <= 0:
+            return [], 0
 
         order_parts: list[str] = []
         if "year" in cols_set:
@@ -626,36 +628,57 @@ class DuckDBStore:
             and "court_code" in cols_set
         )
         should_interleave = False
+        cols: list[str] = []
+        rows: list[tuple[Any, ...]] = []
         if use_hc_diversity and len(partitions) > 1:
-            n_parts = min(len(partitions), max(limit, 12))
-            div_parts = partitions[:n_parts]
-            per_part = max(2, math.ceil((limit + offset) / max(1, n_parts)) + 1)
-            branches = [
-                f"(SELECT * FROM read_parquet([{_sql_literal(p)}], union_by_name=true) "
-                f"WHERE {where_sql}{order_sql} LIMIT {per_part})"
-                for p in div_parts
-            ]
-            select_sql = " UNION ALL BY NAME ".join(branches)
-            exec_params = params * len(div_parts)
-            exec_httpfs = any(p.startswith(("s3://", "http://", "https://")) for p in div_parts)
+            per_part = min(
+                limit + offset,
+                max(4, math.ceil((limit + offset) * 2 / max(1, len(partitions))) + 3),
+            )
+            chunk_size = 8
+            for i in range(0, len(partitions), chunk_size):
+                chunk = partitions[i : i + chunk_size]
+                branches = [
+                    f"(SELECT * FROM read_parquet([{_sql_literal(p)}], union_by_name=true) "
+                    f"WHERE {where_sql}{order_sql} LIMIT {per_part})"
+                    for p in chunk
+                ]
+                chunk_sql = " UNION ALL BY NAME ".join(branches)
+                chunk_httpfs = any(
+                    p.startswith(("s3://", "http://", "https://")) for p in chunk
+                )
+                c_cols, c_rows = self._execute_with_timeout(
+                    chunk_sql,
+                    params * len(chunk),
+                    require_httpfs=chunk_httpfs,
+                )
+                if c_cols:
+                    cols = c_cols
+                rows.extend(c_rows)
+            if len(rows) < min(limit + offset, total):
+                cols, rows = self._execute_with_timeout(
+                    f"SELECT * FROM read_parquet([{pq_list}], union_by_name=true) "
+                    f"WHERE {where_sql}{order_sql} LIMIT ? OFFSET ?",
+                    [*params, limit + offset, 0],
+                    require_httpfs=require_httpfs,
+                )
             should_interleave = True
         else:
             select_sql = (
                 f"SELECT * FROM read_parquet([{pq_list}], union_by_name=true) "
                 f"WHERE {where_sql}{order_sql} LIMIT ? OFFSET ?"
             )
-            if use_hc_diversity and 0 < total <= 2000:
-                exec_params = [*params, total, 0]
+            if use_hc_diversity:
+                fetch_cap = min(total, max(limit + offset, 100))
+                exec_params = [*params, fetch_cap, 0]
                 should_interleave = True
             else:
                 exec_params = [*params, limit, offset]
-            exec_httpfs = require_httpfs
-
-        cols, rows = self._execute_with_timeout(
-            select_sql,
-            exec_params,
-            require_httpfs=exec_httpfs,
-        )
+            cols, rows = self._execute_with_timeout(
+                select_sql,
+                exec_params,
+                require_httpfs=require_httpfs,
+            )
         results = [_enrich_court_name(dict(zip(cols, r))) for r in rows]
         if should_interleave:
             results = _interleave_by_court(results)[offset : offset + limit]
@@ -1026,12 +1049,16 @@ class DuckDBStore:
                     return [_enrich_court_name(dict(zip(s_cols, r))) for r in s_rows]
 
                 if buckets[0].key != "Unknown" and target_col in cols_set:
-                    sample_rows_dicts = _query_samples(
-                        partitions[:3],
-                        f" AND coalesce(cast({effective_col_expr} AS VARCHAR), 'Unknown') = ?",
-                        [buckets[0].key],
-                    )
-                if not sample_rows_dicts:
+                    for i in range(0, len(partitions), 8):
+                        batch_rows = _query_samples(
+                            partitions[i : i + 8],
+                            f" AND coalesce(cast({effective_col_expr} AS VARCHAR), 'Unknown') = ?",
+                            [buckets[0].key],
+                        )
+                        sample_rows_dicts.extend(batch_rows)
+                        if len(sample_rows_dicts) >= sample_limit:
+                            break
+                else:
                     sample_rows_dicts = _query_samples(partitions[:2], "", [])
 
             ds_meta = self.manifest.datasets[ds_name]

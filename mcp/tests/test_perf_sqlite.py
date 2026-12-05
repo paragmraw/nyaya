@@ -450,3 +450,61 @@ def test_resolve_judgment_across_tiers_short_circuits_sc_citations(corpus_paths:
         assert len(duck_calls) == 1
     finally:
         storage.close_all()
+
+
+def test_resolve_judgment_id_title_with_embedded_statute_citation(tmp_path: Path) -> None:
+    db_path = tmp_path / "title_statute.sqlite"
+    con = sqlite3.connect(db_path)
+    try:
+        con.executescript(MINI_SQLITE_DDL)
+        con.execute(
+            "INSERT INTO sources VALUES ('s1','Src','https://example.invalid','CC-BY-4.0',1,'cleared','v1','2026-01-01',?,'1',NULL)",
+            ("a" * 64,),
+        )
+        con.execute(
+            "INSERT INTO judgments_meta (case_id,tier,court_code,court_name,title,source_url,text_sha256,source_id,commercial_safe) "
+            "VALUES ('sc:1993:art143','sc','SCI','Supreme Court of India','In re Article 143 Reference','https://example.invalid',?,'s1',1)",
+            ("b" * 64,),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    store = SqliteStore(db_path)
+    try:
+        metas = store.resolve_judgment_id("In re Article 143")
+        assert len(metas) == 1
+        assert metas[0].case_id == "sc:1993:art143"
+    finally:
+        store.close()
+
+
+async def test_verify_citations_cache_hit_updates_parsed_dict(
+    corpus_paths: dict[str, Path],
+) -> None:
+    store = SqliteStore(corpus_paths["sqlite"])
+    storage.set_backend(store)
+    try:
+        resp = await vc_mod.verify_citations(
+            text="Under IPC s. 302 and IPC s. 302(1), murder is punishable.",
+            compact=False,
+        )
+        assert len(resp.findings) == 2
+        assert resp.findings[0].parsed is not None
+        assert resp.findings[1].parsed is not None
+        assert resp.findings[0].parsed["raw_text"] != resp.findings[1].parsed["raw_text"]
+        assert resp.findings[0].parsed["span"] != resp.findings[1].parsed["span"]
+        assert resp.findings[0].parsed["sub_ref"] is None
+        assert resp.findings[1].parsed["sub_ref"] == "(1)"
+    finally:
+        storage.close_all()
+
+
+def test_sqlite_store_closed_guard_prevents_conn_leak(corpus_paths: dict[str, Path]) -> None:
+    from nyaya.exceptions import StorageUnavailable
+
+    store = SqliteStore(corpus_paths["sqlite"])
+    store.close()
+    with pytest.raises(StorageUnavailable):
+        store._conn()
+    assert store._conns == set()

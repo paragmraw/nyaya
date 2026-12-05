@@ -309,7 +309,13 @@ def _run_verify_citations(
         cache_key = (p.kind, (p.act_or_court or "").lower(), p.base_ref.lower())
         cached = audit_cache.get(cache_key)
         if cached is not None:
-            return cached.model_copy(update={"raw_citation": p.raw_text, "span": p.span})
+            return cached.model_copy(
+                update={
+                    "raw_citation": p.raw_text,
+                    "span": p.span,
+                    "parsed": None if compact else p.model_dump(mode="json"),
+                }
+            )
         finding = _audit_parsed_citation(
             p,
             backend=backend,

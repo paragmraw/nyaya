@@ -233,8 +233,10 @@ async def test_fetch_and_read_overview_cache_isolation_and_reuse(tmp_path: Path)
         res_ov = await fetcher.fetch_and_read(meta, mode="overview")
         assert http_calls == 1
         assert res_ov.total_pages == 90
+        assert res_ov.total_paragraphs is None
         assert res_ov.has_more is True
         assert res_ov.extraction_quality == "verified"
+        assert any(ex.para_num is None for ex in res_ov.excerpts)
         assert fetcher.cache.get(ov_key) is not None
         assert fetcher.cache.get(full_key) is None
 
@@ -397,3 +399,100 @@ async def test_get_judgments_batch_bounded_concurrency_and_exact_ordering(
     assert resp.errors[0]["code"] == "invalid_filter"
     assert resp.errors[1]["code"] == "pdf_fetch_error"
     assert resp.errors[2]["code"] == "pdf_fetch_error"
+
+
+async def test_fetch_and_read_singleflight_dedup_concurrent_downloads(tmp_path: Path) -> None:
+    pages_12 = [
+        f"{i}. Concurrent singleflight paragraph on page {i} with enough characters."
+        for i in range(1, 13)
+    ]
+    pdf_12 = make_minimal_pdf(pages_12)
+    http_calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, content=pdf_12)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+    fetcher = DirectS3PdfFetcher(cache_dir=tmp_path / "sf_cache", client=client)
+    meta = _meta(case_id="sc:2024:sf_case", key="data/pdf/year=2024/english/sf_case.pdf")
+    try:
+        res_list = await asyncio.gather(
+            *(fetcher.fetch_and_read(meta, mode="search_within", query="singleflight") for _ in range(4))
+        )
+        assert len(res_list) == 4
+        assert http_calls == 1
+        assert all(r.total_pages == 12 for r in res_list)
+    finally:
+        await fetcher.aclose()
+
+
+async def test_fetch_and_read_overview_ocr_truncated_does_not_poison_full_cache(
+    tmp_path: Path,
+) -> None:
+    blank_90 = make_minimal_pdf([""] * 90)
+    http_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        return httpx.Response(200, content=blank_90)
+
+    class _OcrStub:
+        name = "tesseract"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        def extract_text(self, image_bytes: bytes, *, lang: str = "eng") -> str:
+            del image_bytes, lang
+            self.calls += 1
+            return (
+                f"{self.calls}. Scanned OCR paragraph {self.calls} discussing Article 21 "
+                "constitutional protection and procedural fairness in India."
+            )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+    ocr = _OcrStub()
+    fetcher = DirectS3PdfFetcher(
+        cache_dir=tmp_path / "ocr_iso_cache",
+        client=client,
+        enable_ocr=True,
+        ocr_engine=ocr,
+    )
+    meta = _meta(case_id="sc:1990:ocr_90", key="data/pdf/year=1990/english/ocr_90.pdf")
+    base_key = hashlib.sha256(f"{meta.pdf_s3_bucket}/{meta.pdf_s3_key}".encode()).hexdigest()
+    full_key = fetcher._effective_cache_key(
+        base_key,
+        enable_ocr=True,
+        ocr_engine_hint="tesseract",
+        page_start=None,
+        page_end=None,
+        overview_only=False,
+    )
+    ov_key = fetcher._effective_cache_key(
+        base_key,
+        enable_ocr=True,
+        ocr_engine_hint="tesseract",
+        page_start=None,
+        page_end=None,
+        overview_only=True,
+    )
+    try:
+        res_ov = await fetcher.fetch_and_read(meta, mode="overview")
+        assert res_ov.extraction_quality == "truncated"
+        assert res_ov.warning is not None and "of 90 pages)" in res_ov.warning
+        assert fetcher.cache.get(ov_key) is not None
+        assert fetcher.cache.get(full_key) is None
+
+        # Subsequent explicit page slice is NOT served from truncated cache
+        res_mid = await fetcher.fetch_and_read(meta, mode="pages", page_start=11, page_end=12)
+        assert res_mid.extraction_quality == "verified"
+        assert http_calls == 2
+    finally:
+        await fetcher.aclose()

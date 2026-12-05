@@ -49,21 +49,15 @@ class LanceStore:
         self._db: Any = None
         self._tables: dict[str, Any] = {}
         self._lock = threading.Lock()
-        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
-            max_workers=6, thread_name_prefix="nyaya-lance"
-        )
+        self._executor: ThreadPoolExecutor | None = None
 
     def _get_executor(self) -> ThreadPoolExecutor:
-        executor = self._executor
-        if executor is None or getattr(executor, "_shutdown", False):
-            with self._lock:
-                executor = self._executor
-                if executor is None or getattr(executor, "_shutdown", False):
-                    executor = ThreadPoolExecutor(
-                        max_workers=6, thread_name_prefix="nyaya-lance"
-                    )
-                    self._executor = executor
-        return executor
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=6, thread_name_prefix="nyaya-lance"
+                )
+            return self._executor
 
     def _effective_cs(self, commercial_safe_only: bool | None) -> bool:
         return (

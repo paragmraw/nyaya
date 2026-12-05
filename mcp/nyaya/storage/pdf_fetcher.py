@@ -631,9 +631,14 @@ def _extract_pdf_sync(
                 if len(indices) > MAX_OCR_PAGES_PER_REQUEST:
                     ocr_indices = indices[:10] + indices[-5:]
                     ocr_truncated = True
+                    page_scope = (
+                        f"{total_pages} pages"
+                        if (overview_sliced or len(indices) == total_pages)
+                        else f"{len(indices)} pages; total {total_pages} pages"
+                    )
                     ocr_warning = (
                         f"Scanned PDF OCR was bounded to {MAX_OCR_PAGES_PER_REQUEST} pages per request "
-                        f"(first 10 + last 5 of {len(indices)} pages; total {total_pages} pages). "
+                        f"(first 10 + last 5 of {page_scope}). "
                         "Pass page_start and page_end to OCR specific page ranges."
                     )
                 else:
@@ -797,6 +802,7 @@ class DirectS3PdfFetcher:
         self.enable_ocr = enable_ocr
         self.ocr_engine = ocr_engine
         self._sem = asyncio.Semaphore(4)
+        self._inflight: dict[tuple[int, str], tuple[asyncio.Event, list[Any]]] = {}
 
     async def _download_pdf_bytes(self, url: str) -> bytes:
         if self.offline_only:
@@ -950,31 +956,56 @@ class DirectS3PdfFetcher:
                 extracted = full_extracted
 
         if extracted is None or (extracted.get("extraction_quality") == "scanned_image_only" and eff_ocr):
-            pdf_bytes = await self._download_pdf_bytes(url)
-            async with self._sem:
-                fresh_extracted: dict[str, Any] = await asyncio.to_thread(
-                    _extract_pdf_sync,
-                    pdf_bytes,
-                    page_start=page_start if has_slice else None,
-                    page_end=page_end if has_slice else None,
-                    enable_ocr=eff_ocr,
-                    ocr_engine=eff_engine,
-                    enforce_page_cap=enforce_page_cap,
-                    overview_only=overview_mode,
-                )
-            extracted = fresh_extracted
-            if extracted["extraction_quality"] != "scanned_image_only":
-                if overview_mode and extracted.get("overview_sliced"):
-                    self.cache.put(overview_cache_key, extracted)
-                else:
-                    self.cache.put(effective_key, extracted)
+            cache_slot = (
+                overview_cache_key if (overview_mode and not has_slice) else effective_key
+            )
+            inflight_key = (id(asyncio.get_running_loop()), cache_slot)
+            existing_flight = self._inflight.get(inflight_key)
+            if existing_flight is not None:
+                event, holder = existing_flight
+                await event.wait()
+                if holder[1] is not None:
+                    raise holder[1]
+                extracted = holder[0]
+            else:
+                event = asyncio.Event()
+                holder = [None, None]
+                self._inflight[inflight_key] = (event, holder)
+                try:
+                    pdf_bytes = await self._download_pdf_bytes(url)
+                    async with self._sem:
+                        fresh_extracted: dict[str, Any] = await asyncio.to_thread(
+                            _extract_pdf_sync,
+                            pdf_bytes,
+                            page_start=page_start if has_slice else None,
+                            page_end=page_end if has_slice else None,
+                            enable_ocr=eff_ocr,
+                            ocr_engine=eff_engine,
+                            enforce_page_cap=enforce_page_cap,
+                            overview_only=overview_mode,
+                        )
+                    extracted = fresh_extracted
+                    if extracted["extraction_quality"] != "scanned_image_only":
+                        if overview_mode and extracted.get("overview_sliced"):
+                            self.cache.put(overview_cache_key, extracted)
+                        else:
+                            self.cache.put(effective_key, extracted)
+                    holder[0] = extracted
+                except BaseException as exc:
+                    holder[1] = exc
+                    raise
+                finally:
+                    self._inflight.pop(inflight_key, None)
+                    event.set()
 
         quality = str(extracted["extraction_quality"])
         chars_per_page = float(extracted["chars_per_page"])
         total_pages = int(extracted["total_pages"])
         paragraphs: list[str] = list(extracted["paragraphs"])
         pages: list[str] = list(extracted["pages"])
-        total_paras = len(paragraphs)
+        is_overview_sliced = bool(extracted.get("overview_sliced"))
+        n_paras = len(paragraphs)
+        total_paragraphs_out: int | None = n_paras
 
         if quality == "scanned_image_only":
             return JudgmentContent(
@@ -1001,11 +1032,17 @@ class DirectS3PdfFetcher:
         budget = max(1000, min(int(max_chars), 30_000))
 
         if mode == "overview":
+            n_paras = len(paragraphs)
             start_idx = _overview_start_index(paragraphs)
-            head_end = min(start_idx + 8, total_paras)
-            head = [(i + 1, paragraphs[i]) for i in range(start_idx, head_end)]
-            tail_start = max(head_end, total_paras - 8)
-            tail = [(i + 1, paragraphs[i]) for i in range(tail_start, total_paras)]
+            head_end = min(start_idx + 8, n_paras)
+            head: list[tuple[int | None, str]] = [
+                (i + 1, paragraphs[i]) for i in range(start_idx, head_end)
+            ]
+            tail_start = max(head_end, n_paras - 8)
+            tail: list[tuple[int | None, str]] = [
+                (None if is_overview_sliced else (i + 1), paragraphs[i])
+                for i in range(tail_start, n_paras)
+            ]
             used = 0
             for pnum, txt in head + tail:
                 if used + len(txt) > budget and excerpts:
@@ -1013,12 +1050,15 @@ class DirectS3PdfFetcher:
                     break
                 excerpts.append(JudgmentExcerpt(para_num=pnum, text=txt))
                 used += len(txt)
-            if extracted.get("overview_sliced"):
+            if is_overview_sliced:
+                has_more = True
+                total_paragraphs_out = None
+            elif extracted.get("ocr_truncated"):
                 has_more = True
 
         elif mode == "paragraphs":
             start = max(1, para_start or 1)
-            end = min(total_paras, para_end or min(total_paras, start + 29))
+            end = min(n_paras, para_end or min(n_paras, start + 29))
             end = min(end, start + 29)  # max 30 paragraphs per window
             used = 0
             for pnum in range(start, end + 1):
@@ -1029,7 +1069,7 @@ class DirectS3PdfFetcher:
                     break
                 excerpts.append(JudgmentExcerpt(para_num=pnum, text=txt))
                 used += len(txt)
-            if not has_more and end < total_paras:
+            if not has_more and end < n_paras:
                 has_more = True
                 next_para = end + 1
 
@@ -1081,7 +1121,7 @@ class DirectS3PdfFetcher:
             extraction_quality=quality,  # type: ignore[arg-type]
             extraction_method=self._resolve_extraction_method(extracted),
             excerpts=excerpts,
-            total_paragraphs=total_paras,
+            total_paragraphs=total_paragraphs_out,
             total_pages=total_pages,
             chars_per_page=chars_per_page,
             has_more=has_more,

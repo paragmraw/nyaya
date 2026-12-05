@@ -298,13 +298,11 @@ def test_aggregate_sample_cases_lightweight_and_no_search_judgments(tmp_path: Pa
         store.close()
 
 
-def test_aggregate_sample_cases_falls_back_when_top_bucket_missing_in_first_3_partitions(
+def test_aggregate_sample_cases_searches_beyond_first_3_partitions_for_top_bucket(
     tmp_path: Path,
 ) -> None:
-    # Partitions 0..2 (2025) each have 1 row for Small Court;
+    # Partitions 0..2 (2025) each have 1 row for Small/Other/Third Court;
     # Partition 3 (2024) has 5 rows for Big Court (the top bucket!).
-    # _select_diverse_partitions sorts newest year first per group; using distinct court_codes
-    # with 2025 in c1..c3 and 2024 in c4 ensures c4 is at index 3 (outside partitions[:3]).
     specs = [
         (
             "c1",
@@ -350,9 +348,10 @@ def test_aggregate_sample_cases_falls_back_when_top_bucket_missing_in_first_3_pa
             sample_cases=2,
         )
         assert res.buckets[0].key == "Big Court"
-        # partitions[:3] has no Big Court rows, so fallback on partitions[:2] returns 2 valid samples
+        # Must search beyond partitions[:3] and NEVER attach wrong-bucket samples
         assert len(res.buckets[0].samples) == 2
-        assert {c.case_id for c in res.buckets[0].samples} == {"hc:2025:c1:1", "hc:2025:c2:1"}
+        assert all(c.court == "Big Court" for c in res.buckets[0].samples)
+        assert all(c.case_id.startswith("hc:2024:c4:") for c in res.buckets[0].samples)
     finally:
         store.close()
 
@@ -501,5 +500,72 @@ def test_search_judgments_hc_diversity_single_partition_no_row_number(tmp_path: 
         assert total == 3
         assert len(rows) == 2
         assert all("ROW_NUMBER()" not in s and "UNION ALL BY NAME" not in s for s in executed_sql)
+    finally:
+        store.close()
+
+
+def test_search_judgments_hc_diversity_selective_late_partitions_and_skew(
+    tmp_path: Path,
+) -> None:
+    # 14 distinct court partitions: first 13 have unrelated rows; partition 13 has 10 matching rows.
+    specs = [
+        (
+            f"c{i:02d}",
+            f"Court {i}",
+            2025,
+            [
+                {
+                    "case_id": f"hc:2025:c{i:02d}:0",
+                    "court_code": f"c{i:02d}",
+                    "court_name": f"Court {i}",
+                    "title": "Unrelated Dispute",
+                    "year": 2025,
+                }
+            ],
+        )
+        for i in range(13)
+    ]
+    specs.append(
+        (
+            "c99",
+            "Target Court",
+            2024,
+            [
+                {
+                    "case_id": f"hc:2024:c99:{j}",
+                    "court_code": "c99",
+                    "court_name": "Target Court",
+                    "title": f"SpecialWrit Petition {j}",
+                    "year": 2024,
+                    "decision_date": f"2024-01-{10 + j:02d}",
+                }
+                for j in range(10)
+            ],
+        )
+    )
+    store = _build_multi_hc_corpus(tmp_path, specs)
+    try:
+        rows, total = store.search_judgments(
+            tier="high_court",
+            query="specialwrit",
+            year_from=2024,
+            year_to=2025,
+            limit=10,
+            offset=0,
+        )
+        assert total == 10
+        assert len(rows) == 10
+        assert all(r["court_code"] == "c99" for r in rows)
+
+        page2, total2 = store.search_judgments(
+            tier="high_court",
+            query="specialwrit",
+            year_from=2024,
+            year_to=2025,
+            limit=4,
+            offset=6,
+        )
+        assert total2 == 10
+        assert len(page2) == 4
     finally:
         store.close()

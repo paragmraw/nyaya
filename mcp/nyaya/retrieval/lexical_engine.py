@@ -409,21 +409,15 @@ class LexicalRetrievalEngine:
         self.embedder = embedder
         self.reranker = reranker
         self._executor_lock = threading.Lock()
-        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
-            max_workers=6, thread_name_prefix="nyaya-retrieval"
-        )
+        self._executor: ThreadPoolExecutor | None = None
 
     def _get_executor(self) -> ThreadPoolExecutor:
-        executor = self._executor
-        if executor is None or getattr(executor, "_shutdown", False):
-            with self._executor_lock:
-                executor = self._executor
-                if executor is None or getattr(executor, "_shutdown", False):
-                    executor = ThreadPoolExecutor(
-                        max_workers=6, thread_name_prefix="nyaya-retrieval"
-                    )
-                    self._executor = executor
-        return executor
+        with self._executor_lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=6, thread_name_prefix="nyaya-retrieval"
+                )
+            return self._executor
 
     def close(self) -> None:
         with self._executor_lock:
