@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { fetchJson, postJson } from "../src/lib/api";
 import { MCP_TOOLS_FALLBACK } from "../src/lib/data";
 import {
   ASK_MAX_CHARS,
@@ -268,4 +269,126 @@ test("parseVerifyQuotesInput validates JSON and pipe-delimited inputs and suppor
     commercial_safe_only: false,
     verify_quotes: [{ citation: "2017 INSC 801", quote: "Privacy is intrinsic to life" }],
   });
+});
+
+test("fetchJson and postJson retry once on 502/503/504 and transient network errors", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    let getCalls = 0;
+    globalThis.fetch = (async () => {
+      getCalls++;
+      if (getCalls === 1) {
+        return new Response("Bad Gateway", { status: 502, statusText: "Bad Gateway" });
+      }
+      return new Response(JSON.stringify({ items: [], total: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const tools = await fetchJson<{ items: unknown[]; total: number }>("/api/tools", { retryDelayMs: 0 });
+    assert.equal(getCalls, 2);
+    assert.equal(tools.total, 0);
+
+    let netCalls = 0;
+    globalThis.fetch = (async () => {
+      netCalls++;
+      if (netCalls === 1) {
+        throw new TypeError("Failed to fetch");
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const postRes = await postJson<{ ok: boolean }>(
+      "/api/mcp-preview/call",
+      { tool: "corpus_status", arguments: {} },
+      { retryDelayMs: 0 },
+    );
+    assert.equal(netCalls, 2);
+    assert.equal(postRes.ok, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fetchJson and postJson never retry 4xx errors or caller AbortError", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    let clientErrCalls = 0;
+    globalThis.fetch = (async () => {
+      clientErrCalls++;
+      return new Response(JSON.stringify({ detail: "Invalid query" }), {
+        status: 422,
+        statusText: "Unprocessable Entity",
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => postJson("/api/audit-brief", { text: "bad" }, { retryDelayMs: 0 }),
+      /Invalid query/,
+    );
+    assert.equal(clientErrCalls, 1, "4xx must not be retried");
+
+    let abortCalls = 0;
+    const ac = new AbortController();
+    globalThis.fetch = (async (_input, init) => {
+      abortCalls++;
+      assert.ok(init?.signal);
+      ac.abort();
+      throw new DOMException("Aborted", "AbortError");
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => postJson("/api/mcp-preview/call", { tool: "corpus_status" }, { signal: ac.signal, retryDelayMs: 0 }),
+      (err: Error) => err.name === "AbortError",
+    );
+    assert.equal(abortCalls, 1, "caller AbortError must not be retried");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test("postJson and fetchJson abort retry backoff immediately when caller AbortSignal fires", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  const ac = new AbortController();
+  globalThis.fetch = (async () => {
+    calls += 1;
+    setTimeout(() => ac.abort(new DOMException("Aborted", "AbortError")), 10);
+    return new Response(JSON.stringify({ detail: "Upstream busy" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json", "Retry-After": "30" },
+    });
+  }) as typeof fetch;
+
+  try {
+    const start = Date.now();
+    await assert.rejects(
+      () => postJson("/api/corpus/audit-citations", { text: "IPC 302" }, { signal: ac.signal }),
+      (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+    );
+    const elapsed = Date.now() - start;
+    assert.equal(calls, 1);
+    assert.ok(elapsed < 1000, `expected immediate abort instead of 30s backoff, got ${elapsed}ms`);
+
+    const ac2 = new AbortController();
+    let getCalls = 0;
+    globalThis.fetch = (async () => {
+      getCalls += 1;
+      setTimeout(() => ac2.abort(new DOMException("Aborted", "AbortError")), 10);
+      return new Response("busy", { status: 503 });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => fetchJson("/api/corpus/status", { signal: ac2.signal }),
+      (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+    );
+    assert.equal(getCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

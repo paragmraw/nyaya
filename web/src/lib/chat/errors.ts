@@ -53,7 +53,13 @@ export function humanizeError(code: string, detail = ""): string {
   if (looksHuman) return withDetail(c);
 
   // Machine codes the backend sends in `message` (NyayaError taxonomy + preview agent).
-  if (/timed?\s?out|timeout|upstream_timeout/i.test(c)) {
+  if (/^tool_timeout$/i.test(c)) {
+    return withDetail("A legal database lookup timed out before completing. Please retry your question.");
+  }
+  if (/^upstream_timeout$/i.test(c)) {
+    return withDetail("Nyaya's AI provider took too long to respond. Please retry in a moment.");
+  }
+  if (/timed?\s?out|timeout/i.test(c)) {
     return withDetail("Nyaya took too long to respond. Try resending your question.");
   }
   if (/^(storage_unavailable|database_unavailable|bucket_unavailable)$/i.test(c)) {

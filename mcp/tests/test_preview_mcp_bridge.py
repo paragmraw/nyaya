@@ -147,3 +147,48 @@ async def test_bridge_strips_commercial_safe_only_for_cause_list(
         assert "commercial_safe_only" not in rec.args
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_bridge_per_tool_timeout_and_grounded_corpus_fallback(
+    mini_mcp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from nyaya.preview.mcp_bridge import FastMCPBridge, build_grounded_corpus_fallback
+
+    bridge = FastMCPBridge(mini_mcp)
+    rec_ok = await bridge.call_tool_logged("tc_66a", "get_provision", {"act": "ITAct", "ref": "66A"})
+    rec_ipc = await bridge.call_tool_logged("tc_302", "get_provision", {"act": "IPC", "ref": "302"})
+    rec_kb = await bridge.call_tool_logged("tc_kb", "get_judgment", {"identifier": "AIR 1973 SC 1461"})
+    assert not rec_ok.is_error and not rec_ipc.is_error and not rec_kb.is_error
+
+    orig_call_tool = mini_mcp.call_tool
+
+    async def _slow_tool(name: str, args: dict, **kwargs):
+        if name == "search_statutes":
+            await asyncio.sleep(0.5)
+        return await orig_call_tool(name, args, **kwargs)
+
+    monkeypatch.setattr(mini_mcp, "call_tool", _slow_tool)
+    rec_to = await bridge.call_tool_logged(
+        "tc_slow",
+        "search_statutes",
+        {"query": "murder"},
+        timeout_s=0.05,
+    )
+    assert rec_to.is_error is True
+    assert rec_to.raw_json["error"]["code"] == "tool_timeout"
+
+    fallback = build_grounded_corpus_fallback(
+        [rec_ok, rec_ipc, rec_kb, rec_to],
+        "Explain IT Act 66A, IPC 302, and Kesavananda Bharati",
+    )
+    assert "<corpus_text" not in fallback.lower()
+    assert "struck_down" in fallback
+    assert "Shreya Singhal" in fallback
+    assert "BNS" in fallback
+    assert "[[act: ITAct, ref: 66A]]" in fallback
+    assert "[[act: IPC, ref: 302]]" in fallback
+    assert "[[act: SC, ref: AIR 1973 SC 1461]]" in fallback
+    assert "not legal advice" in fallback.lower()

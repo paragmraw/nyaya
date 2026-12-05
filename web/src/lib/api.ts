@@ -330,6 +330,49 @@ export type ChatMessage = {
 const FETCH_TIMEOUT_MS = 10_000;
 const MCP_CALL_TIMEOUT_MS = 35_000;
 const AUDIT_BRIEF_TIMEOUT_MS = 60_000;
+const API_MAX_RETRIES = 1;
+const API_RETRY_DELAY_MS = 400;
+const RETRYABLE_API_STATUSES = new Set([502, 503, 504]);
+
+class ApiHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function createAbortError(): Error {
+  return typeof DOMException === "function"
+    ? new DOMException("Aborted", "AbortError")
+    : Object.assign(new Error("Aborted"), { name: "AbortError" });
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+function isRetryableApiError(err: unknown): boolean {
+  if (err instanceof ApiHttpError) return RETRYABLE_API_STATUSES.has(err.status);
+  if (err instanceof SyntaxError) return false;
+  return true;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export function buildQuery(params?: Record<string, string | number | boolean | undefined | null>): string {
   if (!params) return "";
@@ -375,75 +418,100 @@ function extractApiErrorMessage(body: unknown, fallback: string): string {
   return fallback;
 }
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      throw new Error(`${res.status} ${res.statusText} on ${url}`);
+export type JsonRequestOptions = {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  maxRetries?: number;
+  retryDelayMs?: number;
+};
+
+async function requestJsonWithRetry<T>(
+  url: string,
+  init: RequestInit,
+  options: JsonRequestOptions & { defaultTimeoutMs: number; parseErrorBody?: boolean },
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? options.defaultTimeoutMs;
+  const maxRetries = options.maxRetries ?? API_MAX_RETRIES;
+  const retryDelayMs = options.retryDelayMs ?? API_RETRY_DELAY_MS;
+  const externalSignal = options.signal;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (externalSignal?.aborted) {
+      throw createAbortError();
     }
-    return (await res.json()) as T;
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      throw new Error(`Request timed out after ${FETCH_TIMEOUT_MS}ms on ${url}`);
+    const controller = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
-    throw err;
-  } finally {
-    clearTimeout(timeoutId);
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      if (!res.ok) {
+        let msg = `${res.status} ${res.statusText} on ${url}`;
+        if (options.parseErrorBody) {
+          try {
+            const errBody: unknown = await res.json();
+            msg = extractApiErrorMessage(errBody, msg);
+          } catch {
+            /* keep status line */
+          }
+        }
+        throw new ApiHttpError(res.status, msg);
+      }
+      return (await res.json()) as T;
+    } catch (err) {
+      const isTimeout = timedOut && isAbortError(err);
+      const isCallerAbort = externalSignal?.aborted || (!timedOut && isAbortError(err));
+      if (isCallerAbort) {
+        throw isAbortError(err) ? err : createAbortError();
+      }
+      if (attempt < maxRetries && !isTimeout && isRetryableApiError(err)) {
+        clearTimeout(timeoutId);
+        externalSignal?.removeEventListener("abort", onExternalAbort);
+        await sleepWithSignal(retryDelayMs, externalSignal);
+        continue;
+      }
+      if (isTimeout) {
+        throw new Error(`Request timed out after ${timeoutMs}ms on ${url}`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
   }
+
+  throw new Error(`Request failed on ${url}`);
 }
 
-async function postJson<T>(
+export async function fetchJson<T>(url: string, options: JsonRequestOptions = {}): Promise<T> {
+  return requestJsonWithRetry<T>(
+    url,
+    { headers: { Accept: "application/json" } },
+    { ...options, defaultTimeoutMs: FETCH_TIMEOUT_MS, parseErrorBody: false },
+  );
+}
+
+export async function postJson<T>(
   url: string,
   payload: unknown,
-  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  options: JsonRequestOptions = {},
 ): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? MCP_CALL_TIMEOUT_MS;
-  const controller = new AbortController();
-  let timedOut = false;
-  const externalSignal = options.signal;
-  const onExternalAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
-    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-  }
-  const timeoutId = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-  try {
-    const res = await fetch(url, {
+  return requestJsonWithRetry<T>(
+    url,
+    {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      let msg = `${res.status} ${res.statusText} on ${url}`;
-      try {
-        const errBody: unknown = await res.json();
-        msg = extractApiErrorMessage(errBody, msg);
-      } catch {
-        /* keep status line */
-      }
-      throw new Error(msg);
-    }
-    return (await res.json()) as T;
-  } catch (err) {
-    if (timedOut && err instanceof Error && err.name === "AbortError") {
-      throw new Error(`Request timed out after ${timeoutMs}ms on ${url}`);
-    }
-    throw err;
-  } finally {
-    clearTimeout(timeoutId);
-    externalSignal?.removeEventListener("abort", onExternalAbort);
-  }
+    },
+    { ...options, defaultTimeoutMs: MCP_CALL_TIMEOUT_MS, parseErrorBody: true },
+  );
 }
 
 export const api = {

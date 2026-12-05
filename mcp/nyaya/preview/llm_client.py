@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 
 import httpx
@@ -18,17 +20,67 @@ from .config import PreviewSettings, is_nvidia_provider, scrub_url_secrets
 log = logging.getLogger("nyaya.preview.llm")
 
 REASONING_LEAK_MIN_CHARS = 200
-MIN_RETRY_REMAINING_BUDGET_S = 20.0
+MIN_RETRY_REMAINING_BUDGET_S = 8.0
+
+_CONTEXT_LENGTH_PHRASES = (
+    "context length",
+    "maximum context",
+    "too many tokens",
+    "token limit",
+    "reduce the length",
+    "context_length_exceeded",
+)
+_UNSUPPORTED_PARAM_PHRASES = (
+    "stream_options",
+    "stream_usage",
+    "chat_template_kwargs",
+)
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+    if not raw or not raw.strip():
+        return None
+    cleaned = raw.strip()
+    try:
+        val = float(cleaned)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(cleaned)
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, dt.timestamp() - time.time())
+    if not math.isfinite(val) or val < 0:
+        return None
+    return val
 
 
 class UpstreamStatusError(RuntimeError):
-    """Error raised when the upstream LLM returns a non-2xx HTTP status."""
+    """Error raised when the upstream LLM returns a non-2xx HTTP status or inline error."""
 
-    def __init__(self, status_code: int, detail: str = "") -> None:
+    def __init__(
+        self,
+        status_code: int,
+        detail: str = "",
+        *,
+        retry_after_s: float | None = None,
+    ) -> None:
         self.status_code = status_code
         self.code = "upstream_rate_limit" if status_code == 429 else "agent_error"
         self.detail = scrub_url_secrets(detail) if detail else f"Upstream LLM HTTP {status_code}"
+        self.retry_after_s = retry_after_s
         super().__init__(self.detail)
+
+    def is_context_length_error(self) -> bool:
+        """Return True when the upstream error indicates prompt/context overflow."""
+        low = self.detail.lower()
+        return any(phrase in low for phrase in _CONTEXT_LENGTH_PHRASES)
+
+    def is_unsupported_param_error(self) -> bool:
+        """Return True when HTTP 400/422 rejects vendor streaming or thinking flags."""
+        if self.status_code not in {400, 422}:
+            return False
+        low = self.detail.lower()
+        return any(phrase in low for phrase in _UNSUPPORTED_PARAM_PHRASES)
 
 
 @dataclass(frozen=True)
@@ -42,13 +94,16 @@ class StreamChunkEvent:
 
 @dataclass
 class StreamTurnResult:
-    """Final accumulated outcome of one streaming LLM call."""
+    """Final accumulated outcome of one streaming or JSON LLM call."""
 
     content: str
     tool_calls: list[dict[str, Any]]
     invalid_tool_calls: list[dict[str, str]]
     usage: dict[str, int] | None = None
     chunks: int = 0
+    finish_reason: str | None = None
+    reasoning: str = ""
+    inline_error: str | None = None
 
 
 @dataclass
@@ -173,6 +228,55 @@ def _is_reasoning_leak(text: str, reasoning_buf: str) -> bool:
     return text[:REASONING_LEAK_MIN_CHARS] in reasoning_buf
 
 
+def _looks_like_answer(text: str, reasoning_buf: str = "") -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("<think>") and (
+        "</think>" not in stripped or stripped.endswith("</think>")
+    ):
+        return False
+    # If text literally starts with/duplicates already-streamed reasoning prose,
+    # only restore it when it carries clear structured answer markers and is not
+    # a pure verbatim copy of reasoning_buf.
+    if reasoning_buf and stripped[:REASONING_LEAK_MIN_CHARS] in reasoning_buf:
+        return ("## " in stripped or "[[act:" in stripped) and stripped not in reasoning_buf
+    return "##" in stripped or "[[act:" in stripped or len(stripped) >= 80
+
+
+def _extract_inline_error(chunk: dict[str, Any]) -> tuple[int, str] | None:
+    """Extract ``(status_code, message)`` from an inline SSE or JSON error payload."""
+    err = chunk.get("error")
+    is_obj_error = chunk.get("object") == "error"
+    if not err and not is_obj_error:
+        return None
+    if isinstance(err, dict):
+        msg = str(err.get("message") or err.get("detail") or err.get("error") or json.dumps(err))
+        raw_code = err.get("code") or err.get("status") or err.get("status_code")
+    elif err:
+        msg = str(err)
+        raw_code = chunk.get("code") or chunk.get("status") or chunk.get("status_code")
+    else:
+        msg = str(chunk.get("message") or chunk.get("detail") or json.dumps(chunk))
+        raw_code = chunk.get("code") or chunk.get("status") or chunk.get("status_code")
+
+    status_code: int | None = None
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool) and 400 <= raw_code < 600:
+        status_code = raw_code
+    elif isinstance(raw_code, str) and raw_code.isdigit() and 400 <= int(raw_code) < 600:
+        status_code = int(raw_code)
+
+    if status_code is None:
+        low = msg.lower()
+        if any(phrase in low for phrase in _CONTEXT_LENGTH_PHRASES):
+            status_code = 400
+        elif "rate limit" in low or "too many requests" in low or "429" in low:
+            status_code = 429
+        else:
+            status_code = 502
+    return status_code, msg
+
+
 def _normalize_usage(raw_usage: Any) -> dict[str, int] | None:
     if not isinstance(raw_usage, dict):
         return None
@@ -213,38 +317,49 @@ class OpenAICompatClient:
         *,
         remaining_budget_s: float,
         on_event: Callable[[StreamChunkEvent], None],
+        stream: bool = True,
+        include_stream_options: bool = True,
+        include_provider_extras: bool = True,
     ) -> StreamTurnResult:
-        """Stream one chat completion turn, enforcing ``remaining_budget_s`` strictly."""
+        """Stream or fetch one chat completion turn, enforcing ``remaining_budget_s`` strictly."""
         if remaining_budget_s <= 0:
             raise TimeoutError("turn budget exhausted")
 
         deadline = time.monotonic() + remaining_budget_s
         url = f"{self.settings.base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.settings.api_key or ''}",
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        }
-        payload: dict[str, Any] = {
-            "model": self.settings.model,
-            "messages": messages,
-            "temperature": self.settings.temperature,
-            "max_tokens": self.settings.max_tokens,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            **provider_extra_body(self.settings),
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
 
-        for attempt in range(2):
+        use_stream = stream
+        use_stream_options = include_stream_options
+        use_provider_extras = include_provider_extras
+
+        for attempt in range(3):
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError("turn budget exhausted")
             attempt_timeout = min(self.settings.timeout_s, rem)
+
+            headers = {
+                "Authorization": f"Bearer {self.settings.api_key or ''}",
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream" if use_stream else "application/json",
+            }
+            payload: dict[str, Any] = {
+                "model": self.settings.model,
+                "messages": messages,
+                "temperature": self.settings.temperature,
+                "max_tokens": self.settings.max_tokens,
+                "stream": use_stream,
+            }
+            if use_stream and use_stream_options:
+                payload["stream_options"] = {"include_usage": True}
+            if use_provider_extras:
+                payload.update(provider_extra_body(self.settings))
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+
             try:
-                return await self._run_attempt(
+                result = await self._run_attempt(
                     url=url,
                     headers=headers,
                     payload=payload,
@@ -253,26 +368,82 @@ class OpenAICompatClient:
                 )
             except _AttemptFailed as err:
                 cause = err.cause
-                retryable = isinstance(cause, (TimeoutError, httpx.TransportError)) or (
+                yielded_output = err.yielded_tokens or err.yielded_tool_calls
+                unsupported_param = (
                     isinstance(cause, UpstreamStatusError)
-                    and cause.status_code in {429, 500, 502, 503, 504}
+                    and cause.is_unsupported_param_error()
+                    and (use_stream_options or use_provider_extras)
+                )
+                retryable = (
+                    isinstance(cause, (TimeoutError, httpx.TransportError))
+                    or (
+                        isinstance(cause, UpstreamStatusError)
+                        and cause.status_code in {429, 500, 502, 503, 504}
+                    )
+                    or unsupported_param
                 )
                 rem_after = deadline - time.monotonic()
                 if (
-                    attempt == 0
+                    attempt < 2
                     and retryable
-                    and not err.yielded_any
+                    and not yielded_output
                     and rem_after >= MIN_RETRY_REMAINING_BUDGET_S
                 ):
-                    backoff = min(1.0, 0.2 + random.uniform(0.0, 0.25))
+                    if unsupported_param:
+                        use_stream_options = False
+                        use_provider_extras = False
+                        backoff = 0.05
+                    elif (
+                        isinstance(cause, UpstreamStatusError)
+                        and cause.status_code == 429
+                        and cause.retry_after_s is not None
+                    ):
+                        backoff = max(0.0, min(cause.retry_after_s, rem_after - 5.0, 6.0))
+                    else:
+                        base = 0.4 if attempt == 0 else 1.2
+                        backoff = max(0.0, min(base + random.uniform(0.0, 0.2), rem_after - 5.0))
                     log.warning(
-                        "upstream LLM attempt 1 failed pre-chunk (%s); retrying in %.2fs",
+                        "upstream LLM attempt %d failed pre-output (%s); retrying in %.2fs",
+                        attempt + 1,
                         scrub_url_secrets(str(cause)),
                         backoff,
                     )
-                    await asyncio.sleep(backoff)
+                    if backoff > 0:
+                        await asyncio.sleep(backoff)
                     continue
                 raise cause from err
+
+            is_empty = (
+                not result.content.strip()
+                and not result.tool_calls
+                and not result.invalid_tool_calls
+            )
+            rem_after = deadline - time.monotonic()
+            if is_empty and attempt < 2 and rem_after >= MIN_RETRY_REMAINING_BUDGET_S:
+                if attempt == 0:
+                    use_stream_options = False
+                    use_provider_extras = False
+                else:
+                    use_stream = False
+                    use_stream_options = False
+                    use_provider_extras = False
+                base = 0.4 if attempt == 0 else 1.2
+                backoff = max(0.0, min(base + random.uniform(0.0, 0.2), rem_after - 5.0))
+                log.warning(
+                    "upstream LLM attempt %d returned empty stream (model=%s, finish_reason=%s, "
+                    "chunks=%d, reasoning_chars=%d); retrying (stream=%s) in %.2fs",
+                    attempt + 1,
+                    self.settings.model,
+                    result.finish_reason,
+                    result.chunks,
+                    len(result.reasoning),
+                    use_stream,
+                    backoff,
+                )
+                if backoff > 0:
+                    await asyncio.sleep(backoff)
+                continue
+            return result
 
         raise RuntimeError("unreachable")  # pragma: no cover
 
@@ -285,7 +456,11 @@ class OpenAICompatClient:
         attempt_timeout: float,
         on_event: Callable[[StreamChunkEvent], None],
     ) -> StreamTurnResult:
-        state = {"yielded": False}
+        state = {
+            "yielded_tokens": False,
+            "yielded_reasoning": False,
+            "yielded_tool_calls": False,
+        }
         try:
             async with asyncio.timeout(attempt_timeout):
                 return await self._stream_once(
@@ -296,7 +471,12 @@ class OpenAICompatClient:
                     state=state,
                 )
         except (TimeoutError, httpx.TransportError, UpstreamStatusError) as exc:
-            raise _AttemptFailed(cause=exc, yielded_any=state["yielded"]) from exc
+            raise _AttemptFailed(
+                cause=exc,
+                yielded_tokens=state["yielded_tokens"],
+                yielded_reasoning=state["yielded_reasoning"],
+                yielded_tool_calls=state["yielded_tool_calls"],
+            ) from exc
 
     async def _stream_once(
         self,
@@ -308,87 +488,228 @@ class OpenAICompatClient:
         state: dict[str, bool],
     ) -> StreamTurnResult:
         content_parts: list[str] = []
+        suppressed_chunks: list[str] = []
         reasoning_buf = ""
         usage_map: dict[str, int] | None = None
+        finish_reason: str | None = None
         acc = ToolCallAccumulator()
         chunks = 0
 
         async with self._client.stream("POST", url, headers=headers, json=payload) as resp:
             if resp.status_code >= 400:
-                raw_err = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                raw_err = (await resp.aread()).decode("utf-8", errors="replace")[:600]
+                retry_after = (
+                    _parse_retry_after(resp.headers.get("retry-after"))
+                    if resp.status_code == 429
+                    else None
+                )
                 raise UpstreamStatusError(
                     resp.status_code,
                     f"HTTP {resp.status_code}: {raw_err}" if raw_err else f"HTTP {resp.status_code}",
+                    retry_after_s=retry_after,
                 )
 
-            async for line in resp.aiter_lines():
-                stripped = line.strip()
-                if not stripped or not stripped.startswith("data:"):
-                    continue
-                data_str = stripped[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(chunk, dict):
-                    continue
+            content_type = (resp.headers.get("content-type") or "").lower()
+            is_json_response = (
+                "application/json" in content_type and "text/event-stream" not in content_type
+            ) or (not payload.get("stream", True) and "text/event-stream" not in content_type)
 
-                chunks += 1
-                norm_usage = _normalize_usage(chunk.get("usage"))
+            if is_json_response:
+                raw_body = (await resp.aread()).decode("utf-8", errors="replace")
+                try:
+                    data = json.loads(raw_body)
+                except json.JSONDecodeError as exc:
+                    raise UpstreamStatusError(502, f"Upstream returned invalid JSON: {exc}") from exc
+                if not isinstance(data, dict):
+                    raise UpstreamStatusError(502, "Upstream JSON response is not an object")
+                inline_err = _extract_inline_error(data)
+                if inline_err is not None:
+                    err_code, err_msg = inline_err
+                    raise UpstreamStatusError(err_code, f"Inline response error: {err_msg}")
+
+                chunks = 1
+                norm_usage = _normalize_usage(data.get("usage"))
                 if norm_usage:
                     usage_map = norm_usage
                     on_event(StreamChunkEvent(kind="usage", usage=norm_usage))
 
-                choices = chunk.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    continue
-                delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
-                if not isinstance(delta, dict):
-                    continue
+                choices = data.get("choices")
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    fr = choices[0].get("finish_reason")
+                    if isinstance(fr, str) and fr:
+                        finish_reason = fr
+                    msg = choices[0].get("message")
+                    if isinstance(msg, dict):
+                        reasoning = msg.get("reasoning_content")
+                        if not isinstance(reasoning, str):
+                            reasoning = (
+                                msg.get("reasoning") if isinstance(msg.get("reasoning"), str) else ""
+                            )
+                        if reasoning:
+                            reasoning_buf = reasoning
+                            state["yielded_reasoning"] = True
+                            on_event(StreamChunkEvent(kind="reasoning", text=reasoning))
 
-                reasoning = delta.get("reasoning_content")
-                if not isinstance(reasoning, str):
-                    reasoning = delta.get("reasoning") if isinstance(delta.get("reasoning"), str) else ""
-                if reasoning:
-                    if len(reasoning) >= REASONING_LEAK_MIN_CHARS and reasoning_buf.endswith(reasoning):
-                        log.warning("suppressed duplicate reasoning flush (%d chars)", len(reasoning))
-                    else:
-                        reasoning_buf += reasoning
-                        state["yielded"] = True
-                        on_event(StreamChunkEvent(kind="reasoning", text=reasoning))
+                        text = msg.get("content")
+                        if isinstance(text, str) and text:
+                            if _is_reasoning_leak(text, reasoning_buf) and not _looks_like_answer(
+                                text, reasoning_buf
+                            ):
+                                suppressed_chunks.append(text)
+                                on_event(StreamChunkEvent(kind="reasoning", text=text))
+                            else:
+                                if text.strip():
+                                    state["yielded_tokens"] = True
+                                content_parts.append(text)
+                                on_event(StreamChunkEvent(kind="token", text=text))
 
-                text = delta.get("content")
-                if isinstance(text, str) and text:
-                    if _is_reasoning_leak(text, reasoning_buf):
-                        log.warning(
-                            "suppressed reasoning-leak content chunk (%d chars); routed to reasoning",
-                            len(text),
+                        raw_tcs = msg.get("tool_calls")
+                        if isinstance(raw_tcs, list) and raw_tcs:
+                            used_indices = {
+                                tc["index"]
+                                for tc in raw_tcs
+                                if isinstance(tc, dict)
+                                and isinstance(tc.get("index"), int)
+                                and not isinstance(tc.get("index"), bool)
+                            }
+                            next_free = 0
+                            indexed_tcs: list[dict[str, Any]] = []
+                            for tc in raw_tcs:
+                                if not isinstance(tc, dict):
+                                    continue
+                                if "index" in tc:
+                                    indexed_tcs.append(tc)
+                                else:
+                                    while next_free in used_indices:
+                                        next_free += 1
+                                    indexed_tcs.append({"index": next_free, **tc})
+                                    used_indices.add(next_free)
+                            state["yielded_tool_calls"] = True
+                            acc.feed(indexed_tcs)
+            else:
+                async for line in resp.aiter_lines():
+                    stripped = line.strip()
+                    if not stripped or not stripped.startswith("data:"):
+                        continue
+                    data_str = stripped[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+
+                    inline_err = _extract_inline_error(chunk)
+                    if inline_err is not None:
+                        err_code, err_msg = inline_err
+                        raise UpstreamStatusError(err_code, f"Inline stream error: {err_msg}")
+
+                    chunks += 1
+                    norm_usage = _normalize_usage(chunk.get("usage"))
+                    if norm_usage:
+                        usage_map = norm_usage
+                        on_event(StreamChunkEvent(kind="usage", usage=norm_usage))
+
+                    choices = chunk.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    first_choice = choices[0] if isinstance(choices[0], dict) else None
+                    if first_choice is None:
+                        continue
+                    fr = first_choice.get("finish_reason")
+                    if isinstance(fr, str) and fr:
+                        finish_reason = fr
+                    delta = first_choice.get("delta")
+                    if not isinstance(delta, dict):
+                        delta = first_choice.get("message")
+                    if not isinstance(delta, dict):
+                        continue
+
+                    reasoning = delta.get("reasoning_content")
+                    if not isinstance(reasoning, str):
+                        reasoning = (
+                            delta.get("reasoning") if isinstance(delta.get("reasoning"), str) else ""
                         )
-                        on_event(StreamChunkEvent(kind="reasoning", text=text))
-                    else:
-                        state["yielded"] = True
-                        content_parts.append(text)
-                        on_event(StreamChunkEvent(kind="token", text=text))
+                    if reasoning:
+                        if (
+                            len(reasoning) >= REASONING_LEAK_MIN_CHARS
+                            and reasoning_buf.endswith(reasoning)
+                        ):
+                            log.warning(
+                                "suppressed duplicate reasoning flush (%d chars)", len(reasoning)
+                            )
+                        else:
+                            reasoning_buf += reasoning
+                            state["yielded_reasoning"] = True
+                            on_event(StreamChunkEvent(kind="reasoning", text=reasoning))
 
-                raw_tcs = delta.get("tool_calls")
-                if isinstance(raw_tcs, list) and raw_tcs:
-                    state["yielded"] = True
-                    acc.feed(raw_tcs)
+                    text = delta.get("content")
+                    if isinstance(text, str) and text:
+                        if _is_reasoning_leak(text, reasoning_buf):
+                            log.warning(
+                                "suppressed reasoning-leak content chunk (%d chars); routed to reasoning",
+                                len(text),
+                            )
+                            suppressed_chunks.append(text)
+                            on_event(StreamChunkEvent(kind="reasoning", text=text))
+                        else:
+                            if text.strip():
+                                state["yielded_tokens"] = True
+                            content_parts.append(text)
+                            on_event(StreamChunkEvent(kind="token", text=text))
+
+                    raw_tcs = delta.get("tool_calls")
+                    if isinstance(raw_tcs, list) and raw_tcs:
+                        state["yielded_tool_calls"] = True
+                        acc.feed(raw_tcs)
+
+        if not "".join(content_parts).strip() and suppressed_chunks:
+            suppressed_text = "".join(suppressed_chunks)
+            if _looks_like_answer(suppressed_text, reasoning_buf):
+                log.warning(
+                    "restoring suppressed reasoning-leak chunks as answer (%d chars, finish_reason=%s)",
+                    len(suppressed_text),
+                    finish_reason,
+                )
+                content_parts.append(suppressed_text)
+                state["yielded_tokens"] = True
+                on_event(StreamChunkEvent(kind="token", text=suppressed_text))
 
         calls, invalid = acc.finalize()
+        final_content = "".join(content_parts)
+        if not final_content.strip() and not calls and not invalid:
+            log.warning(
+                "empty LLM completion (model=%s, stream=%s, finish_reason=%s, chunks=%d, reasoning_chars=%d)",
+                payload.get("model"),
+                payload.get("stream"),
+                finish_reason,
+                chunks,
+                len(reasoning_buf),
+            )
         return StreamTurnResult(
-            content="".join(content_parts),
+            content=final_content,
             tool_calls=calls,
             invalid_tool_calls=invalid,
             usage=usage_map,
             chunks=chunks,
+            finish_reason=finish_reason,
+            reasoning=reasoning_buf,
         )
 
 
 class _AttemptFailed(Exception):
-    def __init__(self, *, cause: Exception, yielded_any: bool) -> None:
+    def __init__(
+        self,
+        *,
+        cause: Exception,
+        yielded_tokens: bool,
+        yielded_reasoning: bool,
+        yielded_tool_calls: bool,
+    ) -> None:
         super().__init__(str(cause))
         self.cause = cause
-        self.yielded_any = yielded_any
+        self.yielded_tokens = yielded_tokens
+        self.yielded_reasoning = yielded_reasoning
+        self.yielded_tool_calls = yielded_tool_calls

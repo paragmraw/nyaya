@@ -90,9 +90,12 @@ async def test_openai_client_respects_remaining_budget_and_no_midstream_retry() 
         )
     assert mid_attempts["n"] == 1
 
-    # 429 exhausted maps to UpstreamStatusError(code="upstream_rate_limit")
+    # 429 exhausted after 3 bounded attempts maps to UpstreamStatusError(code="upstream_rate_limit")
+    rl_attempts = {"n": 0}
+
     def _always_429(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(429, text="rate limited")
+        rl_attempts["n"] += 1
+        return httpx.Response(429, text="rate limited", headers={"Retry-After": "0.05"})
 
     rl_client = OpenAICompatClient(
         settings,
@@ -106,6 +109,7 @@ async def test_openai_client_respects_remaining_budget_and_no_midstream_retry() 
             on_event=lambda _ev: None,
         )
     assert exc_info.value.code == "upstream_rate_limit"
+    assert rl_attempts["n"] == 3
 
     # Hung stream respects remaining_budget_s
     async def _slow_hang(_request: httpx.Request) -> httpx.Response:

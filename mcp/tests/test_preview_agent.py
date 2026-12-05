@@ -139,7 +139,13 @@ async def test_agent_empty_stream_raises_empty_response_error_event(mini_mcp) ->
     from nyaya.preview.llm_client import StreamTurnResult
     from nyaya.preview.mcp_bridge import FastMCPBridge
 
-    empty_llm = _ScriptedLLM([StreamTurnResult(content="", tool_calls=[], invalid_tool_calls=[], chunks=0)])
+    empty_llm = _ScriptedLLM(
+        [
+            StreamTurnResult(content="", tool_calls=[], invalid_tool_calls=[], chunks=0),
+            StreamTurnResult(content="", tool_calls=[], invalid_tool_calls=[], chunks=0),
+            StreamTurnResult(content="", tool_calls=[], invalid_tool_calls=[], chunks=0),
+        ]
+    )
     events = [
         ev
         async for ev in run_preview_turn(
@@ -150,6 +156,8 @@ async def test_agent_empty_stream_raises_empty_response_error_event(mini_mcp) ->
             rid="r2",
         )
     ]
+    assert len(empty_llm.calls) == 3
+    assert sum(1 for e in events if e.get("type") == "status" and e.get("msg") == "retrying") == 2
     err = next(e for e in events if e["type"] == "error")
     assert err["message"] == "empty_response"
     assert err["rid"] == "r2"
@@ -309,9 +317,8 @@ async def test_agent_handles_mixed_valid_and_invalid_tool_calls_and_scrubs_error
     assert "invalid_tool_arguments" in bad_msg["content"]
     assert events[-1] == {"type": "done"}
 
-    secret_llm = _ScriptedLLM(
-        [httpx.ConnectError("Failed connecting to https://user:supersecret@api.example.com/v1?api_key=xyz")]
-    )
+    secret_err = httpx.ConnectError("Failed connecting to https://user:supersecret@api.example.com/v1?api_key=xyz")
+    secret_llm = _ScriptedLLM([secret_err, secret_err, secret_err])
     err_events = [
         ev
         async for ev in run_preview_turn(
@@ -322,6 +329,7 @@ async def test_agent_handles_mixed_valid_and_invalid_tool_calls_and_scrubs_error
             rid="r_secret",
         )
     ]
+    assert len(secret_llm.calls) == 3
     err = next(e for e in err_events if e["type"] == "error")
     assert "supersecret" not in err["detail"]
     assert "api_key=xyz" not in err["detail"]
