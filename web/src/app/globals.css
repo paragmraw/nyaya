@@ -326,32 +326,34 @@ body.home .lead { max-width: 46ch; }
   box-shadow: 0 6px 20px -8px color-mix(in oklch, black 55%, transparent);
 }
 
-/* Brand lockup */
+/* Brand lockup (original calligraphic /logo.svg adapted for Paper & Slate Ink) */
 .topnav .logo {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
   min-height: 36px;
   padding-inline: 2px;
   border-radius: var(--radius);
-  color: var(--fg);
-  flex-shrink: 0;
-  transition: color 0.15s ease;
-}
-.topnav .logo:hover {
-  color: var(--accent);
-}
-.topnav .logo-mark {
-  width: 22px;
-  height: 22px;
   flex-shrink: 0;
 }
-.topnav .logo-wordmark {
-  font-family: var(--font-display);
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: -0.025em;
-  line-height: 1;
+.topnav .logo img {
+  height: 28px;
+  width: auto;
+  display: block;
+  filter: brightness(1.04) contrast(1.12);
+  mix-blend-mode: multiply;
+}
+.topnav-sticky .logo img {
+  height: 30px;
+}
+html[data-theme="dark"] .topnav .logo img {
+  filter: brightness(1.04) contrast(1.12) invert(1);
+  mix-blend-mode: screen;
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) .topnav .logo img {
+    filter: brightness(1.04) contrast(1.12) invert(1);
+    mix-blend-mode: screen;
+  }
 }
 
 /* Zero-shift primary navigation */
@@ -1683,7 +1685,7 @@ html[data-theme="dark"] .chat-head .ch-logo { filter: invert(0.92) hue-rotate(18
   .topnav-mcp-btn { padding-inline: 9px; }
   .topnav .menu-toggle { display: flex; }
   .topnav-inner { justify-content: flex-start; padding-inline: var(--gap-md); gap: 10px; }
-  .topnav .logo-wordmark { font-size: 16px; }
+  .topnav .logo img { height: 26px; }
   .topnav-popover { right: 12px; }
   .topnav .mobile-nav {
     display: grid;
@@ -1912,7 +1914,7 @@ html[data-theme="dark"] .chat-head .ch-logo { filter: invert(0.92) hue-rotate(18
   .chat-shell.chat-streaming .msg.bot:last-child .bubble::after { animation: none; }
   .tool-panel { animation: none; }
   .btn, .mcp-card, .tag, .cap-table tbody tr, .corpus-table tbody tr,
-  .pipe-card, .stack-row, .tool-row, .filter-chip, .topnav, .topnav .logo,
+  .pipe-card, .stack-row, .tool-row, .filter-chip, .topnav,
   .topnav-nav a, .topnav-icon-btn, .topnav-text-btn, .topnav-mcp-btn,
   .topnav-studio-cta, .topnav-breadcrumb-link, .topnav-popover-close,
   .topnav-legal-item, .skip-link, .inline-cite, .source-card, .pipe-step { transition: none; }

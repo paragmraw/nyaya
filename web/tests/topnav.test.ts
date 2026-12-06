@@ -89,10 +89,9 @@ test("Topnav.tsx preserves structural, accessibility, and Concept C invariants",
   assert.ok(topnav.includes('aria-label="Primary"'), 'missing aria-label="Primary"');
   assert.ok(topnav.includes('aria-label="Breadcrumb"'), 'missing aria-label="Breadcrumb"');
 
-  // Inline SVG BrandMark instead of external /logo.svg asset
-  assert.ok(topnav.includes("function BrandMark()"), "missing inline BrandMark component");
-  assert.ok(topnav.includes("<BrandMark />"), "Topnav must render <BrandMark />");
-  assert.ok(!topnav.includes("/logo.svg"), "Topnav must not reference /logo.svg");
+  // Original calligraphic /logo.svg asset (inverted/blended for light & dark themes)
+  assert.ok(topnav.includes('src="/logo.svg"'), "Topnav must render /logo.svg");
+  assert.ok(!topnav.includes("BrandMark"), "Topnav must not use custom BrandMark SVG");
 
   // McpConfig popover integration
   assert.ok(
@@ -141,6 +140,22 @@ test("globals.css fixes no-JS dark theme icon fallback and styles Topnav classes
     darkFallbackBlock[0],
     /html:not\(\[data-theme="light"\]\):not\(\[data-theme="dark"\]\)\s+\.theme-icon-sun\s*\{\s*display:\s*block;\s*\}/,
     "no-JS dark theme fallback must show .theme-icon-sun",
+  );
+
+  assert.match(
+    css,
+    /\.topnav\s+\.logo\s+img\s*\{[^}]*mix-blend-mode:\s*multiply;/,
+    "light mode .topnav .logo img must use mix-blend-mode: multiply",
+  );
+  assert.match(
+    css,
+    /html\[data-theme="dark"\]\s+\.topnav\s+\.logo\s+img\s*\{[^}]*invert\(1\)[^}]*mix-blend-mode:\s*screen;/,
+    "dark mode .topnav .logo img must invert(1) and use mix-blend-mode: screen",
+  );
+  assert.match(
+    css,
+    /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[\s\S]*html:not\(\[data-theme="light"\]\)\s+\.topnav\s+\.logo\s+img\s*\{[^}]*invert\(1\)[^}]*mix-blend-mode:\s*screen;/,
+    "OS dark preference fallback must invert(1) and use mix-blend-mode: screen on .topnav .logo img",
   );
 
   for (const selector of [

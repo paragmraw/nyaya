@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import Image from "next/image";
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { API_VERSION } from "@/lib/site";
@@ -48,35 +49,6 @@ function ThemeIcon({ variant }: { variant: "sun" | "moon" }) {
   ) : (
     <svg className="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
       <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-    </svg>
-  );
-}
-
-function BrandMark() {
-  return (
-    <svg
-      className="logo-mark"
-      width="22"
-      height="22"
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path
-        d="M12 4.5V19.5M8.5 19.5H15.5M5 7.5H19"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-      />
-      <path
-        d="M5 7.5L3 13H7L5 7.5M3 13C3 14.1 3.9 15 5 15C6.1 15 7 14.1 7 13M19 7.5L17 13H21L19 7.5M17 13C17 14.1 17.9 15 19 15C20.1 15 21 14.1 21 13"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle cx="12" cy="7.5" r="2" fill="var(--accent)" />
     </svg>
   );
 }
@@ -357,8 +329,14 @@ export default function Topnav() {
     >
       <div className="container topnav-inner">
         <Link href="/" className="logo" aria-label="Nyaya Home">
-          <BrandMark />
-          <span className="logo-wordmark">Nyaya</span>
+          <Image
+            src="/logo.svg"
+            alt="Nyaya"
+            width={86}
+            height={30}
+            priority
+            sizes="86px"
+          />
         </Link>
         <nav className="topnav-nav" aria-label="Primary">
           {PRIMARY_NAV_LINKS.map((l) => renderNavLink(l, current))}
