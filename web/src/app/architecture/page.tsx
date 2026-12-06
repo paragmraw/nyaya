@@ -98,7 +98,7 @@ export default function ArchitecturePage() {
             <div className="section-head">
               <h2>MCP server (stdio &amp; Streamable HTTP)</h2>
               <p className="sec-desc">
-                Connect Claude Desktop, Cursor, opencode, or Antigravity locally over <code>stdio</code> via <code>uvx nyaya-mcp</code> (zero secrets, private client files stay on disk) or over Streamable HTTP at <code>/mcp</code>.
+                Connect Claude, Gemini, ChatGPT, Cursor, opencode, or Antigravity locally over <code>stdio</code> via <code>uvx nyaya-mcp</code> (zero secrets, private client files stay on disk) or over Streamable HTTP at <code>/mcp</code>.
               </p>
             </div>
 

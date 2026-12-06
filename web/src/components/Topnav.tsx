@@ -476,7 +476,7 @@ export default function Topnav() {
           <div className="topnav-popover-head">
             <div>
               <div className="topnav-popover-title">Connect Nyaya MCP</div>
-              <div className="topnav-popover-sub">15 tools · v{API_VERSION}</div>
+              <div className="topnav-popover-sub">15 tools · zero auth · v{API_VERSION}</div>
             </div>
             <button
               type="button"
@@ -491,7 +491,7 @@ export default function Topnav() {
             <McpConfig variant="block" />
           </div>
           <div className="topnav-popover-foot">
-            <span>Claude Desktop · Cursor · Antigravity</span>
+            <span>Claude · Gemini · ChatGPT · Local · Remote</span>
             <Link href="/architecture/" onClick={closeAll}>
               Full guide →
             </Link>
@@ -518,7 +518,7 @@ export default function Topnav() {
             <div className="mobile-mcp-card">
               <div>
                 <div className="topnav-popover-title">Connect MCP</div>
-                <div className="topnav-popover-sub">uvx nyaya-mcp · /mcp HTTP</div>
+                <div className="topnav-popover-sub">Claude · Gemini · ChatGPT · uvx · /mcp</div>
               </div>
               <button
                 type="button"
