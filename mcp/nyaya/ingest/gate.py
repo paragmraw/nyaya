@@ -61,7 +61,7 @@ _LANDMARK_SPECS: tuple[tuple[str, str], ...] = (
     ("(2017) 10 SCC 1", "sc:2017:puttaswamy"),
 )
 _LANDMARK_MIN_CHARS = 500_000
-_LANDMARK_MAX_PDF_BYTES = 50 * 1024 * 1024
+_LANDMARK_MAX_PDF_BYTES = 200 * 1024 * 1024
 _LANDMARK_MAX_PDF_PAGES = 1200
 
 # 1. Golden Constitutional Amendments (1st through 106th historical pins)
@@ -580,7 +580,7 @@ def _fetch_s3_pdf_bytes(url: str) -> bytes:
                     cl_int = -1
                 if cl_int > _LANDMARK_MAX_PDF_BYTES:
                     raise ValueError(
-                        f"Landmark PDF Content-Length {cl_int} exceeds 50 MiB cap."
+                        f"Landmark PDF Content-Length {cl_int} exceeds 200 MiB cap."
                     )
             buf = bytearray()
             for chunk in resp.iter_bytes(65_536):
@@ -588,7 +588,7 @@ def _fetch_s3_pdf_bytes(url: str) -> bytes:
                     continue
                 buf.extend(chunk)
                 if len(buf) > _LANDMARK_MAX_PDF_BYTES:
-                    raise ValueError("Streamed landmark PDF exceeds 50 MiB size limit.")
+                    raise ValueError("Streamed landmark PDF exceeds 200 MiB size limit.")
             return bytes(buf)
 
 

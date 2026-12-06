@@ -30,6 +30,10 @@ RATE_ANALYTICS_PER_MIN = 20
 RATE_CHAT_PER_MIN = 15
 RATE_BODY_MAX_BYTES = 1_048_576
 
+DEFAULT_MAX_PDF_BYTES = 200 * 1024 * 1024
+MIN_MAX_PDF_BYTES = 1 * 1024 * 1024
+MAX_MAX_PDF_BYTES = 512 * 1024 * 1024
+
 DOTENV_ENV_VAR = "NYAYA_DOTENV"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -120,6 +124,7 @@ class Settings:
     embedding_model: str | None = None
     live_docket_api_url: str | None = None
     live_docket_api_key: str | None = None
+    max_pdf_bytes: int = DEFAULT_MAX_PDF_BYTES
 
     @property
     def has_bucket_config(self) -> bool:
@@ -149,6 +154,7 @@ class Settings:
             "embedding_model": self.embedding_model,
             "live_docket_api_url": self.live_docket_api_url,
             "live_docket_api_key": "***" if self.live_docket_api_key else None,
+            "max_pdf_bytes": self.max_pdf_bytes,
         }
 
 
@@ -192,6 +198,19 @@ def get_settings() -> Settings:
     ext_dir_raw = os.environ.get("NYAYA_DUCKDB_EXT_DIR")
     duckdb_ext_dir = Path(ext_dir_raw) if ext_dir_raw else _default_duckdb_ext_dir()
 
+    max_pdf_raw = os.environ.get("NYAYA_MAX_PDF_BYTES", str(DEFAULT_MAX_PDF_BYTES))
+    try:
+        max_pdf_bytes = int(max_pdf_raw)
+    except ValueError:
+        raise ConfigurationError(
+            f"NYAYA_MAX_PDF_BYTES must be an integer, got {max_pdf_raw!r}"
+        ) from None
+    if not MIN_MAX_PDF_BYTES <= max_pdf_bytes <= MAX_MAX_PDF_BYTES:
+        raise ConfigurationError(
+            f"NYAYA_MAX_PDF_BYTES must be in range {MIN_MAX_PDF_BYTES}-{MAX_MAX_PDF_BYTES}, "
+            f"got {max_pdf_bytes}"
+        ) from None
+
     return Settings(
         data_dir=data_dir,
         cache_dir=cache_dir,
@@ -220,6 +239,7 @@ def get_settings() -> Settings:
         ).strip()
         or None,
         live_docket_api_key=(os.environ.get("NYAYA_LIVE_DOCKET_API_KEY") or "").strip() or None,
+        max_pdf_bytes=max_pdf_bytes,
     )
 
 
