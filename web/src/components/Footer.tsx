@@ -5,6 +5,7 @@ import { useCallback } from "react";
 import { usePathname } from "next/navigation";
 import { API_VERSION } from "@/lib/site";
 import { REPO_URL } from "@/lib/legal-facts";
+import { LEGAL_LINKS } from "@/lib/nav";
 
 // Product links in the first nav; legal/help/meta links in the second.
 // Exported for tests/legal-pages.test.ts (site-link route validation).
@@ -15,14 +16,7 @@ export const FOOTER_LINKS = [
   { href: "/architecture/", label: "Architecture" },
   { href: REPO_URL, label: "GitHub", external: true },
 ];
-export const SITE_LINKS = [
-  { href: "/privacy/", label: "Privacy" },
-  { href: "/terms/", label: "Terms" },
-  { href: "/disclaimer/", label: "Disclaimer" },
-  { href: "/faq/", label: "FAQ" },
-  { href: "/contact/", label: "Contact" },
-  { href: "/accessibility/", label: "Accessibility" },
-];
+export const SITE_LINKS = LEGAL_LINKS.map(({ href, label }) => ({ href, label }));
 
 export default function Footer() {
   const pathname = usePathname();
