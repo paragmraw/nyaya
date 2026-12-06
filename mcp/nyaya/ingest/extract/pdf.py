@@ -1,5 +1,5 @@
 """Apache-2.0 `pypdfium2` page-tracked PDF extractor with `%PDF-` magic check,
-50 MiB / 1200-page bomb guard, and scanned-PDF quality detection.
+200 MiB / 1200-page bomb guard, and scanned-PDF quality detection.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import pypdfium2 as pdfium
 
 from .ocr import OcrEngine, get_default_ocr_engine, render_pdf_page_to_png
 
-MAX_PDF_BYTES = 50 * 1024 * 1024
+MAX_PDF_BYTES = 200 * 1024 * 1024
 MAX_PDF_PAGES = 1200
 MIN_CHARS_PER_PAGE = 100.0
 
@@ -71,27 +71,25 @@ def _assemble_pages(raw_pages: list[str]) -> tuple[str, list[ExtractedPage], int
     return "".join(parts), pages, total_non_ws
 
 
-def extract_pdf_bytes(
-    pdf_bytes: bytes,
-    *,
-    max_bytes: int = MAX_PDF_BYTES,
-    max_pages: int = MAX_PDF_PAGES,
-    min_chars_per_page: float = MIN_CHARS_PER_PAGE,
-    enable_ocr: bool = False,
-    ocr_engine: OcrEngine | None = None,
-) -> PdfExtractionResult:
-    """Validate and extract text page-by-page from raw PDF bytes using `pypdfium2`."""
-    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
-        raise PdfExtractionError(
-            "Invalid PDF magic header: payload does not start with '%PDF-' (possible HTML placeholder)."
-        )
-    if len(pdf_bytes) > max_bytes:
-        raise PdfExtractionError(
-            f"PDF payload size ({len(pdf_bytes)} bytes) exceeds 50 MiB cap ({max_bytes} bytes)."
-        )
+def _fmt_bytes_cap(n_bytes: int) -> str:
+    mib = 1024 * 1024
+    if n_bytes >= mib and n_bytes % mib == 0:
+        return f"{n_bytes // mib} MiB"
+    if n_bytes >= mib:
+        return f"{n_bytes / mib:.1f} MiB"
+    return f"{n_bytes} bytes"
 
+
+def _extract_from_pdf_doc(
+    pdf_source: bytes | Path,
+    *,
+    max_pages: int,
+    min_chars_per_page: float,
+    enable_ocr: bool,
+    ocr_engine: OcrEngine | None,
+) -> PdfExtractionResult:
     try:
-        doc = pdfium.PdfDocument(pdf_bytes)
+        doc = pdfium.PdfDocument(pdf_source)
     except Exception as exc:
         raise PdfExtractionError(f"pypdfium2 failed to open PDF: {exc}") from exc
 
@@ -158,6 +156,33 @@ def extract_pdf_bytes(
         doc.close()
 
 
+def extract_pdf_bytes(
+    pdf_bytes: bytes,
+    *,
+    max_bytes: int = MAX_PDF_BYTES,
+    max_pages: int = MAX_PDF_PAGES,
+    min_chars_per_page: float = MIN_CHARS_PER_PAGE,
+    enable_ocr: bool = False,
+    ocr_engine: OcrEngine | None = None,
+) -> PdfExtractionResult:
+    """Validate and extract text page-by-page from raw PDF bytes using `pypdfium2`."""
+    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
+        raise PdfExtractionError(
+            "Invalid PDF magic header: payload does not start with '%PDF-' (possible HTML placeholder)."
+        )
+    if len(pdf_bytes) > max_bytes:
+        raise PdfExtractionError(
+            f"PDF payload size ({len(pdf_bytes)} bytes) exceeds {_fmt_bytes_cap(max_bytes)} cap ({max_bytes} bytes)."
+        )
+    return _extract_from_pdf_doc(
+        pdf_bytes,
+        max_pages=max_pages,
+        min_chars_per_page=min_chars_per_page,
+        enable_ocr=enable_ocr,
+        ocr_engine=ocr_engine,
+    )
+
+
 def extract_pdf_file(
     path: Path | str,
     *,
@@ -167,16 +192,21 @@ def extract_pdf_file(
     enable_ocr: bool = False,
     ocr_engine: OcrEngine | None = None,
 ) -> PdfExtractionResult:
-    """Read a PDF file from disk (checking size before full read) and extract text."""
+    """Validate a PDF file on disk (size and `%PDF-` header) and extract text via file-backed `pypdfium2`."""
     fpath = Path(path)
     size = fpath.stat().st_size
     if size > max_bytes:
         raise PdfExtractionError(
-            f"PDF file {fpath} size ({size} bytes) exceeds 50 MiB cap ({max_bytes} bytes)."
+            f"PDF file {fpath} size ({size} bytes) exceeds {_fmt_bytes_cap(max_bytes)} cap ({max_bytes} bytes)."
         )
-    return extract_pdf_bytes(
-        fpath.read_bytes(),
-        max_bytes=max_bytes,
+    with fpath.open("rb") as fh:
+        header = fh.read(5)
+    if header != b"%PDF-":
+        raise PdfExtractionError(
+            "Invalid PDF magic header: payload does not start with '%PDF-' (possible HTML placeholder)."
+        )
+    return _extract_from_pdf_doc(
+        fpath,
         max_pages=max_pages,
         min_chars_per_page=min_chars_per_page,
         enable_ocr=enable_ocr,

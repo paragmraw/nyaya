@@ -130,7 +130,7 @@ async def test_pdf_fetcher_rejects_html_404_and_oversized_and_scanned(tmp_path: 
     finally:
         await fetcher_html.aclose()
 
-    # 2. >50 MiB stream cap rejected
+    # 2. >200 MiB stream cap rejected
     big_client = httpx.AsyncClient(
         transport=httpx.MockTransport(
             lambda req: httpx.Response(
@@ -146,7 +146,7 @@ async def test_pdf_fetcher_rejects_html_404_and_oversized_and_scanned(tmp_path: 
         with pytest.raises(PdfFetchError) as exc_info2:
             await fetcher_big.fetch_and_read(_meta(), mode="overview")
         assert exc_info2.value.reason == "size_limit"
-        assert "50 MiB" in str(exc_info2.value)
+        assert "200 MiB" in str(exc_info2.value)
     finally:
         await fetcher_big.aclose()
 
@@ -420,10 +420,10 @@ def test_paragraph_bm25_downweights_counsel_and_skips_counsel_neighbors() -> Non
     assert 3 not in hit_indices
 
 
-def test_pdf_caps_raised_to_50mib_and_1200_pages() -> None:
-    assert MAX_PDF_BYTES == 50 * 1024 * 1024
+def test_pdf_caps_raised_to_200mib_and_1200_pages() -> None:
+    assert MAX_PDF_BYTES == 200 * 1024 * 1024
     assert MAX_PDF_PAGES == 1200
-    assert EXTRACT_MAX_PDF_BYTES == 50 * 1024 * 1024
+    assert EXTRACT_MAX_PDF_BYTES == 200 * 1024 * 1024
     assert EXTRACT_MAX_PDF_PAGES == 1200
 
     # A 501-page PDF (above the old 500-page cap) now extracts cleanly under enforce_page_cap=True
@@ -450,5 +450,5 @@ def test_pdf_caps_raised_to_50mib_and_1200_pages() -> None:
     with pytest.raises(PdfExtractionError, match="1200"):
         extract_pdf_bytes(pdf_1201)
 
-    with pytest.raises(PdfExtractionError, match="50 MiB"):
+    with pytest.raises(PdfExtractionError, match="50 bytes cap"):
         extract_pdf_bytes(b"%PDF-1.4\n" + b"0" * 100, max_bytes=50)

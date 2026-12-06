@@ -417,6 +417,7 @@ def get_pdf_fetcher() -> PdfFetcher:
                 cache_dir=settings.cache_dir,
                 offline_only=settings.offline_only,
                 enable_ocr=settings.enable_ocr,
+                max_pdf_bytes=settings.max_pdf_bytes,
             )
         return _pdf_fetcher
 
