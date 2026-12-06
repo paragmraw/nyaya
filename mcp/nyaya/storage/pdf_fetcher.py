@@ -590,6 +590,7 @@ def _extract_pdf_sync(
     enforce_page_cap: bool = False,
     overview_only: bool = False,
     precomputed_sha256: str | None = None,
+    _cleanup_on_exit: list[bool] | None = None,
 ) -> dict[str, Any]:
     doc = pdfium.PdfDocument(pdf_source)
     try:
@@ -716,6 +717,8 @@ def _extract_pdf_sync(
         }
     finally:
         doc.close()
+        if _cleanup_on_exit is not None and _cleanup_on_exit[0] and isinstance(pdf_source, Path):
+            pdf_source.unlink(missing_ok=True)
 
 
 class _DiskZstdLru:
@@ -807,6 +810,27 @@ class _DiskZstdLru:
                 con.close()
 
 
+_CONTENT_RANGE_RE = re.compile(
+    r"^bytes\s+(?:(?P<start>\d+)-(?P<end>\d+)|\*)/(?P<total>\d+|\*)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_content_range(
+    cr_raw: str | None,
+) -> tuple[int | None, int | None, int | None] | None:
+    """Parse ``Content-Range`` into ``(start, end, total)``, returning None if invalid."""
+    if not cr_raw:
+        return None
+    m = _CONTENT_RANGE_RE.match(cr_raw.strip())
+    if not m:
+        return None
+    start = int(m.group("start")) if m.group("start") is not None else None
+    end = int(m.group("end")) if m.group("end") is not None else None
+    total = int(m.group("total")) if m.group("total") != "*" else None
+    return start, end, total
+
+
 @dataclass
 class _LoopGateState:
     cond: asyncio.Condition
@@ -839,7 +863,9 @@ class _DownloadAdmissionGate:
         if state.active_count == 0 and state.waiters == 0 and self._states.get(loop_id) is state:
             self._states.pop(loop_id, None)
 
-    async def acquire(self, initial_bytes: int) -> int:
+    async def acquire(
+        self, initial_bytes: int, reserved_box: list[int] | None = None
+    ) -> int:
         reserve = min(max(1, initial_bytes), self.max_inflight_bytes)
         loop_id, state = self._get_state()
         async with state.cond:
@@ -855,6 +881,8 @@ class _DownloadAdmissionGate:
                     await state.cond.wait()
                 state.active_count += 1
                 state.active_bytes += reserve
+                if reserved_box is not None:
+                    reserved_box[0] = reserve
                 return reserve
             finally:
                 state.waiters -= 1
@@ -871,33 +899,68 @@ class _DownloadAdmissionGate:
             and (state.active_bytes - current_reserved + target) > self.max_inflight_bytes
         )
 
-    async def upgrade(self, current_reserved: int, actual_bytes: int) -> int:
+    async def upgrade(
+        self,
+        current_reserved: int,
+        actual_bytes: int,
+        reserved_box: list[int] | None = None,
+    ) -> int:
         target = min(max(current_reserved, actual_bytes), self.max_inflight_bytes)
         if target <= current_reserved:
             return current_reserved
         loop_id, state = self._get_state()
         async with state.cond:
+            if (
+                state.active_count <= 1
+                or (state.active_bytes - current_reserved + target) <= self.max_inflight_bytes
+            ):
+                state.active_bytes += target - current_reserved
+                if reserved_box is not None:
+                    reserved_box[0] = target
+                return target
+            # Drop current slot & reservation before waiting so concurrent large PDFs cannot deadlock
+            state.active_count = max(0, state.active_count - 1)
+            state.active_bytes = max(0, state.active_bytes - max(0, current_reserved))
+            if reserved_box is not None:
+                reserved_box[0] = 0
+            state.cond.notify_all()
             state.waiters += 1
             try:
-                while (
-                    state.active_count > 1
-                    and (state.active_bytes - current_reserved + target) > self.max_inflight_bytes
+                while not (
+                    state.active_count < self.max_concurrent
+                    and (
+                        state.active_count == 0
+                        or state.active_bytes + target <= self.max_inflight_bytes
+                    )
                 ):
                     await state.cond.wait()
-                state.active_bytes += target - current_reserved
+                state.active_count += 1
+                state.active_bytes += target
+                if reserved_box is not None:
+                    reserved_box[0] = target
                 return target
             finally:
                 state.waiters -= 1
                 self._maybe_evict(loop_id, state)
 
-    async def release(self, reserved: int) -> None:
+    async def release(self, reserved: list[int] | int) -> None:
+        if isinstance(reserved, list):
+            amount = reserved[0]
+            if amount <= 0:
+                return
+        else:
+            amount = reserved
         loop_id = id(asyncio.get_running_loop())
         state = self._states.get(loop_id)
         if state is None:
+            if isinstance(reserved, list):
+                reserved[0] = 0
             return
         async with state.cond:
             state.active_count = max(0, state.active_count - 1)
-            state.active_bytes = max(0, state.active_bytes - max(0, reserved))
+            state.active_bytes = max(0, state.active_bytes - max(0, amount))
+            if isinstance(reserved, list):
+                reserved[0] = 0
             state.cond.notify_all()
             self._maybe_evict(loop_id, state)
 
@@ -935,6 +998,22 @@ class DirectS3PdfFetcher:
             max_inflight_bytes=max_inflight_bytes,
         )
         self._inflight: dict[tuple[int, str], tuple[asyncio.Event, list[Any]]] = {}
+        self._swept_stale_parts = False
+
+    def _prepare_tmp_dir(self) -> None:
+        self._tmp_dir.mkdir(parents=True, exist_ok=True)
+        if not self._swept_stale_parts:
+            self._swept_stale_parts = True
+            cutoff = time.time() - 3600.0
+            try:
+                for p in self._tmp_dir.glob("*.pdf.part"):
+                    try:
+                        if p.stat().st_mtime < cutoff:
+                            p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
 
     async def _download_pdf_to_tempfile(
         self,
@@ -948,7 +1027,7 @@ class DirectS3PdfFetcher:
                 "PDF network fetch disabled in offline_only mode.",
                 reason="http_error",
             )
-        self._tmp_dir.mkdir(parents=True, exist_ok=True)
+        self._prepare_tmp_dir()
         tmp_file = tempfile.NamedTemporaryFile(
             mode="wb",
             prefix="nyaya_pdf_",
@@ -963,15 +1042,26 @@ class DirectS3PdfFetcher:
         magic_buf = bytearray()
         expected_total: int | None = None
         etag: str | None = None
-        budget_upgraded = False
         attempt = 0
+        resets = 0
+
+        def _reset_stream_state() -> None:
+            nonlocal written, hasher, checked_magic, magic_buf, expected_total, etag
+            tmp_file.seek(0)
+            tmp_file.truncate(0)
+            written = 0
+            hasher = hashlib.sha256()
+            checked_magic = False
+            magic_buf = bytearray()
+            expected_total = None
+            etag = None
 
         try:
             while True:
                 req_headers: dict[str, str] = {}
                 if written > 0:
                     req_headers["Range"] = f"bytes={written}-"
-                    if etag:
+                    if etag and not etag.strip().startswith("W/"):
                         req_headers["If-Range"] = etag
 
                 upgrade_needed = False
@@ -991,43 +1081,61 @@ class DirectS3PdfFetcher:
                         else:
                             if resp.status_code == 206:
                                 cr_raw = resp.headers.get("Content-Range")
-                                if cr_raw is not None:
-                                    cr_clean = cr_raw.strip()
-                                    if not cr_clean.startswith(f"bytes {written}-"):
-                                        tmp_file.seek(0)
-                                        tmp_file.truncate(0)
-                                        written = 0
-                                        hasher = hashlib.sha256()
-                                        checked_magic = False
-                                        magic_buf = bytearray()
-                                        expected_total = None
-                                        if attempt < self.max_download_retries:
-                                            attempt += 1
-                                            continue
+                                parsed_cr = _parse_content_range(cr_raw)
+                                resp_etag = resp.headers.get("ETag")
+                                cr_mismatch = (
+                                    parsed_cr is None
+                                    or parsed_cr[0] != written
+                                    or (
+                                        expected_total is not None
+                                        and parsed_cr[2] is not None
+                                        and parsed_cr[2] != expected_total
+                                    )
+                                    or (
+                                        etag is not None
+                                        and resp_etag is not None
+                                        and resp_etag != etag
+                                    )
+                                )
+                                if cr_mismatch:
+                                    if resets < self.max_download_retries:
+                                        resets += 1
+                                        _reset_stream_state()
+                                        continue
+                                    raise PdfFetchError(
+                                        f"PDF endpoint returned incompatible Content-Range {cr_raw!r} for {url}",
+                                        reason="http_error",
+                                    )
+                                assert parsed_cr is not None
+                                cr_total = parsed_cr[2]
+                                if cr_total is not None:
+                                    if cr_total > self.max_pdf_bytes:
                                         raise PdfFetchError(
-                                            f"PDF endpoint returned mismatched Content-Range {cr_raw!r} for {url}",
-                                            reason="http_error",
+                                            f"PDF Content-Length {cr_total} exceeds {_fmt_mib(self.max_pdf_bytes)} cap.",
+                                            reason="size_limit",
                                         )
-                                    if "/" in cr_clean:
-                                        total_part = cr_clean.rsplit("/", 1)[1].strip()
-                                        if total_part.isdigit():
-                                            cr_total = int(total_part)
-                                            if cr_total > self.max_pdf_bytes:
-                                                raise PdfFetchError(
-                                                    f"PDF Content-Length {cr_total} exceeds {_fmt_mib(self.max_pdf_bytes)} cap.",
-                                                    reason="size_limit",
-                                                )
-                                            expected_total = cr_total
+                                    expected_total = cr_total
                             elif resp.status_code == 200:
-                                tmp_file.seek(0)
-                                tmp_file.truncate(0)
-                                written = 0
-                                hasher = hashlib.sha256()
-                                checked_magic = False
-                                magic_buf = bytearray()
-                                expected_total = None
+                                if resets < self.max_download_retries:
+                                    resets += 1
+                                    _reset_stream_state()
+                                else:
+                                    raise PdfFetchError(
+                                        f"PDF endpoint ignored Range retries repeatedly for {url}",
+                                        reason="http_error",
+                                    )
                             elif resp.status_code == 416:
-                                if expected_total is not None and written == expected_total:
+                                parsed_416 = _parse_content_range(resp.headers.get("Content-Range"))
+                                total_416 = parsed_416[2] if parsed_416 is not None else None
+                                if (
+                                    (expected_total is not None and written == expected_total)
+                                    or (
+                                        total_416 is not None
+                                        and written == total_416
+                                        and written >= 5
+                                        and checked_magic
+                                    )
+                                ):
                                     break
                                 raise PdfFetchError(
                                     f"PDF endpoint returned HTTP 416 for {url}",
@@ -1047,6 +1155,11 @@ class DirectS3PdfFetcher:
                                 cl_int = int(cl_raw)
                             except ValueError:
                                 cl_int = None
+                            if cl_int is not None and cl_int < 0:
+                                raise PdfFetchError(
+                                    f"PDF endpoint returned negative Content-Length {cl_raw!r}.",
+                                    reason="http_error",
+                                )
 
                         if resp.status_code == 200:
                             if cl_int is not None:
@@ -1071,27 +1184,22 @@ class DirectS3PdfFetcher:
                                 )
                             if expected_total is None and total_bytes is not None:
                                 expected_total = total_bytes
-                            if resp.headers.get("ETag"):
+                            if etag is None and resp.headers.get("ETag"):
                                 etag = resp.headers.get("ETag")
 
                         if total_bytes is not None:
-                            if (
-                                not budget_upgraded
-                                and self._admission.needs_wait_for_upgrade(reserved_bytes, total_bytes)
-                            ):
+                            if self._admission.needs_wait_for_upgrade(reserved_bytes, total_bytes):
                                 upgrade_needed = True
                                 upgrade_target = total_bytes
-                                budget_upgraded = True
                             elif total_bytes > reserved_bytes:
                                 reserved_bytes = await self._admission.upgrade(
-                                    reserved_bytes, total_bytes
+                                    reserved_bytes,
+                                    total_bytes,
+                                    reserved_box=_reserved_box,
                                 )
-                                if _reserved_box is not None:
-                                    _reserved_box[0] = reserved_bytes
-                                budget_upgraded = True
 
                         if not upgrade_needed:
-                            async for chunk in resp.aiter_bytes(STREAM_CHUNK_BYTES):
+                            async for chunk in resp.aiter_bytes():
                                 if not chunk:
                                     continue
                                 if not checked_magic:
@@ -1139,9 +1247,11 @@ class DirectS3PdfFetcher:
                     raise PdfFetchError(f"S3 PDF HTTP error: {exc}", reason="http_error") from exc
 
                 if upgrade_needed:
-                    reserved_bytes = await self._admission.upgrade(reserved_bytes, upgrade_target)
-                    if _reserved_box is not None:
-                        _reserved_box[0] = reserved_bytes
+                    reserved_bytes = await self._admission.upgrade(
+                        reserved_bytes,
+                        upgrade_target,
+                        reserved_box=_reserved_box,
+                    )
                     continue
 
                 if expected_total is not None and written < expected_total:
@@ -1275,28 +1385,33 @@ class DirectS3PdfFetcher:
                 overview_cache_key if (overview_mode and not has_slice) else effective_key
             )
             inflight_key = (id(asyncio.get_running_loop()), cache_slot)
-            existing_flight = self._inflight.get(inflight_key)
-            if existing_flight is not None:
-                event, holder = existing_flight
-                await event.wait()
-                if holder[1] is not None:
-                    raise holder[1]
-                extracted = holder[0]
-            else:
+            while True:
+                existing_flight = self._inflight.get(inflight_key)
+                if existing_flight is not None:
+                    event, holder = existing_flight
+                    await event.wait()
+                    if holder[2]:
+                        continue
+                    if holder[1] is not None:
+                        raise holder[1]
+                    extracted = holder[0]
+                    break
                 event = asyncio.Event()
-                holder = [None, None]
+                holder = [None, None, False]
                 self._inflight[inflight_key] = (event, holder)
                 try:
-                    reserved = await self._admission.acquire(
-                        min(INITIAL_RESERVATION_BYTES, self.max_pdf_bytes)
-                    )
-                    reserved_box = [reserved]
+                    reserved_box = [0]
                     tmp_path: Path | None = None
+                    cleanup_on_thread_exit = [False]
                     try:
-                        tmp_path, sha256_hex, _written_bytes, reserved = (
+                        await self._admission.acquire(
+                            min(INITIAL_RESERVATION_BYTES, self.max_pdf_bytes),
+                            reserved_box=reserved_box,
+                        )
+                        tmp_path, sha256_hex, _written_bytes, _ = (
                             await self._download_pdf_to_tempfile(
                                 url,
-                                reserved_bytes=reserved,
+                                reserved_bytes=reserved_box[0],
                                 _reserved_box=reserved_box,
                             )
                         )
@@ -1310,11 +1425,18 @@ class DirectS3PdfFetcher:
                             enforce_page_cap=enforce_page_cap,
                             overview_only=overview_mode,
                             precomputed_sha256=sha256_hex,
+                            _cleanup_on_exit=cleanup_on_thread_exit,
                         )
+                    except asyncio.CancelledError:
+                        cleanup_on_thread_exit[0] = True
+                        raise
                     finally:
                         if tmp_path is not None:
-                            tmp_path.unlink(missing_ok=True)
-                        await self._admission.release(reserved_box[0])
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                cleanup_on_thread_exit[0] = True
+                        await self._admission.release(reserved_box)
                     extracted = fresh_extracted
                     if extracted["extraction_quality"] != "scanned_image_only":
                         if overview_mode and extracted.get("overview_sliced"):
@@ -1322,6 +1444,10 @@ class DirectS3PdfFetcher:
                         else:
                             self.cache.put(effective_key, extracted)
                     holder[0] = extracted
+                    break
+                except asyncio.CancelledError:
+                    holder[2] = True
+                    raise
                 except BaseException as exc:
                     holder[1] = exc
                     raise

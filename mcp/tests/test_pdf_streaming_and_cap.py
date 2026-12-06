@@ -485,19 +485,19 @@ async def test_admission_gate_enforces_budget_for_concurrent_large_pdfs(
         if state is not None:
             max_observed_active_bytes = max(max_observed_active_bytes, state.active_bytes)
 
-    async def spy_acquire(initial_bytes: int) -> int:
-        res = await orig_acquire(initial_bytes)
+    async def spy_acquire(*args: Any, **kwargs: Any) -> int:
+        res = await orig_acquire(*args, **kwargs)
         _record_active()
         return res
 
-    async def spy_upgrade(current_reserved: int, actual_bytes: int) -> int:
-        res = await orig_upgrade(current_reserved, actual_bytes)
+    async def spy_upgrade(*args: Any, **kwargs: Any) -> int:
+        res = await orig_upgrade(*args, **kwargs)
         _record_active()
         return res
 
-    async def spy_release(reserved: int) -> None:
+    async def spy_release(*args: Any, **kwargs: Any) -> None:
         _record_active()
-        await orig_release(reserved)
+        await orig_release(*args, **kwargs)
 
     monkeypatch.setattr(fetcher._admission, "acquire", spy_acquire)
     monkeypatch.setattr(fetcher._admission, "upgrade", spy_upgrade)
@@ -623,3 +623,281 @@ def test_extract_pdf_file_uses_fpdf_load_document_and_avoids_read_bytes(
     with pytest.raises(PdfExtractionError, match="50 bytes cap"):
         extract_pdf_file(oversized_path, max_bytes=50)
     assert load_doc_calls == 1
+
+
+async def test_admission_gate_upgrade_concurrent_large_pdfs_no_deadlock() -> None:
+    gate = _DownloadAdmissionGate(max_concurrent=4, max_inflight_bytes=256)
+    boxes = [[0], [0], [0], [0]]
+    await asyncio.gather(
+        gate.acquire(16, reserved_box=boxes[0]),
+        gate.acquire(16, reserved_box=boxes[1]),
+        gate.acquire(16, reserved_box=boxes[2]),
+        gate.acquire(16, reserved_box=boxes[3]),
+    )
+    assert [b[0] for b in boxes] == [16, 16, 16, 16]
+
+    async def _worker(idx: int) -> int:
+        try:
+            upgraded = await gate.upgrade(boxes[idx][0], 245, reserved_box=boxes[idx])
+            assert upgraded == 245
+            return upgraded
+        finally:
+            await gate.release(boxes[idx])
+
+    res = await asyncio.wait_for(
+        asyncio.gather(*(_worker(i) for i in range(4))),
+        timeout=3.0,
+    )
+    assert res == [245, 245, 245, 245]
+    assert gate._states == {}
+
+
+async def test_cancellation_during_extraction_releases_admission_and_cleans_part(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pdf_bytes = _sample_pdf("CancelDuringExtract")
+    in_extract = asyncio.Event()
+    allow_extract_finish = asyncio.Event()
+
+    orig_extract = pdf_fetcher_mod._extract_pdf_sync
+    loop = asyncio.get_running_loop()
+
+    def slow_extract(
+        pdf_source: bytes | Path,
+        *args: Any,
+        _cleanup_on_exit: list[bool] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        loop.call_soon_threadsafe(in_extract.set)
+        # Wait until main loop cancels the awaiting task
+        deadline = 0
+        while not allow_extract_finish.is_set() and deadline < 200:
+            import time as _t
+
+            _t.sleep(0.01)
+            deadline += 1
+        return orig_extract(
+            pdf_source,
+            *args,
+            _cleanup_on_exit=_cleanup_on_exit,
+            **kwargs,
+        )
+
+    orig_unlink = Path.unlink
+
+    def flaky_unlink(self: Path, missing_ok: bool = False) -> None:
+        # Simulate Windows sharing violation while thread still holds handle on first immediate unlink
+        if self.suffix == ".part" and not allow_extract_finish.is_set():
+            raise PermissionError("simulated WinError 32 handle in use")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(pdf_fetcher_mod, "_extract_pdf_sync", slow_extract)
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+
+    cache_dir = tmp_path / "cache"
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                headers={"Content-Length": str(len(pdf_bytes))},
+                content=pdf_bytes,
+            )
+        ),
+        follow_redirects=False,
+    )
+    fetcher = DirectS3PdfFetcher(cache_dir=cache_dir, client=client)
+    try:
+        task = asyncio.create_task(fetcher.fetch_and_read(_meta()))
+        await asyncio.wait_for(in_extract.wait(), timeout=3.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Gate capacity must already be released even though unlink hit PermissionError
+        assert fetcher._admission._states == {}
+
+        # Now let background thread finish doc.close() + _cleanup_on_exit cleanup
+        allow_extract_finish.set()
+        for _ in range(100):
+            if not list((cache_dir / "pdf_tmp").glob("*.part")):
+                break
+            await asyncio.sleep(0.01)
+        assert list((cache_dir / "pdf_tmp").glob("*.part")) == []
+    finally:
+        allow_extract_finish.set()
+        await fetcher.aclose()
+
+
+async def test_inflight_leader_cancellation_allows_follower_recovery(
+    tmp_path: Path,
+) -> None:
+    pdf_bytes = _sample_pdf("LeaderCancelRecovery")
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            async def paused_stream() -> AsyncIterator[bytes]:
+                yield pdf_bytes[:10]
+                started.set()
+                await proceed.wait()
+                yield pdf_bytes[10:]
+
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(len(pdf_bytes))},
+                stream=_CallbackByteStream(paused_stream),
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Length": str(len(pdf_bytes))},
+            content=pdf_bytes,
+        )
+
+    cache_dir = tmp_path / "cache"
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+    fetcher = DirectS3PdfFetcher(cache_dir=cache_dir, client=client)
+    meta = _meta(key="data/pdf/year=2024/english/inflight_cancel.pdf")
+    try:
+        leader = asyncio.create_task(fetcher.fetch_and_read(meta, mode="overview"))
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+        follower = asyncio.create_task(fetcher.fetch_and_read(meta, mode="overview"))
+        await asyncio.sleep(0.02)
+
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+
+        proceed.set()
+        res = await asyncio.wait_for(follower, timeout=5.0)
+        assert res.extraction_quality == "verified"
+        assert res.content_sha256 == hashlib.sha256(pdf_bytes).hexdigest()
+        assert fetcher._admission._states == {}
+    finally:
+        proceed.set()
+        await fetcher.aclose()
+
+
+async def test_range_resume_edge_cases_weak_etag_mismatched_206_416_negative_cl(
+    tmp_path: Path,
+) -> None:
+    pdf_bytes = _sample_pdf("RangeEdgeCases")
+    expected_sha = hashlib.sha256(pdf_bytes).hexdigest()
+    total = len(pdf_bytes)
+
+    # 1. Weak ETag not sent in If-Range, split %PDF- magic, mismatched 206 resets cleanly, then succeeds
+    step = 0
+    seen_if_ranges: list[str | None] = []
+
+    def handler_edges(request: httpx.Request) -> httpx.Response:
+        nonlocal step
+        step += 1
+        seen_if_ranges.append(request.headers.get("if-range"))
+        if step == 1:
+            async def drop_after_3() -> AsyncIterator[bytes]:
+                yield pdf_bytes[:3]  # Split %PDF- magic header across chunk + retry
+                raise httpx.RemoteProtocolError("drop after 3 bytes")
+
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(total), "ETag": 'W/"weak-v1"'},
+                stream=_CallbackByteStream(drop_after_3),
+            )
+        if step == 2:
+            # Mismatched 206 (wrong start offset) must trigger reset rather than stitch
+            return httpx.Response(
+                206,
+                headers={
+                    "Content-Range": f"bytes 0-{total - 1}/{total}",
+                    "Content-Length": str(total),
+                },
+                content=pdf_bytes,
+            )
+        # Step 3: full clean restart after reset
+        return httpx.Response(
+            200,
+            headers={"Content-Length": str(total), "ETag": '"strong-v2"'},
+            content=pdf_bytes,
+        )
+
+    cache_dir = tmp_path / "cache"
+    client1 = httpx.AsyncClient(transport=httpx.MockTransport(handler_edges), follow_redirects=False)
+    fetcher1 = DirectS3PdfFetcher(cache_dir=cache_dir, client=client1, max_download_retries=3)
+    try:
+        res = await fetcher1.fetch_and_read(_meta(key="data/pdf/year=2024/english/edge1.pdf"))
+        assert res.extraction_quality == "verified"
+        assert res.content_sha256 == expected_sha
+        # Step 2 followed W/"weak-v1", so If-Range must NOT have been sent
+        assert seen_if_ranges[1] is None
+    finally:
+        await fetcher1.aclose()
+
+    # 2. Truncated chunked response followed by 416 matching Content-Range: bytes */<total> succeeds
+    req_num = 0
+
+    def handler_416(request: httpx.Request) -> httpx.Response:
+        nonlocal req_num
+        req_num += 1
+        if req_num == 1:
+            async def full_then_drop() -> AsyncIterator[bytes]:
+                yield pdf_bytes
+                raise httpx.RemoteProtocolError("drop right at EOF")
+
+            return httpx.Response(
+                200,
+                headers={"Transfer-Encoding": "chunked"},
+                stream=_CallbackByteStream(full_then_drop),
+            )
+        assert request.headers.get("range") == f"bytes={total}-"
+        return httpx.Response(416, headers={"Content-Range": f"bytes */{total}"})
+
+    client2 = httpx.AsyncClient(transport=httpx.MockTransport(handler_416), follow_redirects=False)
+    fetcher2 = DirectS3PdfFetcher(cache_dir=cache_dir, client=client2)
+    try:
+        res416 = await fetcher2.fetch_and_read(_meta(key="data/pdf/year=2024/english/edge416.pdf"))
+        assert res416.extraction_quality == "verified"
+        assert res416.content_sha256 == expected_sha
+    finally:
+        await fetcher2.aclose()
+
+    # 3. Negative Content-Length rejected cleanly
+    client_neg = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, headers={"Content-Length": "-5"}, content=b"")
+        ),
+        follow_redirects=False,
+    )
+    fetcher_neg = DirectS3PdfFetcher(cache_dir=cache_dir, client=client_neg)
+    try:
+        with pytest.raises(PdfFetchError) as exc_neg:
+            await fetcher_neg.fetch_and_read(_meta(key="data/pdf/year=2024/english/neg.pdf"))
+        assert exc_neg.value.reason == "http_error"
+    finally:
+        await fetcher_neg.aclose()
+
+    # 4. 302 redirect on Range retry fails cleanly with http_error
+    r_step = 0
+
+    def handler_redir(request: httpx.Request) -> httpx.Response:
+        nonlocal r_step
+        r_step += 1
+        if r_step == 1:
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(total)},
+                content=pdf_bytes[:20],
+            )
+        return httpx.Response(302, headers={"Location": "https://evil.example/a.pdf"})
+
+    client_redir = httpx.AsyncClient(transport=httpx.MockTransport(handler_redir), follow_redirects=False)
+    fetcher_redir = DirectS3PdfFetcher(cache_dir=cache_dir, client=client_redir)
+    try:
+        with pytest.raises(PdfFetchError) as exc_redir:
+            await fetcher_redir.fetch_and_read(_meta(key="data/pdf/year=2024/english/redir.pdf"))
+        assert exc_redir.value.reason == "http_error"
+        assert "302" in str(exc_redir.value)
+    finally:
+        await fetcher_redir.aclose()
