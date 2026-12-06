@@ -11,6 +11,7 @@ export type McpSubModeId =
   | "claude-web"
   | "claude-code"
   | "claude-desktop-local"
+  | "gemini-app"
   | "gemini-cli-http"
   | "gemini-cli-local"
   | "gemini-settings"
@@ -85,8 +86,9 @@ export const MCP_CLIENT_TABS: readonly McpClientTab[] = [
     label: "Gemini",
     group: "harness",
     subModes: [
-      { id: "gemini-cli-http", label: "Gemini CLI (HTTP)" },
-      { id: "gemini-cli-local", label: "Gemini CLI (Local)" },
+      { id: "gemini-app", label: "Gemini Web / Desktop" },
+      { id: "gemini-cli-http", label: "CLI (HTTP)" },
+      { id: "gemini-cli-local", label: "CLI (Local)" },
       { id: "gemini-settings", label: "settings.json" },
     ],
   },
@@ -103,7 +105,7 @@ export const MCP_CLIENT_TABS: readonly McpClientTab[] = [
 
 export const DEFAULT_SUB_MODE: Partial<Record<McpClientId, McpSubModeId>> = {
   claude: "claude-web",
-  gemini: "gemini-cli-http",
+  gemini: "gemini-app",
   chatgpt: "chatgpt-web",
 };
 
@@ -463,6 +465,76 @@ export function getMcpGuideView(
   }
 
   if (client === "gemini") {
+    if (resolvedSubMode === "gemini-app") {
+      const guarded = withRemoteGuard(endpoint, "url", endpoint.url);
+      return {
+        client: "gemini",
+        subMode: "gemini-app",
+        badge: "Remote · HTTP",
+        snippetLabel: "Server URL",
+        snippetKind: guarded.snippetKind,
+        snippet: guarded.snippet,
+        copyAriaLabel: "Copy Gemini MCP server URL",
+        supportsCommercialSafe: false,
+        metaFields: [
+          { label: "Name", value: "Nyaya" },
+          { label: "Auth", value: "None" },
+          { label: "Transport", value: "Streamable HTTP" },
+        ],
+        steps: [
+          {
+            parts: [
+              t("Open "),
+              s("Gemini"),
+              t(" on the web ("),
+              c("gemini.google.com"),
+              t(") or in the "),
+              s("Gemini desktop app"),
+              t(", then go to "),
+              s("Settings -> Connected Apps"),
+              t("."),
+            ],
+          },
+          {
+            parts: [
+              t("Click "),
+              s("Add custom app"),
+              t(" (or "),
+              s("Custom MCP Server"),
+              t("), set "),
+              s("Name"),
+              t(" to "),
+              c("Nyaya"),
+              t(", and paste the "),
+              s("MCP Server URL"),
+              t(" above."),
+            ],
+          },
+          {
+            parts: [
+              t("Leave authentication blank ("),
+              s("No authentication"),
+              t("; all 15 Nyaya tools are read-only) and save. Connected apps sync across Gemini web, desktop, and mobile."),
+            ],
+          },
+          {
+            parts: [
+              t("For "),
+              s("Google Antigravity"),
+              t(" desktop/IDE, open "),
+              s("MCP Servers -> Manage MCP Servers -> View raw config"),
+              t(" and add "),
+              c(`"serverUrl": "${endpoint.url}"`),
+              t(" inside "),
+              c("~/.gemini/config/mcp_config.json"),
+              t("."),
+            ],
+          },
+        ],
+        tip: "Custom MCP apps require Gemini Apps Activity enabled on a supported account. For Gemini CLI, Code Assist (VS Code / JetBrains), or local stdio, switch tabs above.",
+      };
+    }
+
     if (resolvedSubMode === "gemini-cli-local") {
       return {
         client: "gemini",
@@ -532,7 +604,11 @@ export function getMcpGuideView(
               c("~/.gemini/settings.json"),
               t(" (user scope) or "),
               c(".gemini/settings.json"),
-              t(" (project scope)."),
+              t(" (project scope) for "),
+              s("Gemini CLI"),
+              t(" and "),
+              s("Gemini Code Assist"),
+              t(" (VS Code / JetBrains)."),
             ],
           },
           {

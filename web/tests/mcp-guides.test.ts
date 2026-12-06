@@ -36,7 +36,7 @@ function flattenSteps(steps: McpGuideStep[]): string {
     .join("\n");
 }
 
-test("MCP_CLIENT_TABS exposes all 5 tabs and all 8 sub-modes with valid defaults", () => {
+test("MCP_CLIENT_TABS exposes all 5 tabs and all 9 sub-modes with valid defaults", () => {
   assert.deepEqual(
     MCP_CLIENT_TABS.map((t) => ({ id: t.id, group: t.group })),
     [
@@ -53,6 +53,7 @@ test("MCP_CLIENT_TABS exposes all 5 tabs and all 8 sub-modes with valid defaults
     "claude-web",
     "claude-code",
     "claude-desktop-local",
+    "gemini-app",
     "gemini-cli-http",
     "gemini-cli-local",
     "gemini-settings",
@@ -61,7 +62,7 @@ test("MCP_CLIENT_TABS exposes all 5 tabs and all 8 sub-modes with valid defaults
   ]);
 
   assert.equal(DEFAULT_SUB_MODE.claude, "claude-web");
-  assert.equal(DEFAULT_SUB_MODE.gemini, "gemini-cli-http");
+  assert.equal(DEFAULT_SUB_MODE.gemini, "gemini-app");
   assert.equal(DEFAULT_SUB_MODE.chatgpt, "chatgpt-web");
   assert.equal(DEFAULT_SUB_MODE.local, undefined);
   assert.equal(DEFAULT_SUB_MODE.remote, undefined);
@@ -258,7 +259,30 @@ test("claude sub-modes return accurate snippets, meta fields, and instructions",
 test("gemini sub-modes return accurate snippets and httpUrl warning", () => {
   const opts = { origin: null, isProd: true, commercialSafeOnly: false };
 
-  const cliHttp = getMcpGuideView("gemini", undefined, opts);
+  const appDefault = getMcpGuideView("gemini", undefined, opts);
+  assert.equal(appDefault.subMode, "gemini-app");
+  assert.equal(appDefault.snippetKind, "url");
+  assert.equal(appDefault.snippet, `${SITE}/mcp`);
+  assert.equal(appDefault.supportsCommercialSafe, false);
+  assert.equal(appDefault.steps.length, 4);
+  assert.deepEqual(appDefault.metaFields, [
+    { label: "Name", value: "Nyaya" },
+    { label: "Auth", value: "None" },
+    { label: "Transport", value: "Streamable HTTP" },
+  ]);
+  const appText = flattenSteps(appDefault.steps);
+  for (const term of [
+    "gemini.google.com",
+    "Settings -> Connected Apps",
+    "Add custom app",
+    "No authentication",
+    "serverUrl",
+    "~/.gemini/config/mcp_config.json",
+  ]) {
+    assert.ok(appText.includes(term), `gemini-app steps missing ${term}`);
+  }
+
+  const cliHttp = getMcpGuideView("gemini", "gemini-cli-http", opts);
   assert.equal(cliHttp.subMode, "gemini-cli-http");
   assert.equal(cliHttp.snippetKind, "bash");
   assert.equal(cliHttp.snippet, `gemini mcp add --transport http nyaya ${SITE}/mcp -s user`);
@@ -363,6 +387,7 @@ test("insecure production HTTP origin forces INSECURE_ORIGIN json only on remote
     ["remote", undefined],
     ["claude", "claude-web"],
     ["claude", "claude-code"],
+    ["gemini", "gemini-app"],
     ["gemini", "gemini-cli-http"],
     ["gemini", "gemini-settings"],
     ["chatgpt", "chatgpt-web"],
@@ -400,6 +425,7 @@ test("zero em dashes (\\u2014) exist in mcp-guides source, tests, or generated g
     ["claude", "claude-web"],
     ["claude", "claude-code"],
     ["claude", "claude-desktop-local"],
+    ["gemini", "gemini-app"],
     ["gemini", "gemini-cli-http"],
     ["gemini", "gemini-cli-local"],
     ["gemini", "gemini-settings"],
