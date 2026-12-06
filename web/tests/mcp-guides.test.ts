@@ -424,3 +424,23 @@ test("zero em dashes (\\u2014) exist in mcp-guides source, tests, or generated g
     assert.ok(!combined.includes("\u2014"), `em dash found in view ${client}/${subMode}`);
   }
 });
+
+test("McpConfig.tsx preserves WAI-ARIA tablist, keyboard nav, and SSR origin invariants", () => {
+  const root = join(import.meta.dirname, "..");
+  const compSrc = readFileSync(join(root, "src", "components", "McpConfig.tsx"), "utf8");
+  for (const token of [
+    'role="tablist"',
+    'role="tab"',
+    'role="tabpanel"',
+    'role="status"',
+    "useSyncExternalStore",
+    "ArrowRight",
+    "ArrowLeft",
+    "Home",
+    "End",
+    "NYAYA_COMMERCIAL_SAFE_ONLY=1",
+  ]) {
+    assert.ok(compSrc.includes(token), `McpConfig.tsx missing ${token}`);
+  }
+  assert.ok(!compSrc.includes("dangerouslySetInnerHTML"), "McpConfig.tsx must not use dangerouslySetInnerHTML");
+});

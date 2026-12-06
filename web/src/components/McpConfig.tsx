@@ -439,7 +439,10 @@ export default function McpConfig({ variant = "promo" }: { variant?: Variant }) 
               <input
                 type="checkbox"
                 checked={commercialSafeOnly}
-                onChange={(e) => setCommercialSafeOnly(e.target.checked)}
+                onChange={(e) => {
+                  setCommercialSafeOnly(e.target.checked);
+                  setCopied(false);
+                }}
               />
               <span>
                 Commercial-safe only (<code>NYAYA_COMMERCIAL_SAFE_ONLY=1</code>)
