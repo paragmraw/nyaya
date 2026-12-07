@@ -238,6 +238,12 @@ jobs:
         timeout-minutes: 30
         env:
           INPUT_TIER: ${{ inputs.tier || 'daily' }}
+          NYAYA_BUCKET_ENDPOINT: ${{ secrets.NYAYA_BUCKET_ENDPOINT }}
+          NYAYA_BUCKET_NAME: ${{ secrets.NYAYA_BUCKET_NAME }}
+          NYAYA_BUCKET_ACCESS_KEY_ID: ${{ secrets.NYAYA_BUCKET_ACCESS_KEY_ID }}
+          NYAYA_BUCKET_SECRET_ACCESS_KEY: ${{ secrets.NYAYA_BUCKET_SECRET_ACCESS_KEY }}
+          NYAYA_BUCKET_REGION: auto
+          NYAYA_BUCKET_URL_STYLE: vhost
         run: |
           set -euo pipefail
           df -h
@@ -249,7 +255,10 @@ jobs:
             --duckdb-memory-limit "$NYAYA_DUCKDB_MEMORY_LIMIT"
           )
           if [ "$INPUT_TIER" = "daily" ] && [ -f "$NYAYA_WORK_DIR/baseline-manifest.json" ]; then
-            PARQUET_ARGS+=(--datasets supreme_court,high_court)
+            PARQUET_ARGS+=(
+              --datasets supreme_court,high_court
+              --baseline-manifest "$NYAYA_WORK_DIR/baseline-manifest.json"
+            )
           fi
           if [ -n "${NYAYA_HC_YEAR_FROM:-}" ]; then
             PARQUET_ARGS+=(--hc-year-from "$NYAYA_HC_YEAR_FROM")

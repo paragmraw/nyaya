@@ -302,3 +302,41 @@ def test_resolve_publish_clients_passes_url_style_and_fails_when_empty(
     assert bucket is not None
     assert public is None
     assert captured["url_style"] == "path"
+
+
+def test_cli_build_parquet_forwards_baseline_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_build_compacted_parquets(out_root: Path, **kwargs: object) -> Path:
+        captured["out_root"] = out_root
+        captured.update(kwargs)
+        return out_root / "manifest.json"
+
+    monkeypatch.setattr("nyaya.ingest.cli.build_compacted_parquets", _fake_build_compacted_parquets)
+
+    bm = tmp_path / "baseline-manifest.json"
+    bm.write_text("{}", encoding="utf-8")
+
+    rc = ingest_cli_main(
+        [
+            "build-parquet",
+            "--fixture",
+            "--work-dir",
+            str(tmp_path / "work"),
+            "--out",
+            str(tmp_path / "build" / "parquet"),
+            "--datasets",
+            "supreme_court,high_court",
+            "--hc-year-from",
+            "2020",
+            "--baseline-manifest",
+            str(bm),
+        ]
+    )
+    assert rc == 0
+    assert captured["baseline_manifest"] == bm
+    assert captured["datasets"] == {"supreme_court", "high_court"}
+    assert captured["hc_year_from"] == 2020
