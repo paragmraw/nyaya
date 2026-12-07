@@ -223,3 +223,59 @@ def test_safe_http_fetcher_blocks_cross_domain_redirect_and_verifies_sha256(
     )
     assert digest == good_sha
     assert dest_ok.read_bytes() == payload
+
+
+def test_lockfile_disabled_sources_domains_and_no_placeholder_sha256s() -> None:
+    lock = load_and_validate_lockfile()
+    by_id = {s.id: s for s in lock.sources}
+
+    disabled_expected = {
+        "prs_2026_delta",
+        "escr_judgments",
+        "indiacode_central_acts",
+        "justicehub_khoj",
+        "ncdrc_jagriti",
+        "egazette_rules",
+    }
+    for sid in disabled_expected:
+        assert by_id[sid].enabled is False, f"{sid} must be disabled"
+
+    default_ids = {s.id for s in lock.filter_sources()}
+    assert disabled_expected.isdisjoint(default_ids)
+
+    all_ids = {s.id for s in lock.filter_sources(include_disabled=True)}
+    assert disabled_expected.issubset(all_ids)
+
+    explicit_ids = {s.id for s in lock.filter_sources(source_ids=["prs_2026_delta"])}
+    assert explicit_ids == {"prs_2026_delta"}
+
+    # No empty-string SHA-256, no 66-char sequential placeholder SHA-256s, and no SHA-256 on daily feeds
+    for src in lock.sources:
+        if src.sha256 is not None:
+            assert src.sha256 != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            assert len(src.sha256) == 64
+            assert src.tier != "daily"
+
+    required_domains = {
+        "www.dakshindia.org",
+        "datasets-server.huggingface.co",
+        "eparlib.nic.in",
+        "constitutionofindia.net",
+        "cdn-lfs.hf.co",
+        "cdn-lfs-us-1.hf.co",
+        "cas-bridge.xethub.hf.co",
+        "dl.dropboxusercontent.com",
+        "archive.org",
+    }
+    assert required_domains.issubset({d.lower() for d in lock.allowed_domains})
+
+
+def test_lockfile_passes_license_spdx_to_normalize_vaquill_terms_status() -> None:
+    raw = _load_raw_lockfile_dict()
+    entry_dict = copy.deepcopy(raw["sources"][0])
+    entry_dict.pop("commercial_safe", None)
+    entry_dict["license_spdx"] = "CC-BY-NC-4.0"
+    entry_dict["terms_status"] = "green"
+    parsed = SourceEntry.model_validate(entry_dict)
+    assert parsed.terms_status == "non_commercial_only"
+    assert parsed.commercial_safe is False

@@ -8,6 +8,9 @@ import copy
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from nyaya.ingest.builders.lance_fts import build_lance_fts_tables
 from nyaya.ingest.builders.parquet_compact import build_compacted_parquets
@@ -263,7 +266,8 @@ def _seed_lancedb_landmarks(
             "text": "P" * puttaswamy_len,
         },
     ]
-    db.create_table("sc_chunks", data=pa.Table.from_pylist(rows), mode="overwrite")
+    tbl = db.create_table("sc_chunks", data=pa.Table.from_pylist(rows), mode="overwrite")
+    tbl.create_fts_index("text", replace=True, with_position=True)
 
 
 def test_collect_landmark_char_lengths_from_lancedb_and_sqlite_snippet(tmp_path: Path) -> None:
@@ -448,3 +452,337 @@ def test_run_quality_gate_strict_landmarks_and_cli_verify_gate(tmp_path: Path) -
         "AIR 1973 SC 1461": 600_000,
         "(2017) 10 SCC 1": 550_000,
     }
+
+
+def test_gate_fails_on_missing_core_artifacts_and_unlinks_stale_gate_pass(tmp_path: Path) -> None:
+    import shutil
+
+    bundle = create_mini_ingest_input()
+    build_sqlite_core(tmp_path / "nyaya-core.sqlite", input_data=bundle)
+    build_lance_fts_tables(tmp_path / "lancedb", input_data=bundle)
+    build_compacted_parquets(tmp_path, input_data=bundle)
+
+    ok_report = run_quality_gate(tmp_path)
+    assert ok_report.passed
+    assert (tmp_path / "gate-pass.json").is_file()
+
+    # 1. Missing nyaya-core.sqlite must fail AND unlink stale gate-pass.json
+    sqlite_backup = tmp_path / "nyaya-core.sqlite.bak"
+    (tmp_path / "nyaya-core.sqlite").rename(sqlite_backup)
+    rep_no_sqlite = run_quality_gate(tmp_path)
+    assert not rep_no_sqlite.passed
+    assert any(r.rule_id == "GATE_COVERAGE" and not r.passed for r in rep_no_sqlite.results)
+    assert not (tmp_path / "gate-pass.json").exists()
+    sqlite_backup.rename(tmp_path / "nyaya-core.sqlite")
+
+    # 2. Missing lancedb/ must fail GATE_LANCE
+    lance_backup = tmp_path / "lancedb.bak"
+    shutil.move(str(tmp_path / "lancedb"), str(lance_backup))
+    rep_no_lance = run_quality_gate(tmp_path)
+    assert not rep_no_lance.passed
+    assert any(r.rule_id == "GATE_LANCE" and not r.passed for r in rep_no_lance.results)
+    shutil.move(str(lance_backup), str(tmp_path / "lancedb"))
+
+    # 3. Missing manifest.json must fail GATE_LICENSING
+    manifest_backup = tmp_path / "manifest.json.bak"
+    (tmp_path / "manifest.json").rename(manifest_backup)
+    rep_no_manifest = run_quality_gate(tmp_path)
+    assert not rep_no_manifest.passed
+    assert any(r.rule_id == "GATE_LICENSING" and not r.passed for r in rep_no_manifest.results)
+
+
+def test_gate_lance_checks_tables_rows_and_fts_index(tmp_path: Path) -> None:
+    import lancedb
+    import pyarrow as pa
+
+    from nyaya.ingest.gate import check_lance_tables
+
+    bundle = create_mini_ingest_input()
+    lance_dir = tmp_path / "lancedb"
+    build_lance_fts_tables(lance_dir, input_data=bundle)
+
+    assert check_lance_tables(lance_dir).passed
+
+    # Delta mode with subset passes
+    assert check_lance_tables(
+        lance_dir,
+        expected_tables={"sc_chunks", "hc_hot_chunks"},
+        delta_mode=True,
+    ).passed
+
+    # Missing table fails
+    db = lancedb.connect(str(lance_dir))
+    db.drop_table("cad_debates")
+    res_missing = check_lance_tables(lance_dir)
+    assert not res_missing.passed
+    assert res_missing.rule_id == "GATE_LANCE"
+
+    # Empty table fails
+    db.create_table(
+        "cad_debates",
+        data=pa.Table.from_pylist([], schema=pa.schema([pa.field("chunk_id", pa.string()), pa.field("text", pa.string())])),
+        mode="overwrite",
+    )
+    res_empty = check_lance_tables(lance_dir)
+    assert not res_empty.passed
+
+    # Non-empty table without FTS index fails
+    db.create_table(
+        "cad_debates",
+        data=pa.Table.from_pylist([{"chunk_id": "c1", "text": "debate"}]),
+        mode="overwrite",
+    )
+    res_no_fts = check_lance_tables(lance_dir)
+    assert not res_no_fts.passed
+    assert any("FTS" in e for e in res_no_fts.errors)
+
+
+def test_gate_rejects_sqlite_missing_golden_rows_without_yaml_mask(tmp_path: Path) -> None:
+    bundle = create_mini_ingest_input()
+    build_sqlite_core(tmp_path / "nyaya-core.sqlite", input_data=bundle)
+    build_lance_fts_tables(tmp_path / "lancedb", input_data=bundle)
+    build_compacted_parquets(tmp_path, input_data=bundle)
+
+    con = sqlite3.connect(tmp_path / "nyaya-core.sqlite")
+    try:
+        con.execute("DELETE FROM provision_amendments WHERE amendment_no = 42")
+        con.execute("DELETE FROM concordance WHERE old_doc_id LIKE '%420%'")
+        con.execute("DELETE FROM judicial_invalidations WHERE target_doc_id = 'it-act-2000:66A'")
+        con.commit()
+    finally:
+        con.close()
+
+    rep = run_quality_gate(tmp_path)
+    assert not rep.passed
+    failed_ids = {r.rule_id for r in rep.results if not r.passed}
+    assert {"GATE_AMENDMENTS", "GATE_CONCORDANCE", "GATE_INVALIDATIONS"}.issubset(failed_ids)
+
+
+def test_gate_baseline_anti_regression_full_and_delta_modes(tmp_path: Path) -> None:
+    from nyaya.storage.manifest import (
+        CorpusManifest,
+        DatasetManifest,
+        PartitionEntry,
+        load_manifest,
+    )
+
+    bundle = create_mini_ingest_input()
+    build_sqlite_core(tmp_path / "nyaya-core.sqlite", input_data=bundle)
+    build_lance_fts_tables(tmp_path / "lancedb", input_data=bundle)
+    build_compacted_parquets(tmp_path, input_data=bundle)
+
+    cand_manifest = load_manifest(tmp_path / "manifest.json")
+    # Build inflated baseline where high_court has 1000 rows for same partition + untouched pre-2020 + district_court
+    hc_part = cand_manifest.datasets["high_court"].partitions[0].model_copy(deep=True)
+    hc_part_1000 = hc_part.model_copy(update={"rows": 1000})
+    hc_pre2020 = PartitionEntry(
+        court_code="7_26",
+        year_min=2015,
+        year_max=2019,
+        rows=500,
+        s3_key="releases/v0/parquet/high_court/court=7_26/year=2018.parquet",
+    )
+    baseline = CorpusManifest(
+        release_tag="v0",
+        datasets={
+            "high_court": DatasetManifest(
+                license_spdx="CC-BY-4.0",
+                commercial_safe=True,
+                row_count=1500,
+                partitions=[hc_pre2020, hc_part_1000],
+            ),
+            "district_court": DatasetManifest(
+                license_spdx="CC-BY-NC-SA-4.0",
+                commercial_safe=False,
+                terms_status="non_commercial_only",
+                row_count=10_000,
+                partitions=[
+                    PartitionEntry(
+                        state_code="MH",
+                        year_min=2015,
+                        year_max=2015,
+                        rows=10_000,
+                        s3_key="releases/v0/parquet/district_court/state=MH/year=2015.parquet",
+                    )
+                ],
+            ),
+        },
+    )
+
+    # Full mode fails anti-regression
+    rep_full_fail = run_quality_gate(tmp_path, baseline_manifest=baseline)
+    assert not rep_full_fail.passed
+    assert any(r.rule_id == "GATE_ANTI_REGRESSION" and not r.passed for r in rep_full_fail.results)
+
+    # allow_regression=True overrides
+    rep_override = run_quality_gate(tmp_path, baseline_manifest=baseline, allow_regression=True)
+    assert rep_override.passed
+
+    # Delta mode: if covered partition matches baseline rows (hc_part.rows == hc_part_1000.rows) and untouched pre-2020 + DDL exist in baseline, passes
+    matching_baseline = CorpusManifest(
+        release_tag="v0",
+        datasets={
+            "high_court": DatasetManifest(
+                license_spdx="CC-BY-4.0",
+                commercial_safe=True,
+                row_count=500 + hc_part.rows,
+                partitions=[hc_pre2020, hc_part.model_copy(deep=True)],
+            ),
+            "district_court": baseline.datasets["district_court"],
+        },
+    )
+    rep_delta_ok = run_quality_gate(
+        tmp_path,
+        baseline_manifest=matching_baseline,
+        delta_mode=True,
+        expected_lance_tables={"sc_chunks", "hc_hot_chunks"},
+    )
+    assert rep_delta_ok.passed, f"Delta anti-regression unexpectedly failed: {rep_delta_ok.all_errors}"
+
+    # Delta mode STILL fails if covered partition itself dropped below min_retention_ratio
+    rep_delta_fail = run_quality_gate(
+        tmp_path,
+        baseline_manifest=baseline,
+        delta_mode=True,
+        expected_lance_tables={"sc_chunks", "hc_hot_chunks"},
+    )
+    assert not rep_delta_fail.passed
+    assert any(r.rule_id == "GATE_ANTI_REGRESSION" and not r.passed for r in rep_delta_fail.results)
+
+
+def test_gate_licensing_strips_release_prefix_and_rejects_empty_sha256(tmp_path: Path) -> None:
+    bundle = create_mini_ingest_input()
+    build_compacted_parquets(tmp_path, input_data=bundle)
+    mpath = tmp_path / "manifest.json"
+    mdata = json.loads(mpath.read_text(encoding="utf-8"))
+
+    # Prefix s3_key with releases/v1/ while file remains at local relative path -> passes
+    for ds in mdata["datasets"].values():
+        for part in ds["partitions"]:
+            part["s3_key"] = f"releases/v1/{part['s3_key']}"
+    mpath.write_text(json.dumps(mdata), encoding="utf-8")
+    assert check_licensing_and_provenance(manifest_path=mpath).passed
+
+    # Blank sha256 -> fails
+    mdata["datasets"]["high_court"]["partitions"][0]["sha256"] = ""
+    mpath.write_text(json.dumps(mdata), encoding="utf-8")
+    res_blank = check_licensing_and_provenance(manifest_path=mpath)
+    assert not res_blank.passed
+
+
+def test_gate_pass_binds_lancedb_digests_and_detects_tampering(tmp_path: Path) -> None:
+    from nyaya.ingest.publish import PublishGateError, verify_gate_pass_for_publish
+
+    bundle = create_mini_ingest_input()
+    build_sqlite_core(tmp_path / "nyaya-core.sqlite", input_data=bundle)
+    build_lance_fts_tables(tmp_path / "lancedb", input_data=bundle)
+    build_compacted_parquets(tmp_path, input_data=bundle)
+
+    report = run_quality_gate(tmp_path)
+    assert report.passed
+    gate_pass = json.loads((tmp_path / "gate-pass.json").read_text(encoding="utf-8"))
+    assert gate_pass["strict_landmarks"] is False
+    assert gate_pass["delta_mode"] is False
+    assert any(k.startswith("lancedb/") for k in gate_pass["artifact_sha256s"])
+
+    # Tamper with a LanceDB file after gate-pass
+    lance_files = sorted(p for p in (tmp_path / "lancedb").rglob("*") if p.is_file())
+    assert lance_files
+    with lance_files[0].open("ab") as f:
+        f.write(b"tamper")
+
+    import pytest
+
+    with pytest.raises(PublishGateError, match="SHA-256|drifted|mismatch"):
+        verify_gate_pass_for_publish(tmp_path)
+
+
+def test_fetch_s3_pdf_bytes_retries_transient_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from nyaya.ingest import gate as gate_mod
+
+    assert gate_mod._LANDMARK_MAX_PDF_PAGES == 2500
+
+    attempts = {"n": 0}
+
+    class _FakeStreamResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_bytes(self, _sz: int) -> Any:
+            yield b"%PDF-1.4\nhello"
+
+        def __enter__(self) -> _FakeStreamResp:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    class _FakeClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def stream(self, _method: str, _url: str) -> _FakeStreamResp:
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise httpx.ReadTimeout("transient timeout")
+            return _FakeStreamResp()
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    monkeypatch.setattr(gate_mod.time, "sleep", lambda _s: None)
+    data = gate_mod._fetch_s3_pdf_bytes("https://indian-supreme-court-judgments.s3.ap-south-1.amazonaws.com/x.pdf")
+    assert data == b"%PDF-1.4\nhello"
+    assert attempts["n"] == 3
+
+
+def test_strict_gate_delta_mode_fetches_landmark_pdfs_from_lancedb_without_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nyaya.ingest import gate as gate_mod
+    from nyaya.ingest.builders.lance_fts import build_lance_fts_tables
+    from nyaya.ingest.builders.parquet_compact import build_compacted_parquets
+    from nyaya.ingest.builders.sqlite_core import create_mini_ingest_input
+
+    bundle = create_mini_ingest_input()
+    build_lance_fts_tables(
+        tmp_path / "lancedb",
+        input_data=bundle,
+        tables={"sc_chunks", "hc_hot_chunks"},
+    )
+    build_compacted_parquets(tmp_path, input_data=bundle)
+    # Delta mode: no nyaya-core.sqlite on disk
+    assert not (tmp_path / "nyaya-core.sqlite").exists()
+
+    fetched_urls: list[str] = []
+
+    def _fake_fetch(url: str) -> bytes:
+        fetched_urls.append(url)
+        return b"%PDF-1.4 fake"
+
+    class _FakeExtracted:
+        full_text = "Constitutional bench judgment text " * 20_000  # > 500,000 chars
+
+    monkeypatch.setattr(gate_mod, "_fetch_s3_pdf_bytes", _fake_fetch)
+    monkeypatch.setattr(gate_mod, "extract_pdf_bytes", lambda *_a, **_kw: _FakeExtracted())
+
+    report = run_quality_gate(
+        tmp_path,
+        strict_landmarks=True,
+        delta_mode=True,
+        expected_lance_tables={"sc_chunks", "hc_hot_chunks"},
+    )
+    assert report.passed, report.all_errors
+    assert len(fetched_urls) >= 2
+
+

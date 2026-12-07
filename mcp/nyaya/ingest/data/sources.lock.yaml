@@ -47,6 +47,10 @@ allowed_domains:
   - cdn-lfs.hf.co
   - cdn-lfs-us-1.hf.co
   - cas-bridge.xethub.hf.co
+  - datasets-server.huggingface.co
+  - www.dakshindia.org
+  - eparlib.nic.in
+  - constitutionofindia.net
 
 sources:
   - id: dattam_sc_judgments
@@ -92,7 +96,6 @@ sources:
     uri: "https://oss-data-in.vaquill.ai/v2026.08.1/SHA256SUMS.json"
     checksum_manifest: "https://oss-data-in.vaquill.ai/v2026.08.1/SHA256SUMS.json"
     release_tag: "v2026.08.1"
-    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     license_spdx: "CC-BY-4.0"
     commercial_safe: true
     terms_status: "attribution_required"
@@ -130,7 +133,6 @@ sources:
     uri: "https://oss-data-in.vaquill.ai/v2026.08.1/in_state_legislation.parquet"
     checksum_manifest: "https://oss-data-in.vaquill.ai/v2026.08.1/SHA256SUMS.json"
     release_tag: "v2026.08.1"
-    sha256: "4b88bc2c9a6f4c1e87035870ff6f2f429d34d60b98dd6ab389502df0d4cb7301"
     license_spdx: "CC-BY-4.0"
     commercial_safe: true
     terms_status: "attribution_required"
@@ -147,7 +149,6 @@ sources:
     uri: "https://oss-data-in.vaquill.ai/v2026.08.1/in_regulators.parquet"
     checksum_manifest: "https://oss-data-in.vaquill.ai/v2026.08.1/SHA256SUMS.json"
     release_tag: "v2026.08.1"
-    sha256: "5c99cd3d0b7e5d2f98146981007030530e45e71c09ee7bc490613ef1e5dc8402"
     license_spdx: "CC-BY-4.0"
     commercial_safe: true
     terms_status: "attribution_required"
@@ -164,7 +165,6 @@ sources:
     uri: "https://oss-data-in.vaquill.ai/v2026.08.1/in_tribunals.parquet"
     checksum_manifest: "https://oss-data-in.vaquill.ai/v2026.08.1/SHA256SUMS.json"
     release_tag: "v2026.08.1"
-    sha256: "6d00de4e1c8f6e3009257092118141641f56f82d10ff8cd501724f02f6ed9503"
     license_spdx: "CC-BY-4.0"
     commercial_safe: true
     terms_status: "attribution_required"
@@ -179,7 +179,6 @@ sources:
     domain: legislation
     access_method: https_json
     uri: "https://prsindia.org/files/bills_acts/acts_parliament/2026/prs_2026_delta.json"
-    sha256: "7e11ef5f2d907f4110368103229252752067093e21009de61283501307fe0604"
     license_spdx: "CC-BY-4.0"
     commercial_safe: true
     terms_status: "cleared"
@@ -188,6 +187,8 @@ sources:
     target_store: "sqlite_core"
     tier: "daily"
     update_cadence: "daily"
+    # Disabled: upstream prs_2026_delta.json endpoint returns HTTP 404 (not published by PRS).
+    enabled: false
 
   - id: legislative_constitution
     name: "Constitution of India & Amendments 1–106 (Legislative Department, Ministry of Law and Justice)"
@@ -209,7 +210,6 @@ sources:
     domain: legislation
     access_method: https_json
     uri: "https://indiacode.nic.in/handle/123456789/1362"
-    sha256: "903301714fb29163325803254414749742892b504322bf083405723529102806"
     license_spdx: "CC0-1.0"
     commercial_safe: true
     terms_status: "cleared"
@@ -218,13 +218,14 @@ sources:
     target_store: "sqlite_core"
     tier: "daily"
     update_cadence: "weekly"
+    # Disabled: DSpace HTML landing page (not JSON API) and repeatedly times out from CI runners.
+    enabled: false
 
   - id: escr_judgments
     name: "Supreme Court of India e-SCR Official Headnotes & Neutral Citations"
     domain: supreme_court
     access_method: https_json
     uri: "https://digiscr.sci.gov.in/api/v1/judgments"
-    sha256: "a144128250c3a2744369143655258508539a3c615433c019451683463a213907"
     license_spdx: "CC-BY-4.0"
     commercial_safe: true
     terms_status: "cleared"
@@ -233,13 +234,14 @@ sources:
     target_store: "sqlite_core"
     tier: "daily"
     update_cadence: "daily"
+    # Disabled: digiscr.sci.gov.in/api/v1/judgments does not resolve in DNS (NXDOMAIN).
+    enabled: false
 
   - id: cad_debates
     name: "Constituent Assembly Debates (Volumes I–XII, Lok Sabha Secretariat)"
     domain: constitution_history
     access_method: https_json
     uri: "https://eparlib.sansad.in/bitstream/123456789/cad_debates_v1_12.json"
-    sha256: "b255239361d4b385547a25476636961964ab4d726544d12a562794574b324a08"
     license_spdx: "CC0-1.0"
     commercial_safe: true
     terms_status: "cleared"
@@ -254,7 +256,6 @@ sources:
     domain: courts_directory
     access_method: https_json
     uri: "https://justicehub.in/dataset/khoj-high-court-judges"
-    sha256: "c36634a472e5c496658b36587747a72a75bc5e837655e23b6738a5685c435b09"
     license_spdx: "CC-BY-4.0"
     commercial_safe: true
     terms_status: "attribution_required"
@@ -263,13 +264,14 @@ sources:
     target_store: "sqlite_core"
     tier: "static"
     update_cadence: "quarterly"
+    # Disabled: CKAN HTML dataset page (not a direct JSON resource endpoint).
+    enabled: false
 
   - id: ddl_81m
     name: "Development Data Lab (DDL) Indian District Court Judicial Dataset (81M Cases, 2010–2018)"
     domain: district_courts
     access_method: https_archive
     uri: "https://www.devdatalab.org/judicial-data"
-    sha256: "d47745b583f6d5a7769c47698858b83b86cd6f948766f34c7849b6796d546c10"
     license_spdx: "CC-BY-NC-SA-4.0"
     commercial_safe: false
     terms_status: "non_commercial_only"
@@ -291,7 +293,6 @@ sources:
     domain: supreme_court_research
     access_method: https_archive
     uri: "https://huggingface.co/datasets/Exploration-Lab/IL-TUR"
-    sha256: "e58856c69407e6b887ad587a9969c94c97de70a59877045d895ac78a7e657d11"
     license_spdx: "CC-BY-NC-SA-4.0"
     commercial_safe: false
     terms_status: "non_commercial_only"
@@ -342,6 +343,8 @@ sources:
     target_store: "bucket_parquet"
     tier: "daily"
     update_cadence: "daily"
+    # Disabled: unwired portal; e-Jagriti search requires CAPTCHA (zero-CAPTCHA-bypass).
+    enabled: false
 
   - id: nclat_orders
     name: "National Company Law Appellate Tribunal (NCLAT) Official Orders"
@@ -370,6 +373,8 @@ sources:
     target_store: "sqlite_core"
     tier: "daily"
     update_cadence: "daily"
+    # Disabled: unwired e-Gazette crawler in cli sync (parser exists for pre-staged records only).
+    enabled: false
 
   - id: sci_cause_lists
     name: "Supreme Court of India Official Daily & Weekly Cause Lists"

@@ -13,10 +13,11 @@ import shutil
 import struct
 import subprocess
 import sys
-import tempfile
+import threading
 import zlib
-from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+
+MAX_OCR_BITMAP_SIDE = 4096
 
 
 @runtime_checkable
@@ -27,7 +28,7 @@ class OcrEngine(Protocol):
 
     def is_available(self) -> bool: ...
 
-    def extract_text(self, image_bytes: bytes, *, lang: str = "eng") -> str: ...
+    def extract_text(self, image_bytes: bytes, *, lang: str | None = None) -> str: ...
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -53,7 +54,14 @@ def encode_raw_pixels_to_png(
 
     row_bytes = width * channels
     eff_stride = stride if stride is not None else row_bytes
+    if eff_stride < row_bytes:
+        raise ValueError("Stride cannot be smaller than row byte width.")
     view = memoryview(raw_bytes)
+    required_bytes = (height - 1) * eff_stride + row_bytes
+    if len(view) < required_bytes:
+        raise ValueError(
+            f"Pixel buffer truncated: got {len(view)} bytes, expected at least {required_bytes}."
+        )
     scanlines = bytearray()
     for y in range(height):
         start = y * eff_stride
@@ -61,7 +69,7 @@ def encode_raw_pixels_to_png(
         scanlines.extend(view[start : start + row_bytes])
 
     ihdr = struct.pack("!IIBBBBB", width, height, 8, color_type, 0, 0, 0)
-    idat = zlib.compress(bytes(scanlines), level=6)
+    idat = zlib.compress(scanlines, level=6)
     return (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(b"IHDR", ihdr)
@@ -70,9 +78,23 @@ def encode_raw_pixels_to_png(
     )
 
 
-def render_pdf_page_to_png(page: Any, *, scale: float = 2.0) -> bytes:
+def render_pdf_page_to_png(
+    page: Any,
+    *,
+    scale: float = 2.0,
+    max_side: int = MAX_OCR_BITMAP_SIDE,
+) -> bytes:
     """Render a ``pypdfium2`` ``PdfPage`` into RGB/RGBA PNG bytes without Pillow."""
-    bitmap = page.render(scale=scale, rev_byteorder=True)
+    eff_scale = float(scale)
+    if max_side > 0 and hasattr(page, "get_size"):
+        try:
+            w_pt, h_pt = page.get_size()
+            max_pt = max(float(w_pt), float(h_pt), 1.0)
+            if max_pt * eff_scale > max_side:
+                eff_scale = max(0.1, float(max_side) / max_pt)
+        except Exception:
+            pass
+    bitmap = page.render(scale=eff_scale, rev_byteorder=True)
     try:
         return encode_raw_pixels_to_png(
             bitmap.buffer,
@@ -105,20 +127,18 @@ class TesseractOcrEngine:
     def is_available(self) -> bool:
         return shutil.which(self.tesseract_cmd) is not None
 
-    def extract_text(self, image_bytes: bytes, *, lang: str = "eng") -> str:
+    def extract_text(self, image_bytes: bytes, *, lang: str | None = None) -> str:
         exe = shutil.which(self.tesseract_cmd)
         if exe is None:
             raise RuntimeError(f"Tesseract CLI {self.tesseract_cmd!r} is not installed.")
         eff_lang = lang or self.lang
-        with tempfile.TemporaryDirectory(prefix="nyaya_ocr_") as tmpdir:
-            img_path = Path(tmpdir) / "page.png"
-            img_path.write_bytes(image_bytes)
-            proc = subprocess.run(
-                [exe, str(img_path), "stdout", "-l", eff_lang],
-                capture_output=True,
-                check=False,
-                timeout=self.timeout_s,
-            )
+        proc = subprocess.run(
+            [exe, "stdin", "stdout", "-l", eff_lang],
+            input=image_bytes,
+            capture_output=True,
+            check=False,
+            timeout=self.timeout_s,
+        )
         if proc.returncode != 0:
             err = (
                 proc.stderr.decode("utf-8", errors="replace")
@@ -135,13 +155,14 @@ class TesseractOcrEngine:
 
 
 class RapidOcrEngine:
-    """Apache-2.0 ``rapidocr_onnxruntime`` adapter with lazy module import."""
+    """Apache-2.0 ``rapidocr_onnxruntime`` adapter with lazy thread-safe module import."""
 
     name: str = "rapidocr"
 
     def __init__(self, *, engine_factory: Any = None) -> None:
         self._engine_factory = engine_factory
         self._engine: Any = None
+        self._lock = threading.Lock()
 
     def is_available(self) -> bool:
         if self._engine is not None or self._engine_factory is not None:
@@ -152,14 +173,20 @@ class RapidOcrEngine:
 
     def _get_engine(self) -> Any:
         if self._engine is None:
-            if self._engine_factory is not None:
-                self._engine = self._engine_factory()
-            else:
-                mod = importlib.import_module("rapidocr_onnxruntime")
-                self._engine = mod.RapidOCR()
+            with self._lock:
+                if self._engine is None:
+                    if self._engine_factory is not None:
+                        self._engine = self._engine_factory()
+                    else:
+                        mod = importlib.import_module("rapidocr_onnxruntime")
+                        self._engine = mod.RapidOCR()
         return self._engine
 
-    def extract_text(self, image_bytes: bytes, *, lang: str = "eng") -> str:
+    def close(self) -> None:
+        with self._lock:
+            self._engine = None
+
+    def extract_text(self, image_bytes: bytes, *, lang: str | None = None) -> str:
         del lang  # RapidOCR uses its configured ONNX recognition model
         engine = self._get_engine()
         output = engine(image_bytes)

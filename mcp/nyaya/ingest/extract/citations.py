@@ -14,6 +14,12 @@ _OVERRULED_RE = re.compile(
     r"\b(?:overruled|per\s+incuriam|set\s+aside)\b",
     re.IGNORECASE,
 )
+_NEGATED_OVERRULED_RE = re.compile(
+    r"\b(?:not|never|neither|nor|no|hardly|scarcely|cannot\s+be\s+(?:said\s+to\s+be|treated\s+as))\s+"
+    r"(?:been\s+|expressly\s+|specifically\s+|impliedly\s+|in\s+any\s+way\s+|held\s+to\s+be\s+){0,3}"
+    r"(?:overruled|per\s+incuriam|set\s+aside)\b",
+    re.IGNORECASE,
+)
 _DISTINGUISHED_RE = re.compile(
     r"\b(?:distinguished|not\s+applicable|inapplicable|confined\s+to\s+its\s+(?:own\s+)?facts)\b",
     re.IGNORECASE,
@@ -76,7 +82,8 @@ def classify_citation_treatment(excerpt: str) -> CitationTreatment:
     normalized = _WS_RE.sub(" ", (excerpt or "").strip())
     if not normalized:
         return "referred"
-    if _OVERRULED_RE.search(normalized):
+    positive_overrule_text = _NEGATED_OVERRULED_RE.sub(" ", normalized)
+    if _OVERRULED_RE.search(positive_overrule_text):
         return "overruled"
     if _DISTINGUISHED_RE.search(normalized):
         return "distinguished"

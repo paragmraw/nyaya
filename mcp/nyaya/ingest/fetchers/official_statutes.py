@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
@@ -37,6 +38,7 @@ from .cad_official import extract_cad_articles, parse_cad_transcript
 from .http import SafeHttpFetcher
 
 DEFAULT_CURATED_PROVISIONS_PATH = DATA_DIR / "curated_statute_provisions.yaml"
+log = logging.getLogger("nyaya.ingest.official_statutes")
 
 OFFICIAL_SOURCE_IDS: tuple[str, ...] = (
     "indiacode_central_acts",
@@ -165,6 +167,28 @@ def _read_parquet_dicts(path: Path) -> list[dict[str, Any]]:
         con.close()
 
 
+def _validate_json_payload_bytes(raw: bytes, *, is_jsonl: bool, source_url: str) -> None:
+    """Reject HTML/XML error pages and validate JSON/JSONL structure cleanly."""
+    head = raw.lstrip()[:64].lower()
+    if head.startswith((b"<!doctype", b"<html", b"<head", b"<body", b"<?xml")):
+        raise ValueError(
+            f"Expected JSON payload from {source_url!r}, received HTML/XML document instead"
+        )
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        raise ValueError(f"Empty JSON payload received from {source_url!r}")
+    try:
+        if is_jsonl:
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped:
+                    json.loads(stripped)
+        else:
+            json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON payload from {source_url!r}: {exc}") from exc
+
+
 def _read_structured_files(staged_dir: Path) -> list[dict[str, Any]]:
     if not staged_dir.is_dir():
         return []
@@ -174,15 +198,24 @@ def _read_structured_files(staged_dir: Path) -> list[dict[str, Any]]:
             continue
         suffix = path.suffix.lower()
         if suffix == ".json":
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                log.warning("Skipping invalid JSON file %s: %s", path, exc)
+                continue
             records.extend(_extract_records_from_json_payload(payload))
         elif suffix == ".jsonl":
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
                 stripped = line.strip()
-                if stripped:
+                if not stripped:
+                    continue
+                try:
                     item = json.loads(stripped)
-                    if isinstance(item, dict):
-                        records.append(item)
+                except json.JSONDecodeError as exc:
+                    log.warning("Skipping malformed JSONL line %s:%d: %s", path, lineno, exc)
+                    continue
+                if isinstance(item, dict):
+                    records.append(item)
         elif suffix == ".parquet":
             records.extend(_read_parquet_dicts(path))
     return records
@@ -542,18 +575,48 @@ class OfficialStatutesFetcher:
                     skipped_unchanged=True,
                 )
 
+        is_json_target = (
+            (dest_path is not None and dest_path.suffix.lower() in {".json", ".jsonl"})
+            or entry.access_method == "https_json"
+        )
+        is_jsonl = dest_path is not None and dest_path.suffix.lower() == ".jsonl"
+
         if dest_path is not None:
-            digest = self.http_fetcher.download_to_file(
-                target_url,
-                dest_path,
-                expected_sha256=sha_to_check,
-            )
+            if is_json_target:
+                staging_path = dest_path.with_suffix(dest_path.suffix + ".staging")
+                try:
+                    digest = self.http_fetcher.download_to_file(
+                        target_url,
+                        staging_path,
+                        expected_sha256=sha_to_check,
+                    )
+                    _validate_json_payload_bytes(
+                        staging_path.read_bytes(),
+                        is_jsonl=is_jsonl,
+                        source_url=target_url,
+                    )
+                    staging_path.replace(dest_path)
+                finally:
+                    if staging_path.exists():
+                        staging_path.unlink(missing_ok=True)
+            else:
+                digest = self.http_fetcher.download_to_file(
+                    target_url,
+                    dest_path,
+                    expected_sha256=sha_to_check,
+                )
             byte_count = dest_path.stat().st_size
         else:
             raw_bytes = self.http_fetcher.fetch_bytes(
                 target_url,
                 expected_sha256=sha_to_check,
             )
+            if is_json_target:
+                _validate_json_payload_bytes(
+                    raw_bytes,
+                    is_jsonl=is_jsonl,
+                    source_url=target_url,
+                )
             digest = hashlib.sha256(raw_bytes).hexdigest()
             byte_count = len(raw_bytes)
 

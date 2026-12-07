@@ -51,6 +51,43 @@ def _ref_num(ref: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _safe_int(val: Any, default: int | None = None) -> int | None:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    raw = str(val).strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        try:
+            return int(float(raw))
+        except ValueError:
+            return default
+
+
+def _normalize_advocates_json(adv_raw: Any) -> str:
+    if isinstance(adv_raw, list):
+        return json.dumps([str(x) for x in adv_raw if str(x).strip()])
+    if isinstance(adv_raw, str):
+        stripped = adv_raw.strip()
+        if not stripped:
+            return "[]"
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    return json.dumps([str(x) for x in parsed if str(x).strip()])
+            except json.JSONDecodeError:
+                pass
+        return json.dumps([stripped])
+    if adv_raw:
+        return json.dumps([str(adv_raw).strip()])
+    return "[]"
+
+
 VAQUILL_CENTRAL_LEGISLATION_URL = "https://oss-data-in.vaquill.ai/v2026.08.1/in_central_legislation.parquet"
 _HTML_OR_ERR_RE = re.compile(
     r"^\s*(?:<html\b|<!DOCTYPE\b|\{\s*\"error\"|404\s+Not\s+Found)",
@@ -1110,11 +1147,46 @@ def build_sqlite_core(
             if not (commercial_safe_only and not src.commercial_safe)
         ]
         _flush_batches(con, "INSERT OR REPLACE INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?)", source_rows)
+        valid_source_ids: set[str] = {str(r[0]) for r in source_rows}
+        default_valid_source = (
+            "vaquill_central_legislation"
+            if "vaquill_central_legislation" in valid_source_ids
+            else (
+                "legislative_constitution"
+                if "legislative_constitution" in valid_source_ids
+                else (next(iter(valid_source_ids)) if valid_source_ids else "")
+            )
+        )
 
-        # 2. Populate acts & aliases (ensure CPC & Income-tax acts exist if referenced by schedule/concordance)
+        def _resolve_source_id(raw_sid: Any, fallback: str) -> str:
+            cand = str(raw_sid or "").strip()
+            if cand and cand in valid_source_ids:
+                return cand
+            if fallback and fallback in valid_source_ids:
+                return fallback
+            return default_valid_source
+
+        # 2. Populate acts & aliases (ensure Constitution, CPC & Income-tax acts exist if referenced)
         effective_acts = list(bundle.acts)
-        present_act_ids = {str(a["act_id"]) for a in effective_acts}
+        present_act_ids = {str(a["act_id"]) for a in effective_acts if a.get("act_id")}
         for default_act in (
+            {
+                "act_id": "constitution",
+                "short_name": "Constitution",
+                "full_name": "The Constitution of India",
+                "year": 1950,
+                "act_number": "Constitution",
+                "jurisdiction": "Central",
+                "category": "constitution",
+                "status": "in_force",
+                "commencement_date": "1950-01-26",
+                "repeal_date": None,
+                "replaced_by_act": None,
+                "storage_tier": "sqlite_core",
+                "source_id": "legislative_constitution",
+                "commercial_safe": 1,
+                "as_of": lock.updated_at,
+            },
             {
                 "act_id": "cpc-1908",
                 "short_name": "CPC",
@@ -1174,37 +1246,51 @@ def build_sqlite_core(
         act_short_by_id: dict[str, str] = {}
         seen_short_names: set[str] = set()
         act_rows: list[tuple[Any, ...]] = []
+        pending_replacements: list[tuple[str, str]] = []
         for act in effective_acts:
             if commercial_safe_only and not bool(act.get("commercial_safe", 1)):
                 continue
-            act_id = str(act["act_id"])
-            if act_id in act_short_by_id:
+            act_id = str(act.get("act_id") or "").strip()
+            if not act_id or act_id in act_short_by_id:
                 continue
-            short_name = str(act["short_name"])
+            short_name = str(act.get("short_name") or act_id)
             if short_name.lower() in seen_short_names:
                 short_name = f"{short_name[:72]} [{act_id}]"
             seen_short_names.add(short_name.lower())
             act_short_by_id[act_id] = short_name
+            repl = str(act.get("replaced_by_act") or "").strip()
+            if repl:
+                pending_replacements.append((repl, act_id))
             act_rows.append(
                 (
                     act_id,
                     short_name,
-                    str(act["full_name"]),
-                    act.get("year"),
+                    str(act.get("full_name") or short_name),
+                    _safe_int(act.get("year")),
                     act.get("act_number"),
                     str(act.get("jurisdiction") or "Central"),
                     str(act.get("category") or "central_act"),
                     str(act.get("status") or "in_force"),
                     act.get("commencement_date"),
                     act.get("repeal_date"),
-                    act.get("replaced_by_act"),
+                    None,
                     str(act.get("storage_tier") or "sqlite_core"),
-                    str(act.get("source_id") or "vaquill_central_legislation"),
+                    _resolve_source_id(act.get("source_id"), "vaquill_central_legislation"),
                     1 if act.get("commercial_safe", 1) else 0,
                     str(act.get("as_of") or lock.updated_at),
                 )
             )
         _flush_batches(con, "INSERT OR REPLACE INTO acts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", act_rows)
+        valid_replacements = [
+            (repl, aid)
+            for repl, aid in pending_replacements
+            if repl in act_short_by_id and repl != aid
+        ]
+        if valid_replacements:
+            con.executemany(
+                "UPDATE acts SET replaced_by_act = ? WHERE act_id = ?",
+                valid_replacements,
+            )
         act_commencement_by_id: dict[str, Any] = {a[0]: a[8] for a in act_rows}
         act_repeal_by_id: dict[str, Any] = {a[0]: a[9] for a in act_rows}
 
@@ -1258,11 +1344,16 @@ def build_sqlite_core(
                 return
 
             act_short = str(p.get("act_short") or act_short_by_id.get(act_id, act_id))
-            default_status = "repealed" if act_id in ("ipc-1860", "crpc-1973", "iea-1872") else "in_force"
+            default_status = (
+                "repealed"
+                if act_id in ("ipc-1860", "crpc-1973", "iea-1872", "it-act-1961")
+                else "in_force"
+            )
             status = inval_status_by_doc.get(doc_id) or str(p.get("status") or default_status)
             raw_ref_num = p.get("ref_num")
-            ref_num_val = int(raw_ref_num) if raw_ref_num is not None else _ref_num(ref)
-            source_id_val = str(p.get("source_id") or "vaquill_central_legislation")
+            parsed_ref_num = _safe_int(raw_ref_num)
+            ref_num_val = parsed_ref_num if parsed_ref_num is not None else _ref_num(ref)
+            source_id_val = _resolve_source_id(p.get("source_id"), "vaquill_central_legislation")
             source_url_val = str(
                 p.get("source_url")
                 or VAQUILL_CENTRAL_LEGISLATION_URL
@@ -1480,8 +1571,9 @@ def build_sqlite_core(
 
         # 4. Populate all 106 Constitutional Amendments from amendments_1_106.yaml
         amend_rows = []
+        amend_source_id = _resolve_source_id("legislative_constitution", default_valid_source)
         for amend in amendments:
-            num = int(amend["number"])
+            num = _safe_int(amend.get("number"), 0) or 0
             arts = amend.get("articles_affected") or []
             arts_csv = ",".join(str(a) for a in arts)
             primary_ref = str(arts[0]).upper() if len(arts) == 1 else None
@@ -1497,7 +1589,7 @@ def build_sqlite_core(
                     str(amend.get("action") or "amended"),
                     str(amend["summary"]),
                     arts_csv,
-                    "legislative_constitution",
+                    amend_source_id,
                 )
             )
         _flush_batches(
@@ -1536,7 +1628,7 @@ def build_sqlite_core(
                     m.get("procedural_delta"),
                     m.get("savings_note"),
                     str(m.get("verified_by") or "bprd_official_table_v1"),
-                    str(m.get("source_id") or default_src),
+                    _resolve_source_id(m.get("source_id"), default_src),
                     oc_json,
                 )
             )
@@ -1547,6 +1639,7 @@ def build_sqlite_core(
         )
 
         # 6. Populate Judicial Invalidations from judicial_invalidations.yaml
+        inval_source_id = _resolve_source_id("dattam_sc_judgments", default_valid_source)
         inval_rows = [
             (
                 idx,
@@ -1556,9 +1649,9 @@ def build_sqlite_core(
                 str(inv["case_name"]),
                 str(inv["citation"]),
                 str(inv["decision_date"]),
-                int(inv["bench_strength"]),
+                _safe_int(inv.get("bench_strength"), 1) or 1,
                 str(inv["holding_summary"]),
-                "dattam_sc_judgments",
+                inval_source_id,
             )
             for idx, inv in enumerate(invalidations_list, start=1)
             if str(inv["target_doc_id"]) in inserted_provisions
@@ -1569,20 +1662,33 @@ def build_sqlite_core(
             inval_rows,
         )
 
-        # 7. Populate judgments_meta (SC + optional HC + optional ILDC)
+        # 7. Populate judgments_meta (SC + optional HC + optional ILDC), deduplicating by case_id
+        # preferring commercial-safe SC rows over non-commercial ILDC rows.
         merged_hc = dedupe_and_merge_hc_rows(bundle.hc_web_rows, bundle.hc_mobile_rows)
         use_hc = include_hc_in_sqlite if include_hc_in_sqlite is not None else (len(merged_hc) <= 10_000)
-        all_judgments: list[tuple[str, dict[str, Any]]] = [
-            *[("sc", j) for j in bundle.sc_judgments],
-            *([("hc", j) for j in merged_hc] if use_hc else []),
-            *[("sc", j) for j in bundle.ildc_rows],
-        ]
-        jmeta_rows: list[tuple[Any, ...]] = []
-        for tier_code, j in all_judgments:
+        dedup_judgments: dict[str, tuple[str, dict[str, Any]]] = {}
+        for tier_code, j in (
+            *[("sc", row) for row in bundle.sc_judgments],
+            *([("hc", row) for row in merged_hc] if use_hc else []),
+            *[("sc", row) for row in bundle.ildc_rows],
+        ):
+            cid = str(j.get("case_id") or "").strip()
+            if not cid:
+                continue
             comm_safe = bool(j.get("commercial_safe", True))
             if commercial_safe_only and not comm_safe:
                 continue
-            case_id = str(j["case_id"])
+            existing = dedup_judgments.get(cid)
+            if existing is None:
+                dedup_judgments[cid] = (tier_code, j)
+            else:
+                prev_comm = bool(existing[1].get("commercial_safe", True))
+                if not prev_comm and comm_safe:
+                    dedup_judgments[cid] = (tier_code, j)
+
+        jmeta_rows: list[tuple[Any, ...]] = []
+        for case_id, (tier_code, j) in dedup_judgments.items():
+            comm_safe = bool(j.get("commercial_safe", True))
             title_norm = normalize_legal_record(str(j.get("title") or ""), doc_id=case_id, metadata=j)
             if title_norm.blocked_by_publication_ban or not _is_gate_clean(title_norm.cleaned_text):
                 continue
@@ -1596,6 +1702,7 @@ def build_sqlite_core(
                 content_sha = title_norm.text_sha256
 
             acts_cited = j.get("acts_cited") or ([j["act"]] if j.get("act") else [])
+            default_j_src = "dattam_sc_judgments" if tier_code == "sc" else "dattam_hc_judgments"
             jmeta_rows.append(
                 (
                     case_id,
@@ -1612,10 +1719,10 @@ def build_sqlite_core(
                     j.get("petitioner"),
                     j.get("respondent"),
                     j.get("decision_date"),
-                    int(j["year"]) if j.get("year") is not None else None,
+                    _safe_int(j.get("year")),
                     str(j.get("judge_coram") or j.get("judge") or ""),
                     j.get("author_judge") or j.get("judge"),
-                    int(j["bench_strength"]) if j.get("bench_strength") is not None else None,
+                    _safe_int(j.get("bench_strength")),
                     j.get("disposal_nature"),
                     j.get("case_type"),
                     json.dumps(acts_cited),
@@ -1625,8 +1732,8 @@ def build_sqlite_core(
                     str(j.get("source_url") or "https://indian-supreme-court-judgments.s3.ap-south-1.amazonaws.com"),
                     content_sha,
                     1 if len(raw_text) >= 120 else 0,
-                    int(j.get("cited_by_count") or 0),
-                    str(j.get("source_id") or ("dattam_sc_judgments" if tier_code == "sc" else "dattam_hc_judgments")),
+                    _safe_int(j.get("cited_by_count"), 0) or 0,
+                    _resolve_source_id(j.get("source_id"), default_j_src),
                     1 if comm_safe else 0,
                 )
             )
@@ -1661,8 +1768,8 @@ def build_sqlite_core(
                 str(e["relation"]),
                 e.get("para_ref"),
                 e.get("quoting_excerpt"),
-                e.get("from_year"),
-                e.get("from_bench_str"),
+                _safe_int(e.get("from_year")),
+                _safe_int(e.get("from_bench_str")),
                 str(e.get("precedent_status") or "unverified_automated"),
                 str(e.get("treatment") or "referred"),
             )
@@ -1677,6 +1784,22 @@ def build_sqlite_core(
             "(from_id, from_kind, to_id, to_kind, relation, para_ref, quoting_excerpt, from_year, from_bench_str, precedent_status, treatment) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             edge_tuples,
+        )
+
+        # Update judgments_meta.cited_by_count in a single set-based SQL UPDATE
+        con.execute(
+            """
+            UPDATE judgments_meta
+            SET cited_by_count = MAX(cited_by_count, c.cnt)
+            FROM (
+                SELECT to_id, count(*) AS cnt
+                FROM citation_edges
+                WHERE to_kind = 'judgment' AND from_kind = 'judgment'
+                GROUP BY to_id
+            ) AS c
+            WHERE judgments_meta.case_id = c.to_id
+              AND judgments_meta.cited_by_count < c.cnt
+            """
         )
 
         # 9. Populate courts from courts_directory.yaml (both canonical court_code and dattam_code if distinct)
@@ -1709,15 +1832,7 @@ def build_sqlite_core(
         # 9b. Populate cause_lists (official SC/HC feeds)
         cl_tuples: list[tuple[Any, ...]] = []
         for idx, cl in enumerate(bundle.cause_lists, start=1):
-            adv_raw = cl.get("advocates")
-            if isinstance(adv_raw, list):
-                adv_json = json.dumps([str(x) for x in adv_raw if str(x).strip()])
-            elif isinstance(adv_raw, str) and adv_raw.strip().startswith("["):
-                adv_json = adv_raw.strip()
-            elif adv_raw:
-                adv_json = json.dumps([str(adv_raw).strip()])
-            else:
-                adv_json = "[]"
+            adv_json = _normalize_advocates_json(cl.get("advocates"))
             cl_tuples.append(
                 (
                     idx,
@@ -1771,12 +1886,23 @@ def build_sqlite_core(
             (bundle.tribunal_rows, "vaquill_tribunals"),
             (bundle.regulator_order_rows, "vaquill_regulators"),
             (bundle.ddl_district_rows, "ddl_81m"),
+            (bundle.cad_debates, "cad_debates"),
         ):
             for item in rows:
                 if commercial_safe_only and not bool(item.get("commercial_safe", True)):
                     continue
                 sid = str(item.get("source_id") or default_sid)
                 source_counts[sid] = source_counts.get(sid, 0) + 1
+
+        for cl in bundle.cause_lists:
+            court_low = str(cl.get("court") or "").lower()
+            default_cl_sid = (
+                "sci_cause_lists"
+                if ("supreme" in court_low or court_low in ("sc", "sci"))
+                else "hc_cause_lists"
+            )
+            sid = str(cl.get("source_id") or default_cl_sid)
+            source_counts[sid] = source_counts.get(sid, 0) + 1
 
         if (not use_hc) or (not merged_hc and bundle.hc_row_count > 0):
             hc_total = len(bundle.hc_web_rows)
@@ -1792,6 +1918,7 @@ def build_sqlite_core(
             [(cnt, sid) for sid, cnt in source_counts.items()],
         )
 
+        con.execute("PRAGMA temp_store = FILE")
         con.execute("INSERT INTO provisions_fts(provisions_fts) VALUES('rebuild')")
         con.execute("INSERT INTO judgments_meta_fts(judgments_meta_fts) VALUES('rebuild')")
         con.commit()
@@ -1807,11 +1934,13 @@ def build_sqlite_core(
         con.execute("PRAGMA journal_mode=DELETE")
         con.execute("VACUUM")
         con.execute("ANALYZE")
-    finally:
+    except Exception:
+        con.close()
+        staging_path.unlink(missing_ok=True)
+        raise
+    else:
         con.close()
 
-    if final_path.exists():
-        final_path.unlink()
     staging_path.replace(final_path)
 
     sha_path = final_path.with_suffix(final_path.suffix + ".sha256")

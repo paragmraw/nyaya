@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import re
 from collections.abc import Sequence
@@ -80,18 +81,22 @@ def _infer_page_span(
     char_start: int,
     char_end: int,
     pages: Sequence[ExtractedPage] | None,
+    *,
+    _starts: Sequence[int] | None = None,
+    _ends: Sequence[int] | None = None,
 ) -> tuple[int, int]:
     if not pages:
         return 1, 1
-    p_start = pages[0].page_num
-    p_end = pages[-1].page_num
-    for p in pages:
-        if p.char_end >= char_start:
-            p_start = p.page_num
-            break
-    for p in pages:
-        if p.char_start <= char_end:
-            p_end = p.page_num
+    starts = _starts if _starts is not None else [p.char_start for p in pages]
+    ends = _ends if _ends is not None else [p.char_end for p in pages]
+    i_start = bisect.bisect_right(ends, char_start)
+    i_end = bisect.bisect_left(starts, char_end) - 1
+    if i_start > i_end:
+        clamped = min(len(pages) - 1, max(0, i_start))
+        pnum = pages[clamped].page_num
+        return pnum, pnum
+    p_start = pages[max(0, i_start)].page_num
+    p_end = pages[min(len(pages) - 1, i_end)].page_num
     return p_start, max(p_start, p_end)
 
 
@@ -116,6 +121,13 @@ def chunk_legal_text(
     """Split legal text into overlapping boundary-aligned chunks (`<= 16 KiB` each)
     with exact `char_start` and `char_end` offsets enabling 100% lossless reconstruction.
     """
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
+    if chunk_overlap < 0 or chunk_overlap >= chunk_size:
+        raise ValueError(
+            f"chunk_overlap must satisfy 0 <= chunk_overlap < chunk_size, "
+            f"got chunk_overlap={chunk_overlap}, chunk_size={chunk_size}."
+        )
     if not text:
         return []
 
@@ -139,10 +151,14 @@ def chunk_legal_text(
         start = next_start
 
     total = len(spans)
+    page_starts = [p.char_start for p in pages] if pages else None
+    page_ends = [p.char_end for p in pages] if pages else None
     chunks: list[LegalChunk] = []
     for idx, (c_start, c_end) in enumerate(spans):
         slice_text = text[c_start:c_end]
-        p_start, p_end = _infer_page_span(c_start, c_end, pages)
+        p_start, p_end = _infer_page_span(
+            c_start, c_end, pages, _starts=page_starts, _ends=page_ends
+        )
         para_start, para_end = _infer_para_span(slice_text, idx)
         sha = hashlib.sha256(slice_text.encode("utf-8")).hexdigest()
         chunks.append(

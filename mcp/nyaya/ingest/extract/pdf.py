@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -13,9 +15,14 @@ import pypdfium2 as pdfium
 
 from .ocr import OcrEngine, get_default_ocr_engine, render_pdf_page_to_png
 
+log = logging.getLogger("nyaya.ingest.extract.pdf")
+
 MAX_PDF_BYTES = 200 * 1024 * 1024
 MAX_PDF_PAGES = 1200
 MIN_CHARS_PER_PAGE = 100.0
+DEFAULT_MAX_OCR_PAGES = 50
+DEFAULT_MAX_OCR_SECONDS = 120.0
+_MAGIC_SCAN_BYTES = 1024
 
 
 class PdfExtractionError(ValueError):
@@ -80,6 +87,13 @@ def _fmt_bytes_cap(n_bytes: int) -> str:
     return f"{n_bytes} bytes"
 
 
+def _has_pdf_magic(head: bytes) -> bool:
+    if not head:
+        return False
+    cleaned = head[:_MAGIC_SCAN_BYTES].lstrip(b" \t\r\n\x00\xef\xbb\xbf")
+    return cleaned.startswith(b"%PDF-")
+
+
 def _extract_from_pdf_doc(
     pdf_source: bytes | Path,
     *,
@@ -87,6 +101,8 @@ def _extract_from_pdf_doc(
     min_chars_per_page: float,
     enable_ocr: bool,
     ocr_engine: OcrEngine | None,
+    max_ocr_pages: int = DEFAULT_MAX_OCR_PAGES,
+    max_ocr_seconds: float = DEFAULT_MAX_OCR_SECONDS,
 ) -> PdfExtractionResult:
     try:
         doc = pdfium.PdfDocument(pdf_source)
@@ -94,7 +110,10 @@ def _extract_from_pdf_doc(
         raise PdfExtractionError(f"pypdfium2 failed to open PDF: {exc}") from exc
 
     try:
-        page_count = len(doc)
+        try:
+            page_count = len(doc)
+        except Exception as exc:
+            raise PdfExtractionError(f"pypdfium2 failed to read page count: {exc}") from exc
         if page_count > max_pages:
             raise PdfExtractionError(
                 f"PDF page count ({page_count}) exceeds {max_pages}-page safety cap."
@@ -102,13 +121,23 @@ def _extract_from_pdf_doc(
 
         raw_pages: list[str] = []
         for idx in range(page_count):
-            page = doc[idx]
-            textpage = page.get_textpage()
+            page = None
+            textpage = None
             try:
+                page = doc[idx]
+                textpage = page.get_textpage()
                 raw_pages.append(textpage.get_text_range() or "")
+            except PdfExtractionError:
+                raise
+            except Exception as exc:
+                raise PdfExtractionError(
+                    f"pypdfium2 failed extracting page {idx + 1}: {exc}"
+                ) from exc
             finally:
-                textpage.close()
-                page.close()
+                if textpage is not None:
+                    textpage.close()
+                if page is not None:
+                    page.close()
 
         full_text, pages, total_non_ws = _assemble_pages(raw_pages)
         avg_chars = (total_non_ws / page_count) if page_count > 0 else 0.0
@@ -118,14 +147,28 @@ def _extract_from_pdf_doc(
         if is_scanned and enable_ocr and page_count > 0:
             engine = ocr_engine if ocr_engine is not None else get_default_ocr_engine()
             if engine is not None and engine.is_available():
-                ocr_raw_pages: list[str] = []
-                for idx in range(page_count):
-                    page = doc[idx]
+                ocr_raw_pages: list[str] = list(raw_pages)
+                ocr_limit = min(page_count, max(0, int(max_ocr_pages)))
+                ocr_start = time.monotonic()
+                for idx in range(ocr_limit):
+                    if (time.monotonic() - ocr_start) >= max_ocr_seconds:
+                        log.warning(
+                            "OCR time budget (%.1fs) reached after %d/%d pages",
+                            max_ocr_seconds,
+                            idx,
+                            page_count,
+                        )
+                        break
+                    page = None
                     try:
+                        page = doc[idx]
                         png_bytes = render_pdf_page_to_png(page)
-                        ocr_raw_pages.append(engine.extract_text(png_bytes))
+                        ocr_raw_pages[idx] = engine.extract_text(png_bytes) or ""
+                    except Exception as exc:
+                        log.warning("OCR failed on page %d/%d: %s", idx + 1, page_count, exc)
                     finally:
-                        page.close()
+                        if page is not None:
+                            page.close()
                 ocr_full, ocr_pages, ocr_non_ws = _assemble_pages(ocr_raw_pages)
                 ocr_avg = ocr_non_ws / page_count
                 if ocr_avg >= min_chars_per_page:
@@ -164,9 +207,11 @@ def extract_pdf_bytes(
     min_chars_per_page: float = MIN_CHARS_PER_PAGE,
     enable_ocr: bool = False,
     ocr_engine: OcrEngine | None = None,
+    max_ocr_pages: int = DEFAULT_MAX_OCR_PAGES,
+    max_ocr_seconds: float = DEFAULT_MAX_OCR_SECONDS,
 ) -> PdfExtractionResult:
     """Validate and extract text page-by-page from raw PDF bytes using `pypdfium2`."""
-    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
+    if not pdf_bytes or not _has_pdf_magic(pdf_bytes[:_MAGIC_SCAN_BYTES]):
         raise PdfExtractionError(
             "Invalid PDF magic header: payload does not start with '%PDF-' (possible HTML placeholder)."
         )
@@ -180,6 +225,8 @@ def extract_pdf_bytes(
         min_chars_per_page=min_chars_per_page,
         enable_ocr=enable_ocr,
         ocr_engine=ocr_engine,
+        max_ocr_pages=max_ocr_pages,
+        max_ocr_seconds=max_ocr_seconds,
     )
 
 
@@ -191,6 +238,8 @@ def extract_pdf_file(
     min_chars_per_page: float = MIN_CHARS_PER_PAGE,
     enable_ocr: bool = False,
     ocr_engine: OcrEngine | None = None,
+    max_ocr_pages: int = DEFAULT_MAX_OCR_PAGES,
+    max_ocr_seconds: float = DEFAULT_MAX_OCR_SECONDS,
 ) -> PdfExtractionResult:
     """Validate a PDF file on disk (size and `%PDF-` header) and extract text via file-backed `pypdfium2`."""
     fpath = Path(path)
@@ -200,8 +249,8 @@ def extract_pdf_file(
             f"PDF file {fpath} size ({size} bytes) exceeds {_fmt_bytes_cap(max_bytes)} cap ({max_bytes} bytes)."
         )
     with fpath.open("rb") as fh:
-        header = fh.read(5)
-    if header != b"%PDF-":
+        header = fh.read(_MAGIC_SCAN_BYTES)
+    if not _has_pdf_magic(header):
         raise PdfExtractionError(
             "Invalid PDF magic header: payload does not start with '%PDF-' (possible HTML placeholder)."
         )
@@ -211,4 +260,6 @@ def extract_pdf_file(
         min_chars_per_page=min_chars_per_page,
         enable_ocr=enable_ocr,
         ocr_engine=ocr_engine,
+        max_ocr_pages=max_ocr_pages,
+        max_ocr_seconds=max_ocr_seconds,
     )

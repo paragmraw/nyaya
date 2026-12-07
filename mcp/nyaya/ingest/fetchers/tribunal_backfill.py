@@ -21,8 +21,12 @@ import io
 import json
 import logging
 import os
+import random
 import re
+import socket
+import ssl
 import tempfile
+import time
 import zipfile
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -410,9 +414,15 @@ def load_opennyai_enrichment_map(path: Path | str) -> dict[str, dict[str, Any]]:
 
 def _write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
-        for row in rows:
-            fh.write(json.dumps(dict(row), ensure_ascii=False, default=str) + "\n")
+    tmp_path = path.with_suffix(path.suffix + ".part")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(dict(row), ensure_ascii=False, default=str) + "\n")
+        tmp_path.replace(path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -580,6 +590,17 @@ def _extract_ner_and_roles(raw_rows: Sequence[Mapping[str, Any]], *, kind: str, 
     return out
 
 
+def _is_permanent_connect_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (socket.gaierror, ssl.SSLCertVerificationError)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 class TribunalBackfillFetcher:
     """Fault-isolated fetcher for NCLAT orders, overthelex, IL-TUR/NyayaAnumana, and OpenNyAI."""
 
@@ -591,18 +612,28 @@ class TribunalBackfillFetcher:
         user_agent: str = DEFAULT_USER_AGENT,
         hf_token: str | None = None,
         max_pdfs: int = 25,
+        max_retries: int = 2,
+        retry_backoff_s: float = 1.0,
     ) -> None:
         self._transport = transport
         self.timeout_s = float(timeout_s)
+        self.timeout = httpx.Timeout(
+            connect=min(10.0, self.timeout_s),
+            read=self.timeout_s,
+            write=10.0,
+            pool=10.0,
+        )
         self.user_agent = user_agent
         self.hf_token = hf_token if hf_token is not None else (os.environ.get("HF_TOKEN") or "")
         self.max_pdfs = max(1, int(max_pdfs))
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self._robots_cache: dict[str, RobotFileParser | _DisallowAllRobots | None] = {}
         self.robots_audited: dict[str, str] = {}
 
     def _client(self) -> httpx.Client:
         return httpx.Client(
-            timeout=self.timeout_s,
+            timeout=self.timeout,
             follow_redirects=False,
             transport=self._transport,
         )
@@ -628,12 +659,55 @@ class TribunalBackfillFetcher:
                 else:
                     self._robots_cache[host] = None
                     self.robots_audited[host] = str(resp.status_code)
-            except httpx.HTTPError as exc:
+            except (httpx.HTTPError, ssl.SSLError, OSError) as exc:
                 self._robots_cache[host] = None
                 self.robots_audited[host] = f"error:{type(exc).__name__}"
 
         policy = self._robots_cache[host]
         return True if policy is None else bool(policy.can_fetch(self.user_agent, url))
+
+    def _stream_checked_once(
+        self,
+        client: httpx.Client,
+        url: str,
+        *,
+        allowed_hosts: frozenset[str],
+        check_robots: bool,
+        max_bytes: int,
+    ) -> httpx.Response:
+        current = _validate_url(url, allowed_hosts=allowed_hosts)
+        for _ in range(5):
+            if check_robots and not self._audit_robots(client, current):
+                raise PermissionError(f"Disallowed by robots.txt: {current}")
+            host = (urlsplit(current).hostname or "").lower()
+            headers = {"User-Agent": self.user_agent}
+            if self.hf_token and host in _HF_AUTH_HOSTS:
+                headers["Authorization"] = f"Bearer {self.hf_token}"
+            with client.stream("GET", current, headers=headers) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("Location")
+                    if not loc:
+                        raise ValueError(f"Redirect missing Location for {current}")
+                    current = _validate_url(urljoin(current, loc), allowed_hosts=allowed_hosts)
+                    continue
+                resp.raise_for_status()
+                cl_raw = (resp.headers.get("Content-Length") or "").strip()
+                if cl_raw.isdigit() and int(cl_raw) > max_bytes:
+                    raise ValueError(f"Response from {current} exceeded max_bytes ({max_bytes})")
+                buf = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise ValueError(f"Response from {current} exceeded max_bytes ({max_bytes})")
+                return httpx.Response(
+                    status_code=resp.status_code,
+                    headers=resp.headers,
+                    content=bytes(buf),
+                    request=resp.request,
+                )
+        raise ValueError(f"Exceeded max redirects for {url}")
 
     def _get_checked(
         self,
@@ -644,26 +718,43 @@ class TribunalBackfillFetcher:
         check_robots: bool = False,
         max_bytes: int = MAX_DOWNLOAD_BYTES,
     ) -> httpx.Response:
-        current = _validate_url(url, allowed_hosts=allowed_hosts)
-        for _ in range(5):
-            if check_robots and not self._audit_robots(client, current):
-                raise PermissionError(f"Disallowed by robots.txt: {current}")
-            host = (urlsplit(current).hostname or "").lower()
-            headers = {"User-Agent": self.user_agent}
-            if self.hf_token and host in _HF_AUTH_HOSTS:
-                headers["Authorization"] = f"Bearer {self.hf_token}"
-            resp = client.get(current, headers=headers)
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("Location")
-                if not loc:
-                    raise ValueError(f"Redirect missing Location for {current}")
-                current = _validate_url(urljoin(current, loc), allowed_hosts=allowed_hosts)
-                continue
-            resp.raise_for_status()
-            if len(resp.content) > max_bytes:
-                raise ValueError(f"Response from {current} exceeded max_bytes ({max_bytes})")
-            return resp
-        raise ValueError(f"Exceeded max redirects for {url}")
+        retryable_excs = (
+            httpx.TimeoutException,
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.ConnectError,
+        )
+        for attempt in range(self.max_retries + 1):
+            try:
+                return self._stream_checked_once(
+                    client,
+                    url,
+                    allowed_hosts=allowed_hosts,
+                    check_robots=check_robots,
+                    max_bytes=max_bytes,
+                )
+            except (PermissionError, ValueError, ssl.SSLError):
+                raise
+            except retryable_excs as exc:
+                if _is_permanent_connect_error(exc) or attempt >= self.max_retries:
+                    raise
+                delay = self.retry_backoff_s * (2**attempt) * (1.0 + random.uniform(0.0, 0.25))
+                if delay > 0:
+                    time.sleep(delay)
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if (status != 429 and not (500 <= status < 600)) or attempt >= self.max_retries:
+                    raise
+                delay = self.retry_backoff_s * (2**attempt) * (1.0 + random.uniform(0.0, 0.25))
+                ra = (exc.response.headers.get("Retry-After") or "").strip()
+                if ra:
+                    try:
+                        delay = max(delay, min(float(ra), 60.0))
+                    except ValueError:
+                        pass
+                if delay > 0:
+                    time.sleep(delay)
+        raise RuntimeError(f"Unreachable retry loop exit for {url!r}")  # pragma: no cover
 
     def _list_hf_files(self, client: httpx.Client, dataset_id: str) -> list[str]:
         api_url = f"https://huggingface.co/api/datasets/{dataset_id}"

@@ -6,7 +6,7 @@ import { defineRailway, github, preserve, project, service } from "railway/iac";
 //
 // Single-service Railway architecture (database-free, sleep-on-idle, v2.2.0):
 // - One service, one origin: the root multi-stage Dockerfile builds the Next.js
-//   SPA (Node 20 stage) and the Python 3.12 Debian-slim MCP runtime with a baked
+//   SPA (Node 26 stage) and the Python 3.12 Debian-slim MCP runtime with a baked
 //   read-only SQLite core (corpus-v2026.12.01-v22: 363,448 citation edges,
 //   48,131 SC judgments, 41,190 provisions, 43 daily cause lists, 89 courts,
 //   9 nyaya:// resources incl. fir-portals), pre-installed DuckDB httpfs

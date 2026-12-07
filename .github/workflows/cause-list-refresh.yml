@@ -24,17 +24,20 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      PYTHONUNBUFFERED: "1"
     defaults:
       run:
         working-directory: mcp
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.11.25"
           enable-cache: true
+          prune-cache: true
 
       - name: Set up Python
         run: uv python install 3.12
@@ -50,16 +53,78 @@ jobs:
           NYAYA_BUCKET_SECRET_ACCESS_KEY: ${{ secrets.NYAYA_BUCKET_SECRET_ACCESS_KEY }}
           NYAYA_BUCKET_REGION: auto
           NYAYA_BUCKET_URL_STYLE: vhost
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_FIXTURE: ${{ inputs.fixture }}
         run: |
+          set -euo pipefail
           WORK_DIR="${{ runner.temp }}/nyaya-cause-lists/work"
           mkdir -p "$WORK_DIR"
+          SUMMARY_JSON="$WORK_DIR/cause-list-summary.json"
           EXTRA_ARGS=()
-          if [ "${{ inputs.fixture }}" = "true" ]; then
+          if [ "$INPUT_FIXTURE" = "true" ]; then
             EXTRA_ARGS+=(--fixture)
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ] || [ -z "${NYAYA_BUCKET_ACCESS_KEY_ID:-}" ]; then
-            echo "::notice::Dry-run or NYAYA_BUCKET_ACCESS_KEY_ID not configured; syncing locally without bucket upload."
-            uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" "${EXTRA_ARGS[@]}"
-            exit 0
+          MISSING_SECRETS=()
+          for var in NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME NYAYA_BUCKET_ACCESS_KEY_ID NYAYA_BUCKET_SECRET_ACCESS_KEY; do
+            if [ -z "${!var:-}" ]; then
+              MISSING_SECRETS+=("$var")
+            fi
+          done
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            EXTRA_ARGS+=(--dry-run)
+            echo "::notice::Dry-run enabled; syncing locally without bucket upload."
+            uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" "${EXTRA_ARGS[@]}" | tee "$SUMMARY_JSON"
+          elif [ "$INPUT_FIXTURE" = "true" ]; then
+            echo "::notice::Fixture mode enabled; syncing locally without bucket publish."
+            uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" "${EXTRA_ARGS[@]}" | tee "$SUMMARY_JSON"
+          elif [ "${#MISSING_SECRETS[@]}" -gt 0 ]; then
+            echo "::notice::Missing Railway Bucket secrets (${MISSING_SECRETS[*]}); syncing locally without bucket upload."
+            uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" "${EXTRA_ARGS[@]}" | tee "$SUMMARY_JSON"
+          else
+            uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" --publish-bucket "${EXTRA_ARGS[@]}" | tee "$SUMMARY_JSON"
           fi
-          uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" --publish-bucket "${EXTRA_ARGS[@]}"
+
+          python3 - "$SUMMARY_JSON" "$INPUT_DRY_RUN" <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          summary = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          dry_run = sys.argv[2].lower() == "true"
+          total_entries = int(summary.get("total_entries") or 0)
+          by_forum = summary.get("by_forum") or {}
+          raw_errors = summary.get("errors") or {}
+          error_items = (
+              list(raw_errors.items())
+              if isinstance(raw_errors, dict)
+              else [(str(i), str(e)) for i, e in enumerate(raw_errors)]
+          )
+          published = bool(summary.get("published"))
+
+          for forum, msg in error_items:
+              print(f"::warning::Cause list portal error ({forum}): {msg}")
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              lines = [
+                  "## Daily Cause List Refresh",
+                  f"- **Total entries:** `{total_entries}`",
+                  f"- **Published to bucket:** `{published}`",
+                  "",
+                  "| Forum | Entries |",
+                  "|---|---|",
+              ]
+              for forum, count in sorted(by_forum.items()):
+                  lines.append(f"| `{forum}` | {count} |")
+              if error_items:
+                  lines.append("\n### Portal Errors")
+                  for forum, msg in error_items:
+                      lines.append(f"- `{forum}`: `{msg}`")
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+
+          if not dry_run and total_entries == 0:
+              print("::error::Zero total cause-list entries collected on non-dry-run.", file=sys.stderr)
+              sys.exit(1)
+          PY

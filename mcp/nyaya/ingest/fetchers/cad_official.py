@@ -531,6 +531,20 @@ def _fixture_volume_transcripts() -> tuple[tuple[str, str], ...]:
     )
 
 
+def _write_jsonl(path: Path, records: Sequence[Mapping[str, Any]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".part")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(dict(rec), ensure_ascii=False) + "\n")
+        tmp_path.replace(path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return path
+
+
 class CadOfficialFetcher:
     """Fetches and parses the 12-volume Constituent Assembly Debates from Archive.org (`eparlib`)."""
 
@@ -696,14 +710,34 @@ class CadOfficialFetcher:
         if not decoded:
             return []
         raw_items: list[dict[str, Any]]
-        if decoded.startswith("[") or decoded.startswith("{"):
+        if fname.lower().endswith(".jsonl"):
+            raw_items = [
+                json.loads(line)
+                for line in decoded.splitlines()
+                if line.strip()
+            ]
+        elif decoded.startswith("["):
             parsed = json.loads(decoded)
-            if isinstance(parsed, list):
-                raw_items = [dict(r) for r in parsed if isinstance(r, dict)]
-            elif isinstance(parsed, dict) and isinstance(parsed.get("debates"), list):
-                raw_items = [dict(r) for r in parsed["debates"] if isinstance(r, dict)]
-            else:
-                raw_items = [dict(parsed)] if isinstance(parsed, dict) else []
+            raw_items = (
+                [dict(r) for r in parsed if isinstance(r, dict)]
+                if isinstance(parsed, list)
+                else []
+            )
+        elif decoded.startswith("{"):
+            try:
+                parsed = json.loads(decoded)
+                if isinstance(parsed, dict) and isinstance(parsed.get("debates"), list):
+                    raw_items = [dict(r) for r in parsed["debates"] if isinstance(r, dict)]
+                elif isinstance(parsed, dict):
+                    raw_items = [dict(parsed)]
+                else:
+                    raw_items = []
+            except json.JSONDecodeError:
+                raw_items = [
+                    json.loads(line)
+                    for line in decoded.splitlines()
+                    if line.strip()
+                ]
         else:
             raw_items = [
                 json.loads(line)
@@ -796,12 +830,13 @@ class CadOfficialFetcher:
                     if all_recs:
                         break
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = output_path.with_suffix(".jsonl.part")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            for rec in records:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        tmp_path.replace(output_path)
+        if not records and output_path.is_file() and output_path.stat().st_size > 0:
+            log.warning(
+                "Refusing to overwrite non-empty %s with 0 CAD records after fetch failure.",
+                output_path,
+            )
+        elif records:
+            _write_jsonl(output_path, records)
 
         volumes = sorted({str(r["volume"]) for r in records if r.get("volume")})
         return CadSyncResult(

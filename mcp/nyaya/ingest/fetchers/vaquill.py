@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,8 @@ from ...models import TermsStatus
 from ..lockfile import normalize_vaquill_terms_status
 from ..state import IngestState
 from .http import SafeHttpFetcher
+
+log = logging.getLogger("nyaya.ingest.vaquill")
 
 
 @dataclass
@@ -156,6 +161,7 @@ class VaquillFetcher:
         categories: Sequence[str] | None = None,
         dry_run: bool = False,
         fixture_sha256sums: Mapping[str, Any] | None = None,
+        max_workers: int = 6,
     ) -> VaquillSyncResult:
         if fixture_sha256sums is not None:
             checksums = parse_sha256sums_json(fixture_sha256sums)
@@ -194,10 +200,15 @@ class VaquillFetcher:
 
         result = VaquillSyncResult(release_tag=self.release_tag)
         dest_dir = work_dir / "raw" / "vaquill" / self.release_tag
+        to_fetch: list[tuple[str, str]] = []
 
         for fname in target_files:
+            if not fname or "/" in fname or "\\" in fname or Path(fname).name != fname or ".." in Path(fname).parts:
+                raise ValueError(f"Unsafe Vaquill artifact filename {fname!r}")
             expected_sha = checksums.get(fname, "")
-            if not self.state.has_artifact_changed(
+            dest_file = dest_dir / fname
+            local_ok = dest_file.is_file() and dest_file.stat().st_size > 0
+            if local_ok and not self.state.has_artifact_changed(
                 "vaquill_open_india_law",
                 fname,
                 sha256=expected_sha,
@@ -205,24 +216,64 @@ class VaquillFetcher:
             ):
                 result.skipped_unchanged.append(fname)
                 continue
+            to_fetch.append((fname, expected_sha))
 
-            if not dry_run:
-                if fixture_sha256sums is not None:
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    (dest_dir / fname).write_bytes(b"fixture-parquet")
-                else:
-                    file_url = f"{self.base_url}/{self.release_tag}/{fname}"
-                    self.http_fetcher.download_to_file(
-                        file_url,
-                        dest_dir / fname,
-                        expected_sha256=expected_sha or None,
-                    )
-                self.state.record_artifact_watermark(
-                    "vaquill_open_india_law",
-                    fname,
-                    sha256=expected_sha,
-                    release_tag=self.release_tag,
+        log.info(
+            "Vaquill %s sync plan: total=%d to_download=%d skipped_unchanged=%d",
+            self.release_tag,
+            len(target_files),
+            len(to_fetch),
+            len(result.skipped_unchanged),
+        )
+
+        if dry_run or not to_fetch:
+            if dry_run:
+                result.downloaded_files.extend(fname for fname, _ in to_fetch)
+            return result
+
+        def _download_one(fname: str, expected_sha: str) -> str:
+            if fixture_sha256sums is not None:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                (dest_dir / fname).write_bytes(b"fixture-parquet")
+            else:
+                file_url = f"{self.base_url}/{self.release_tag}/{fname}"
+                self.http_fetcher.download_to_file(
+                    file_url,
+                    dest_dir / fname,
+                    expected_sha256=expected_sha or None,
                 )
-            result.downloaded_files.append(fname)
+            self.state.record_artifact_watermark(
+                "vaquill_open_india_law",
+                fname,
+                sha256=expected_sha,
+                release_tag=self.release_tag,
+            )
+            return fname
 
+        completed: set[str] = set()
+        start_t = time.monotonic()
+        can_parallel = (
+            fixture_sha256sums is None
+            and max_workers > 1
+            and len(to_fetch) > 1
+            and bool(getattr(self.http_fetcher, "is_thread_safe", True))
+        )
+        if can_parallel:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(to_fetch))) as pool:
+                futures = [pool.submit(_download_one, fn, sha) for fn, sha in to_fetch]
+                for fut in as_completed(futures):
+                    completed.add(fut.result())
+                    if len(completed) % 10 == 0 or len(completed) == len(to_fetch):
+                        log.info(
+                            "Vaquill %s progress: %d/%d packs downloaded (%.1fs)",
+                            self.release_tag,
+                            len(completed),
+                            len(to_fetch),
+                            time.monotonic() - start_t,
+                        )
+        else:
+            for fname, expected_sha in to_fetch:
+                completed.add(_download_one(fname, expected_sha))
+
+        result.downloaded_files.extend(fname for fname, _ in to_fetch if fname in completed)
         return result

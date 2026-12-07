@@ -9,23 +9,31 @@ import json
 import logging
 import re
 import sqlite3
+import sys
+import tempfile
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
-import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ...citations import parse_citations
+from ...citations import (
+    _REGULATOR_ACTS,
+    _merged_alias_map,
+    _resolve_act_alias,
+    _roman_or_int,
+    parse_citations,
+)
+from ...storage.pdf_fetcher import ALLOWED_PDF_BUCKETS
 from ..extract.citations import (
     _NormalizedTitleYearDict,
     extract_citation_edges,
     normalize_case_title,
 )
-from ..extract.pdf import MAX_PDF_BYTES, PdfExtractionError, extract_pdf_bytes
+from ..extract.pdf import MAX_PDF_BYTES, PdfExtractionError, extract_pdf_bytes, extract_pdf_file
 from ..fetchers.http import SafeHttpFetcher
 
 log = logging.getLogger("nyaya.ingest.citation_graph")
@@ -155,11 +163,25 @@ def _build_known_judgment_map(
     return known
 
 
+_CONST_SCHED_SIMPLE_RE = re.compile(
+    r"(?:(\d{1,2})(?:st|nd|rd|th)?\s+Schedule|Schedule\s+(XI{1,2}|IX|X|VI{1,3}|IV|V|I{1,3}|\d{1,2}))",
+    re.IGNORECASE,
+)
+_CPC_ORD_RULE_SIMPLE_RE = re.compile(
+    r"O(?:rder)?\.?\s*([IVXL]+|\d{1,2}[A-Z]?)\s*[,.-]?\s*R(?:ule)?\.?\s*(\d{1,3}[A-Z]?)",
+    re.IGNORECASE,
+)
+_BASE_REF_SIMPLE_RE = re.compile(r"^(\d{1,4}[A-Z]?)", re.IGNORECASE)
+_CONST_AMEND_SIMPLE_RE = re.compile(r"^(\d{1,3})\s*(?:st|nd|rd|th)?\s+Amendment", re.IGNORECASE)
+
+
 def _build_known_provision_map(
     provisions: Iterable[Mapping[str, Any]],
     *,
     alias_map: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
+    """Construct canonical citation keys for known provisions in O(1) per row."""
+    aliases = _merged_alias_map(alias_map)
     known: dict[str, str] = {}
     for prov in provisions:
         doc_id = str(prov.get("doc_id") or "").strip()
@@ -172,23 +194,36 @@ def _build_known_provision_map(
         if not act or not ref:
             continue
 
-        probes = [f"{act} {ref}", f"{act} s.{ref}"]
-        if act.lower() == "constitution":
-            probes.extend([f"Article {ref}", f"Schedule {ref}"])
-        elif act.lower() == "cpc":
-            probes.append(f"CPC {ref}")
+        canon_act = _resolve_act_alias(act, aliases)
+        if canon_act == "Constitution":
+            sched_m = _CONST_SCHED_SIMPLE_RE.search(ref)
+            if sched_m:
+                sched_raw = sched_m.group(1) or sched_m.group(2)
+                known.setdefault(f"statute::Constitution::SCH{_roman_or_int(sched_raw)}", doc_id)
+                continue
+            amend_m = _CONST_AMEND_SIMPLE_RE.search(ref)
+            if amend_m:
+                known.setdefault(f"amendment::Constitution::{int(amend_m.group(1))}", doc_id)
+                continue
+            base_m = _BASE_REF_SIMPLE_RE.match(ref)
+            base = (base_m.group(1) if base_m else ref.split("(", 1)[0]).strip().upper()
+            if base:
+                known.setdefault(f"statute::Constitution::{base}", doc_id)
+            continue
 
-        for probe in probes:
-            for parsed in parse_citations(probe, alias_map=alias_map):
-                if parsed.kind in (
-                    "statute_section",
-                    "regulation_clause",
-                    "constitution_article",
-                    "constitution_schedule",
-                    "cpc_order_rule",
-                    "constitution_amendment",
-                ):
-                    known.setdefault(parsed.canonical_key, doc_id)
+        if canon_act == "CPC":
+            cpc_m = _CPC_ORD_RULE_SIMPLE_RE.search(ref)
+            if cpc_m:
+                order_num = _roman_or_int(cpc_m.group(1))
+                rule_num = cpc_m.group(2).upper()
+                known.setdefault(f"statute::CPC::O{order_num}-R{rule_num}", doc_id)
+                continue
+
+        base_m = _BASE_REF_SIMPLE_RE.match(ref)
+        base = (base_m.group(1) if base_m else ref.split("(", 1)[0]).strip().upper()
+        if base:
+            prefix = "regulation" if canon_act in _REGULATOR_ACTS else "statute"
+            known.setdefault(f"{prefix}::{canon_act}::{base}", doc_id)
     return known
 
 
@@ -324,11 +359,22 @@ def _first_non_empty(row: Mapping[str, Any], keys: tuple[str, ...]) -> str:
     return ""
 
 
+def _raise_csv_field_limit() -> None:
+    target = min(sys.maxsize, 10 * 1024 * 1024)
+    while target >= 131072:
+        try:
+            csv.field_size_limit(target)
+            return
+        except OverflowError:
+            target //= 2
+
+
 def _read_lecnet_directory(
     staged_path: Path,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     node_rows: list[dict[str, Any]] = []
     edge_rows: list[dict[str, Any]] = []
+    _raise_csv_field_limit()
 
     def _classify_rows(rows: Iterable[Mapping[str, Any]]) -> None:
         for raw in rows:
@@ -344,34 +390,45 @@ def _read_lecnet_directory(
         if not path.is_file():
             continue
         suffix = path.suffix.lower()
-        if suffix == ".csv":
-            with path.open("r", encoding="utf-8", newline="") as fh:
-                _classify_rows(csv.DictReader(fh))
-        elif suffix == ".json":
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(payload, list):
-                _classify_rows(x for x in payload if isinstance(x, dict))
-            elif isinstance(payload, dict):
-                if isinstance(payload.get("nodes"), list):
-                    node_rows.extend(dict(x) for x in payload["nodes"] if isinstance(x, dict))
-                for e_key in ("edges", "links"):
-                    if isinstance(payload.get(e_key), list):
-                        edge_rows.extend(dict(x) for x in payload[e_key] if isinstance(x, dict))
-                for list_key in ("records", "rows", "data", "items", "cases"):
-                    if isinstance(payload.get(list_key), list):
-                        _classify_rows(x for x in payload[list_key] if isinstance(x, dict))
-        elif suffix == ".jsonl":
-            items: list[dict[str, Any]] = []
-            for line in path.read_text(encoding="utf-8").splitlines():
-                stripped = line.strip()
-                if stripped:
-                    obj = json.loads(stripped)
-                    if isinstance(obj, dict):
-                        items.append(obj)
-            _classify_rows(items)
-        elif suffix == ".parquet":
-            table = pq.read_table(path)
-            _classify_rows(table.to_pylist())
+        try:
+            if suffix == ".csv":
+                with path.open("r", encoding="utf-8-sig", newline="") as fh:
+                    _classify_rows(csv.DictReader(fh))
+            elif suffix == ".json":
+                payload = json.loads(path.read_text(encoding="utf-8-sig"))
+                if isinstance(payload, list):
+                    _classify_rows(x for x in payload if isinstance(x, dict))
+                elif isinstance(payload, dict):
+                    if isinstance(payload.get("nodes"), list):
+                        node_rows.extend(dict(x) for x in payload["nodes"] if isinstance(x, dict))
+                    for e_key in ("edges", "links"):
+                        if isinstance(payload.get(e_key), list):
+                            edge_rows.extend(dict(x) for x in payload[e_key] if isinstance(x, dict))
+                    for list_key in ("records", "rows", "data", "items", "cases"):
+                        if isinstance(payload.get(list_key), list):
+                            _classify_rows(x for x in payload[list_key] if isinstance(x, dict))
+            elif suffix == ".jsonl":
+                with path.open("r", encoding="utf-8-sig") as fh:
+                    for lineno, line in enumerate(fh, start=1):
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            obj = json.loads(stripped)
+                        except json.JSONDecodeError as exc:
+                            log.warning("Skipping malformed JSONL line %s:%d: %s", path, lineno, exc)
+                            continue
+                        if isinstance(obj, dict):
+                            _classify_rows((obj,))
+            elif suffix == ".parquet":
+                if path.stat().st_size <= 0:
+                    log.warning("Skipping 0-byte parquet in LeCNet dir: %s", path)
+                    continue
+                pf = pq.ParquetFile(path)
+                for batch in pf.iter_batches(batch_size=5000):
+                    _classify_rows(batch.to_pylist())
+        except Exception as exc:
+            log.warning("Skipping corrupt/unreadable LeCNet file %s: %s", path, exc)
 
     return node_rows, edge_rows
 
@@ -543,34 +600,36 @@ def load_lecnet_edges(
 
 def _write_edges_parquet(edges: list[dict[str, Any]], out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    normalized_rows = [
-        {
-            "from_id": str(e["from_id"]),
-            "from_kind": str(e["from_kind"]),
-            "to_id": str(e["to_id"]),
-            "to_kind": str(e["to_kind"]),
-            "relation": str(e["relation"]),
-            "para_ref": str(e["para_ref"]) if e.get("para_ref") is not None else None,
-            "quoting_excerpt": (
-                str(e["quoting_excerpt"]) if e.get("quoting_excerpt") is not None else None
-            ),
-            "treatment": str(e.get("treatment") or "referred"),
-            "from_year": _safe_int(e.get("from_year")),
-            "from_bench_str": _safe_int(e.get("from_bench_str")),
-            "precedent_status": str(e.get("precedent_status") or "unverified_automated"),
-        }
-        for e in edges
-    ]
-    table = pa.Table.from_pylist(normalized_rows, schema=_CITATION_EDGE_SCHEMA)
-    con = duckdb.connect(":memory:")
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp")
+    batch_size = 10_000
     try:
-        con.register("edges_tbl", table)
-        escaped = str(out_path).replace("'", "''")
-        con.execute(
-            f"COPY (SELECT * FROM edges_tbl) TO '{escaped}' (FORMAT PARQUET, COMPRESSION ZSTD)"
-        )
+        with pq.ParquetWriter(tmp_path, _CITATION_EDGE_SCHEMA, compression="zstd") as writer:
+            if not edges:
+                writer.write_table(pa.Table.from_pylist([], schema=_CITATION_EDGE_SCHEMA))
+            else:
+                for start in range(0, len(edges), batch_size):
+                    chunk = [
+                        {
+                            "from_id": str(e["from_id"]),
+                            "from_kind": str(e["from_kind"]),
+                            "to_id": str(e["to_id"]),
+                            "to_kind": str(e["to_kind"]),
+                            "relation": str(e["relation"]),
+                            "para_ref": str(e["para_ref"]) if e.get("para_ref") is not None else None,
+                            "quoting_excerpt": (
+                                str(e["quoting_excerpt"]) if e.get("quoting_excerpt") is not None else None
+                            ),
+                            "treatment": str(e.get("treatment") or "referred"),
+                            "from_year": _safe_int(e.get("from_year")),
+                            "from_bench_str": _safe_int(e.get("from_bench_str")),
+                            "precedent_status": str(e.get("precedent_status") or "unverified_automated"),
+                        }
+                        for e in edges[start : start + batch_size]
+                    ]
+                    writer.write_table(pa.Table.from_pylist(chunk, schema=_CITATION_EDGE_SCHEMA))
+        tmp_path.replace(out_path)
     finally:
-        con.close()
+        tmp_path.unlink(missing_ok=True)
 
 
 def _synthetic_fixture_text(
@@ -644,6 +703,11 @@ def _load_sqlite_corpus_inputs(
         con.close()
 
 
+_VALID_KINDS = frozenset({"provision", "judgment"})
+_VALID_RELATIONS = frozenset({"cites", "interprets", "references", "invalidates", "distinguishes", "follows", "overrules"})
+_VALID_TREATMENTS = frozenset({"referred", "relied_on", "distinguished", "overruled"})
+
+
 def _merge_edges_into_sqlite(
     sqlite_path: Path,
     edges: list[dict[str, Any]],
@@ -660,70 +724,88 @@ def _merge_edges_into_sqlite(
             if str(e.get("from_id") or "").strip()
             and str(e.get("to_id") or "").strip()
             and str(e.get("from_id")).strip() != str(e.get("to_id")).strip()
+            and str(e.get("from_kind") or "") in _VALID_KINDS
+            and str(e.get("to_kind") or "") in _VALID_KINDS
+            and str(e.get("relation") or "") in _VALID_RELATIONS
         ]
 
+        batch_size = 5000
         if has_treatment:
-            con.executemany(
+            sql = (
                 "INSERT OR IGNORE INTO citation_edges "
                 "(from_id, from_kind, to_id, to_kind, relation, para_ref, quoting_excerpt, "
                 "treatment, from_year, from_bench_str, precedent_status) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                [
-                    (
-                        str(e["from_id"]).strip(),
-                        str(e["from_kind"]),
-                        str(e["to_id"]).strip(),
-                        str(e["to_kind"]),
-                        str(e["relation"]),
-                        e.get("para_ref"),
-                        e.get("quoting_excerpt"),
-                        str(e.get("treatment") or "referred"),
-                        e.get("from_year"),
-                        e.get("from_bench_str"),
-                        str(e.get("precedent_status") or "unverified_automated"),
-                    )
-                    for e in valid_edges
-                ],
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)"
             )
+            for i in range(0, len(valid_edges), batch_size):
+                con.executemany(
+                    sql,
+                    [
+                        (
+                            str(e["from_id"]).strip(),
+                            str(e["from_kind"]),
+                            str(e["to_id"]).strip(),
+                            str(e["to_kind"]),
+                            str(e["relation"]),
+                            e.get("para_ref"),
+                            e.get("quoting_excerpt"),
+                            (
+                                str(e.get("treatment"))
+                                if str(e.get("treatment") or "") in _VALID_TREATMENTS
+                                else "referred"
+                            ),
+                            _safe_int(e.get("from_year")),
+                            _safe_int(e.get("from_bench_str")),
+                            str(e.get("precedent_status") or "unverified_automated"),
+                        )
+                        for e in valid_edges[i : i + batch_size]
+                    ],
+                )
         else:
-            con.executemany(
+            sql = (
                 "INSERT OR IGNORE INTO citation_edges "
                 "(from_id, from_kind, to_id, to_kind, relation, para_ref, quoting_excerpt, "
                 "from_year, from_bench_str, precedent_status) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                [
-                    (
-                        str(e["from_id"]).strip(),
-                        str(e["from_kind"]),
-                        str(e["to_id"]).strip(),
-                        str(e["to_kind"]),
-                        str(e["relation"]),
-                        e.get("para_ref"),
-                        e.get("quoting_excerpt"),
-                        e.get("from_year"),
-                        e.get("from_bench_str"),
-                        str(e.get("precedent_status") or "unverified_automated"),
-                    )
-                    for e in valid_edges
-                ],
+                "VALUES (?,?,?,?,?,?,?,?,?,?)"
             )
+            for i in range(0, len(valid_edges), batch_size):
+                con.executemany(
+                    sql,
+                    [
+                        (
+                            str(e["from_id"]).strip(),
+                            str(e["from_kind"]),
+                            str(e["to_id"]).strip(),
+                            str(e["to_kind"]),
+                            str(e["relation"]),
+                            e.get("para_ref"),
+                            e.get("quoting_excerpt"),
+                            _safe_int(e.get("from_year")),
+                            _safe_int(e.get("from_bench_str")),
+                            str(e.get("precedent_status") or "unverified_automated"),
+                        )
+                        for e in valid_edges[i : i + batch_size]
+                    ],
+                )
 
         after_cnt = int(con.execute("SELECT count(*) FROM citation_edges").fetchone()[0])
         inserted_edges = after_cnt - before_cnt
 
-        counts = con.execute(
-            "SELECT to_id, count(*) FROM citation_edges "
-            "WHERE to_kind = 'judgment' AND from_kind = 'judgment' "
-            "GROUP BY to_id"
-        ).fetchall()
-        updated_cited_by = 0
-        for to_id, cnt in counts:
-            cur = con.execute(
-                "UPDATE judgments_meta SET cited_by_count = MAX(cited_by_count, ?) "
-                "WHERE case_id = ? AND cited_by_count < ?",
-                (int(cnt), str(to_id), int(cnt)),
-            )
-            updated_cited_by += cur.rowcount
+        cur = con.execute(
+            """
+            UPDATE judgments_meta
+            SET cited_by_count = MAX(cited_by_count, c.cnt)
+            FROM (
+                SELECT to_id, count(*) AS cnt
+                FROM citation_edges
+                WHERE to_kind = 'judgment' AND from_kind = 'judgment'
+                GROUP BY to_id
+            ) AS c
+            WHERE judgments_meta.case_id = c.to_id
+              AND judgments_meta.cited_by_count < c.cnt
+            """
+        )
+        updated_cited_by = max(0, int(cur.rowcount))
 
         con.commit()
         return inserted_edges, updated_cited_by
@@ -738,16 +820,19 @@ def extract_sc_s3_pdf_citations(
     max_workers: int = 8,
     limit: int | None = None,
     checkpoint_every: int = 200,
+    max_edges_per_doc: int = 100,
     pdf_loader: Callable[[str], bytes] | None = None,
     fixture: bool = False,
 ) -> dict[str, int]:
-    """Stream SC PDFs from S3, extract citation edges with treatment & checkpointing,
-    persist ``work_dir/citations/extracted_edges.parquet``, and merge into ``sqlite_path``.
+    """Stream SC PDFs from S3 to temp files, extract citation edges with bounded futures,
+    dead-letter failed IDs, persist ``work_dir/citations/extracted_edges.parquet``,
+    and merge into ``sqlite_path``.
     """
     db_path = Path(sqlite_path)
     citations_dir = Path(work_dir) / "citations"
     citations_dir.mkdir(parents=True, exist_ok=True)
     processed_path = citations_dir / "processed_ids.txt"
+    failed_path = citations_dir / "failed_ids.txt"
     jsonl_path = citations_dir / "extracted_edges.jsonl"
     parquet_path = citations_dir / "extracted_edges.parquet"
 
@@ -766,11 +851,19 @@ def extract_sc_s3_pdf_citations(
             for line in processed_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         }
+    failed_ids: set[str] = set()
+    if failed_path.is_file():
+        failed_ids = {
+            line.strip()
+            for line in failed_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
 
+    done_or_dead = processed_ids | failed_ids
     pending_with_idx: list[tuple[int, dict[str, Any]]] = [
         (idx, row)
         for idx, row in enumerate(sc_rows)
-        if str(row.get("case_id") or "").strip() not in processed_ids
+        if str(row.get("case_id") or "").strip() not in done_or_dead
     ]
     skipped_checkpoint = len(sc_rows) - len(pending_with_idx)
     if limit is not None:
@@ -779,9 +872,9 @@ def extract_sc_s3_pdf_citations(
     buckets = {
         str(r.get("pdf_s3_bucket") or _DEFAULT_SC_BUCKET).strip()
         for _, r in pending_with_idx
-        if str(r.get("pdf_s3_bucket") or _DEFAULT_SC_BUCKET).strip()
+        if str(r.get("pdf_s3_bucket") or _DEFAULT_SC_BUCKET).strip() in ALLOWED_PDF_BUCKETS
     }
-    allowed_domains = [f"{b}.s3.{_DEFAULT_S3_REGION}.amazonaws.com" for b in buckets] or [
+    allowed_domains = [f"{b}.s3.{_DEFAULT_S3_REGION}.amazonaws.com" for b in sorted(buckets)] or [
         f"{_DEFAULT_SC_BUCKET}.s3.{_DEFAULT_S3_REGION}.amazonaws.com"
     ]
     http_fetcher = (
@@ -794,6 +887,8 @@ def extract_sc_s3_pdf_citations(
         case_id = str(row["case_id"]).strip()
         s3_key = str(row.get("pdf_s3_key") or "").strip().lstrip("/")
         bucket = str(row.get("pdf_s3_bucket") or _DEFAULT_SC_BUCKET).strip()
+        if bucket not in ALLOWED_PDF_BUCKETS:
+            raise ValueError(f"Disallowed pdf_s3_bucket {bucket!r} for {case_id}")
 
         if pdf_loader is not None:
             effective_key = s3_key or (f"fixture/{case_id}.pdf" if fixture else "")
@@ -810,15 +905,24 @@ def extract_sc_s3_pdf_citations(
                 raise ValueError(f"Missing pdf_s3_key for {case_id}")
             assert http_fetcher is not None
             url = f"https://{bucket}.s3.{_DEFAULT_S3_REGION}.amazonaws.com/{s3_key}"
-            pdf_bytes = http_fetcher.fetch_bytes(url, max_bytes=MAX_PDF_BYTES)
-            with _PDFIUM_LOCK:
-                full_text = extract_pdf_bytes(pdf_bytes).full_text
+            with tempfile.TemporaryDirectory(
+                prefix="nyaya-cg-pdf-", dir=str(citations_dir)
+            ) as tmp_dir:
+                tmp_pdf = Path(tmp_dir) / "doc.pdf"
+                http_fetcher.download_to_file(url, tmp_pdf, max_bytes=MAX_PDF_BYTES)
+                with _PDFIUM_LOCK:
+                    full_text = extract_pdf_file(tmp_pdf).full_text
 
         from_year = _safe_int(row.get("year"))
         from_bench_str = _safe_int(row.get("bench_strength"))
         doc_edges: list[dict[str, Any]] = []
         doc_seen: set[tuple[str, str, str]] = set()
+        cap = max(0, int(max_edges_per_doc))
+        if cap == 0:
+            return case_id, doc_edges
         for para_ref, block_text in _split_numbered_blocks(full_text, None):
+            if len(doc_edges) >= cap:
+                break
             extracted = extract_citation_edges(
                 from_id=case_id,
                 from_kind="judgment",
@@ -836,16 +940,19 @@ def extract_sc_s3_pdf_citations(
                 if ekey not in doc_seen:
                     doc_seen.add(ekey)
                     doc_edges.append(edge)
+                    if len(doc_edges) >= cap:
+                        break
         return case_id, doc_edges
 
     flush_every = max(1, int(checkpoint_every))
     pending_ids: list[str] = []
+    pending_failed_ids: list[str] = []
     pending_edges: list[dict[str, Any]] = []
     processed_count = 0
     failed_count = 0
 
     def _flush_checkpoint() -> None:
-        if not pending_ids and not pending_edges:
+        if not pending_ids and not pending_failed_ids and not pending_edges:
             return
         if pending_edges:
             with jsonl_path.open("a", encoding="utf-8") as jfh:
@@ -859,49 +966,100 @@ def extract_sc_s3_pdf_citations(
                     pfh.write(cid + "\n")
                 pfh.flush()
             pending_ids.clear()
+        if pending_failed_ids:
+            with failed_path.open("a", encoding="utf-8") as ffh:
+                for cid in pending_failed_ids:
+                    ffh.write(cid + "\n")
+                ffh.flush()
+            pending_failed_ids.clear()
 
-    if pending_with_idx:
-        workers = max(1, int(max_workers))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                pool.submit(_process_one, idx, row): str(row["case_id"]).strip()
-                for idx, row in pending_with_idx
-            }
-            for fut in as_completed(futures):
-                cid = futures[fut]
-                try:
-                    done_id, doc_edges = fut.result()
-                except (PdfExtractionError, Exception) as exc:
-                    failed_count += 1
-                    log.warning("Failed SC PDF citation extraction for %s: %s", cid, exc)
-                    continue
-                processed_count += 1
-                pending_ids.append(done_id)
-                pending_edges.extend(doc_edges)
-                if len(pending_ids) >= flush_every:
-                    _flush_checkpoint()
-        _flush_checkpoint()
+    try:
+        if pending_with_idx:
+            workers = max(1, int(max_workers))
+            max_in_flight = max(1, workers * 2)
+            task_iter = iter(pending_with_idx)
+            in_flight: dict[Future[tuple[str, list[dict[str, Any]]]], str] = {}
 
-    # Deduplicate all accumulated edges from JSONL and persist Parquet + SQLite
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for _ in range(max_in_flight):
+                    item = next(task_iter, None)
+                    if item is None:
+                        break
+                    idx, row = item
+                    fut = pool.submit(_process_one, idx, row)
+                    in_flight[fut] = str(row["case_id"]).strip()
+
+                while in_flight:
+                    done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        cid = in_flight.pop(fut)
+                        try:
+                            done_id, doc_edges = fut.result()
+                        except (PdfExtractionError, Exception) as exc:
+                            failed_count += 1
+                            pending_failed_ids.append(cid)
+                            log.warning("Failed SC PDF citation extraction for %s: %s", cid, exc)
+                        else:
+                            processed_count += 1
+                            pending_ids.append(done_id)
+                            pending_edges.extend(doc_edges)
+
+                        if len(pending_ids) + len(pending_failed_ids) >= flush_every:
+                            _flush_checkpoint()
+
+                        nxt = next(task_iter, None)
+                        if nxt is not None:
+                            n_idx, n_row = nxt
+                            n_fut = pool.submit(_process_one, n_idx, n_row)
+                            in_flight[n_fut] = str(n_row["case_id"]).strip()
+            _flush_checkpoint()
+    finally:
+        if http_fetcher is not None and hasattr(http_fetcher, "close"):
+            http_fetcher.close()
+
+    # Deduplicate all accumulated edges from JSONL (tolerating malformed trailing line)
     deduped_edges: list[dict[str, Any]] = []
     global_seen: set[tuple[str, str, str]] = set()
     if jsonl_path.is_file():
-        with jsonl_path.open("r", encoding="utf-8") as jfh:
-            for line in jfh:
-                stripped = line.strip()
-                if not stripped:
-                    continue
+        valid_lines: list[str] = []
+        had_malformed_tail = False
+        raw_lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+        for idx_line, line in enumerate(raw_lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
                 edge = json.loads(stripped)
-                from_id = str(edge.get("from_id") or "").strip()
-                to_id = str(edge.get("to_id") or "").strip()
-                relation = str(edge.get("relation") or "").strip()
-                if not from_id or not to_id or from_id == to_id or not relation:
-                    continue
-                ekey = (from_id, to_id, relation)
-                if ekey in global_seen:
-                    continue
-                global_seen.add(ekey)
-                deduped_edges.append(edge)
+            except json.JSONDecodeError as exc:
+                log.warning(
+                    "Ignoring malformed JSONL line %s:%d during citation resume: %s",
+                    jsonl_path,
+                    idx_line + 1,
+                    exc,
+                )
+                if idx_line == len(raw_lines) - 1:
+                    had_malformed_tail = True
+                continue
+            if not isinstance(edge, dict):
+                continue
+            valid_lines.append(stripped)
+            from_id = str(edge.get("from_id") or "").strip()
+            to_id = str(edge.get("to_id") or "").strip()
+            relation = str(edge.get("relation") or "").strip()
+            if not from_id or not to_id or from_id == to_id or not relation:
+                continue
+            ekey = (from_id, to_id, relation)
+            if ekey in global_seen:
+                continue
+            global_seen.add(ekey)
+            deduped_edges.append(edge)
+        if had_malformed_tail:
+            tmp_j = jsonl_path.with_suffix(".jsonl.tmp")
+            tmp_j.write_text(
+                ("\n".join(valid_lines) + "\n") if valid_lines else "",
+                encoding="utf-8",
+            )
+            tmp_j.replace(jsonl_path)
 
     _write_edges_parquet(deduped_edges, parquet_path)
     inserted_edges, updated_cited_by = _merge_edges_into_sqlite(db_path, deduped_edges)
