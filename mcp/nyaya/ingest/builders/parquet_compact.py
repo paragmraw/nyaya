@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -731,6 +732,158 @@ def compact_hc_streaming(
     return partitions
 
 
+def _download_baseline_sc_parquet_bytes(
+    *,
+    s3_key: str,
+    public_url: str,
+) -> bytes | None:
+    """Download baseline SC metadata Parquet from Railway Bucket or public HTTP with retries."""
+    endpoint = (os.environ.get("NYAYA_BUCKET_ENDPOINT") or "").strip()
+    bucket_name = (os.environ.get("NYAYA_BUCKET_NAME") or "").strip()
+    access_key = (os.environ.get("NYAYA_BUCKET_ACCESS_KEY_ID") or "").strip()
+    secret_key = (os.environ.get("NYAYA_BUCKET_SECRET_ACCESS_KEY") or "").strip()
+    if endpoint and bucket_name and access_key and secret_key and s3_key:
+        try:
+            import boto3  # type: ignore[import-untyped]
+            from botocore.config import Config  # type: ignore[import-untyped]
+
+            ep = endpoint if "://" in endpoint else f"https://{endpoint}"
+            url_style = (os.environ.get("NYAYA_BUCKET_URL_STYLE") or "vhost").strip().lower()
+            addressing_style = "virtual" if url_style == "vhost" else "path"
+            s3 = boto3.client(
+                "s3",
+                endpoint_url=ep,
+                aws_access_key_id=access_key,
+                aws_secret_access_key=secret_key,
+                region_name=(os.environ.get("NYAYA_BUCKET_REGION") or "auto").strip() or "auto",
+                config=Config(
+                    connect_timeout=15,
+                    read_timeout=120,
+                    retries={"max_attempts": 5, "mode": "adaptive"},
+                    s3={"addressing_style": addressing_style},
+                ),
+            )
+            obj = s3.get_object(Bucket=bucket_name, Key=s3_key)
+            body = obj["Body"].read()
+            return bytes(body) if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
+        except Exception as exc:
+            log.warning("Baseline SC bucket fetch failed for key=%s: %s", s3_key, exc)
+
+    if public_url:
+        import httpx
+
+        for attempt in range(3):
+            try:
+                resp = httpx.get(public_url, follow_redirects=True, timeout=60.0)
+                resp.raise_for_status()
+                return bytes(resp.content)
+            except Exception as exc:
+                log.warning(
+                    "Baseline SC HTTP fetch attempt %d/3 failed for %s: %s",
+                    attempt + 1,
+                    public_url,
+                    exc,
+                )
+                if attempt < 2:
+                    time.sleep(2**attempt)
+    return None
+
+
+def _normalize_baseline_sc_row(raw: dict[str, Any], *, commercial_safe_only: bool) -> dict[str, Any] | None:
+    comm_safe = bool(raw.get("commercial_safe", True))
+    if commercial_safe_only and not comm_safe:
+        return None
+    case_id = str(raw.get("case_id") or "").strip()
+    if not case_id:
+        return None
+    return {
+        "case_id": case_id,
+        "court_code": str(raw.get("court_code") or "SCI"),
+        "court_name": str(raw.get("court_name") or "Supreme Court of India"),
+        "neutral_citation": str(raw.get("neutral_citation") or ""),
+        "air_citation": str(raw.get("air_citation") or ""),
+        "scc_citation": str(raw.get("scc_citation") or ""),
+        "title": str(raw.get("title") or ""),
+        "judge": str(raw.get("judge") or raw.get("author_judge") or raw.get("judge_coram") or ""),
+        "bench_strength": _safe_int(raw.get("bench_strength"), 1),
+        "decision_date": str(raw.get("decision_date") or ""),
+        "year": _safe_int(raw.get("year"), 2020),
+        "disposal_nature": str(raw.get("disposal_nature") or ""),
+        "case_type": str(raw.get("case_type") or ""),
+        "act": _first_act(raw.get("act"), raw.get("acts_cited") or ""),
+        "commercial_safe": comm_safe,
+    }
+
+
+def _load_baseline_sc_rows(
+    baseline_manifest: Path,
+    *,
+    commercial_safe_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Load baseline Supreme Court metadata rows from local files, bucket, or public URL."""
+    try:
+        data = json.loads(baseline_manifest.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log.warning("Failed to parse baseline manifest %s: %s", baseline_manifest, exc)
+        return []
+
+    sc_ds = (data.get("datasets") or {}).get("supreme_court") or {}
+    partitions = sc_ds.get("partitions") or []
+    rows_out: list[dict[str, Any]] = []
+
+    for part in partitions:
+        if not isinstance(part, dict):
+            continue
+        s3_key = str(part.get("s3_key") or "").strip().lstrip("/")
+        public_url = str(part.get("public_url") or "").strip()
+
+        local_candidates: list[Path] = []
+        if s3_key:
+            local_candidates.append(baseline_manifest.parent / s3_key)
+            rel_after_release = re.sub(r"^releases/[^/]+/", "", s3_key)
+            if rel_after_release != s3_key:
+                local_candidates.append(baseline_manifest.parent / rel_after_release)
+            local_candidates.append(baseline_manifest.parent / Path(s3_key).name)
+
+        local_file = next((cand for cand in local_candidates if cand.is_file()), None)
+        raw_rows: list[dict[str, Any]] = []
+        if local_file is not None:
+            try:
+                raw_rows = pq.ParquetFile(local_file).read().to_pylist()
+            except Exception as exc:
+                log.warning("Failed reading local baseline SC parquet %s: %s", local_file, exc)
+        else:
+            payload = _download_baseline_sc_parquet_bytes(
+                s3_key=s3_key,
+                public_url=public_url,
+            )
+            if payload:
+                with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as tf:
+                    tmp_pq = Path(tf.name)
+                    tf.write(payload)
+                try:
+                    raw_rows = pq.ParquetFile(tmp_pq).read().to_pylist()
+                except Exception as exc:
+                    log.warning("Failed reading downloaded baseline SC parquet (%s): %s", s3_key or public_url, exc)
+                finally:
+                    tmp_pq.unlink(missing_ok=True)
+            else:
+                log.warning(
+                    "Unable to fetch baseline SC partition s3_key=%s public_url=%s",
+                    s3_key,
+                    public_url,
+                )
+
+        for raw in raw_rows:
+            if not isinstance(raw, dict):
+                continue
+            norm = _normalize_baseline_sc_row(raw, commercial_safe_only=commercial_safe_only)
+            if norm is not None:
+                rows_out.append(norm)
+
+    return rows_out
+
+
 def build_compacted_parquets(
     out_dir: Path | str,
     *,
@@ -745,6 +898,7 @@ def build_compacted_parquets(
     datasets: set[str] | None = None,
     hc_year_from: int | None = None,
     hc_year_to: int | None = None,
+    baseline_manifest: Path | str | None = None,
 ) -> Path:
     """Compact raw records into the 5 canonical ZSTD Parquet layouts and emit `manifest.json`."""
     bundle = input_data or create_mini_ingest_input()
@@ -981,6 +1135,27 @@ def build_compacted_parquets(
                     "commercial_safe": comm_safe,
                 }
             )
+        if baseline_manifest is not None:
+            bm_path = Path(baseline_manifest)
+            if bm_path.is_file():
+                seen_sc_ids = {str(r["case_id"]) for r in sc_meta_rows}
+                baseline_sc = _load_baseline_sc_rows(
+                    bm_path,
+                    commercial_safe_only=commercial_safe_only,
+                )
+                merged_count = 0
+                for row in baseline_sc:
+                    cid = str(row.get("case_id") or "").strip()
+                    if cid and cid not in seen_sc_ids:
+                        seen_sc_ids.add(cid)
+                        sc_meta_rows.append(row)
+                        merged_count += 1
+                if merged_count:
+                    log.info(
+                        "Merged %d preserved baseline SC rows into supreme_court metadata (%d total rows)",
+                        merged_count,
+                        len(sc_meta_rows),
+                    )
         _add_partition(
             "supreme_court",
             "parquet/supreme_court/sc_metadata.parquet",

@@ -541,3 +541,58 @@ def test_compact_ddl_streaming_batched_mixed_parquet_and_csv(tmp_path: Path) -> 
         tbl = pf.read()
         assert tbl["commercial_safe"].to_pylist() == [False] * tbl.num_rows
 
+
+def test_build_compacted_parquets_merges_baseline_sc_rows(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    bundle = create_mini_ingest_input()
+    baseline_sc = [j for j in bundle.sc_judgments]
+    assert len(baseline_sc) >= 2
+
+    # Build a baseline directory with 2 SC rows (one overlapping, one static-only)
+    base_dir = tmp_path / "baseline"
+    static_row = dict(baseline_sc[1])
+    static_row["case_id"] = "overthelex:1999:1"
+    static_row["title"] = "Static OverTheLex Case"
+    static_bundle = replace(
+        bundle,
+        sc_judgments=[baseline_sc[0], static_row],
+        hc_web_rows=[],
+        hc_mobile_rows=[],
+        tribunal_rows=[],
+        regulator_order_rows=[],
+        ddl_district_rows=[],
+    )
+    base_manifest = build_compacted_parquets(
+        base_dir,
+        input_data=static_bundle,
+        datasets={"supreme_court"},
+    )
+
+    # Fresh daily bundle updates baseline_sc[0].title and omits static_row
+    updated_first = dict(baseline_sc[0])
+    updated_first["title"] = "Updated Daily Dattam Title"
+    daily_bundle = replace(
+        bundle,
+        sc_judgments=[updated_first],
+        hc_web_rows=[],
+        hc_mobile_rows=[],
+        tribunal_rows=[],
+        regulator_order_rows=[],
+        ddl_district_rows=[],
+    )
+    out_dir = tmp_path / "daily_out"
+    manifest_path = build_compacted_parquets(
+        out_dir,
+        input_data=daily_bundle,
+        datasets={"supreme_court"},
+        baseline_manifest=base_manifest,
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["datasets"]["supreme_court"]["row_count"] == 2
+
+    sc_tbl = pq.ParquetFile(out_dir / "parquet" / "supreme_court" / "sc_metadata.parquet").read()
+    by_id = {r["case_id"]: r["title"] for r in sc_tbl.to_pylist()}
+    assert by_id[str(baseline_sc[0]["case_id"])] == "Updated Daily Dattam Title"
+    assert by_id["overthelex:1999:1"] == "Static OverTheLex Case"
+

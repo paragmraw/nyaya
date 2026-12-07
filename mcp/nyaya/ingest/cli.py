@@ -172,6 +172,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p_pq.add_argument("--datasets", default=None, help="Optional comma-separated dataset subset.")
         p_pq.add_argument("--hc-year-from", type=int, default=None)
         p_pq.add_argument("--hc-year-to", type=int, default=None)
+        p_pq.add_argument("--baseline-manifest", type=Path, default=None)
         p_pq.add_argument("--commercial-safe-only", action="store_true")
         p_pq.add_argument("--fixture", action="store_true")
 
@@ -1046,6 +1047,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             datasets=_parse_csv_set(args.datasets),
             hc_year_from=args.hc_year_from,
             hc_year_to=args.hc_year_to,
+            baseline_manifest=args.baseline_manifest,
         )
         return 0
 
