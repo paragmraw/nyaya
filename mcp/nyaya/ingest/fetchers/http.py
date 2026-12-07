@@ -1,17 +1,26 @@
-"""Safe HTTP streamer enforcing domain allowlist, no cross-domain redirects, size cap & SHA-256."""
+"""Safe HTTP streamer enforcing domain allowlist, CDN/same-site redirects, circuit breaker, size cap & SHA-256."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import random
+import re
+import socket
+import ssl
+import threading
 import time
 from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 log = logging.getLogger("nyaya.ingest.http")
+
+DEFAULT_USER_AGENT = "NyayaMCP-Ingest/2.2 (+https://github.com/paragmraw/nyaya)"
 
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _RETRYABLE_EXCEPTIONS = (
@@ -20,6 +29,7 @@ _RETRYABLE_EXCEPTIONS = (
     httpx.ConnectError,
     httpx.ReadError,
 )
+_ARCHIVE_CDN_RE = re.compile(r"^(?:www\.|ia[a-z0-9-]*(?:\.[a-z0-9-]+)?\.)?archive\.org$")
 
 
 class SecurityError(RuntimeError):
@@ -28,6 +38,10 @@ class SecurityError(RuntimeError):
 
 class ChecksumMismatchError(SecurityError):
     """Raised when an upstream response fails SHA-256 verification."""
+
+
+class CircuitOpenError(httpx.TransportError):
+    """Raised when a host circuit breaker is open after consecutive upstream failures."""
 
 
 _BANNED_HOSTS = frozenset(
@@ -47,8 +61,66 @@ def _is_same_site_www_redirect(initial_host: str, next_host: str) -> bool:
     )
 
 
+def _is_trusted_cdn_host(group: str, host: str) -> bool:
+    if group == "hf":
+        return (
+            host == "huggingface.co"
+            or host.endswith(".huggingface.co")
+            or host.endswith(".hf.co")
+        )
+    if group == "dropbox":
+        return (
+            host in {"dropbox.com", "www.dropbox.com", "dl.dropboxusercontent.com"}
+            or host.endswith(".dl.dropboxusercontent.com")
+            or host.endswith(".dropboxusercontent.com")
+        )
+    if group == "archive":
+        return host == "archive.org" or bool(_ARCHIVE_CDN_RE.match(host))
+    return False
+
+
+def _is_trusted_cdn_redirect(initial_host: str, next_host: str) -> bool:
+    for group in ("hf", "dropbox", "archive"):
+        if _is_trusted_cdn_host(group, initial_host) and _is_trusted_cdn_host(group, next_host):
+            return True
+    return False
+
+
+def _is_permanent_error(exc: BaseException) -> bool:
+    """Return True when an exception wraps a permanent DNS or TLS certificate error."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (socket.gaierror, ssl.SSLCertVerificationError)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _parse_retry_after(resp: httpx.Response) -> float | None:
+    raw = (resp.headers.get("Retry-After") or "").strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        return max(0.0, min(secs, 120.0))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        secs = (dt - datetime.now(UTC)).total_seconds()
+        return max(0.0, min(secs, 120.0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 class SafeHttpFetcher:
-    """Domain-allowlisted HTTP client that refuses cross-domain redirects and verifies SHA-256."""
+    """Domain-allowlisted pooled HTTP client with circuit breaker, CDN redirects, and SHA-256 verification."""
+
+    is_thread_safe: bool = True
 
     def __init__(
         self,
@@ -57,28 +129,123 @@ class SafeHttpFetcher:
         max_bytes: int = 5 * 1024 * 1024 * 1024,
         max_redirects: int = 3,
         timeout_s: float = 30.0,
+        timeout: httpx.Timeout | None = None,
+        connect_timeout_s: float = 10.0,
+        write_timeout_s: float = 10.0,
+        pool_timeout_s: float = 10.0,
         max_retries: int = 4,
         retry_backoff_s: float = 1.0,
+        retry_jitter: float = 0.25,
+        circuit_breaker_threshold: int = 3,
+        max_connections: int = 32,
+        max_keepalive_connections: int = 16,
+        user_agent: str = DEFAULT_USER_AGENT,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.allowed_domains = {d.strip().lower() for d in allowed_domains if d.strip()}
         self.max_bytes = max_bytes
         self.max_redirects = max_redirects
-        self.timeout_s = timeout_s
+        self.timeout_s = float(timeout_s)
+        self.timeout = timeout or httpx.Timeout(
+            connect=min(float(connect_timeout_s), self.timeout_s),
+            read=self.timeout_s,
+            write=float(write_timeout_s),
+            pool=float(pool_timeout_s),
+        )
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self.retry_jitter = max(0.0, float(retry_jitter))
+        self.circuit_breaker_threshold = int(circuit_breaker_threshold)
+        self.user_agent = user_agent
+        self._limits = httpx.Limits(
+            max_connections=max(1, int(max_connections)),
+            max_keepalive_connections=max(0, int(max_keepalive_connections)),
+        )
         self._transport = transport
+        self._client_lock = threading.RLock()
+        self._client: httpx.Client | None = None
+        self._cb_lock = threading.Lock()
+        self._host_failures: dict[str, int] = {}
+        self._open_circuits: set[str] = set()
 
-    def _validate_url(self, url: str) -> str:
+    def _get_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(
+                    timeout=self.timeout,
+                    limits=self._limits,
+                    follow_redirects=False,
+                    headers={"User-Agent": self.user_agent},
+                    transport=self._transport,
+                )
+            return self._client
+
+    def close(self) -> None:
+        """Close the underlying pooled ``httpx.Client``."""
+        with self._client_lock:
+            if self._client is not None and not self._client.is_closed:
+                self._client.close()
+            self._client = None
+
+    def __enter__(self) -> SafeHttpFetcher:
+        self._get_client()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _check_circuit(self, host: str) -> None:
+        if self.circuit_breaker_threshold <= 0:
+            return
+        with self._cb_lock:
+            if host in self._open_circuits:
+                raise CircuitOpenError(
+                    f"Circuit breaker open for host {host!r} after "
+                    f"{self.circuit_breaker_threshold} consecutive failures"
+                )
+
+    def _record_host_success(self, host: str) -> None:
+        with self._cb_lock:
+            self._host_failures[host] = 0
+
+    def _record_host_failure(self, host: str) -> None:
+        if self.circuit_breaker_threshold <= 0:
+            return
+        with self._cb_lock:
+            count = self._host_failures.get(host, 0) + 1
+            self._host_failures[host] = count
+            if count >= self.circuit_breaker_threshold and host not in self._open_circuits:
+                self._open_circuits.add(host)
+                log.warning(
+                    "Tripping circuit breaker for host %s after %d consecutive failures",
+                    host,
+                    count,
+                )
+
+    def _validate_url(self, url: str, *, redirect_from_host: str | None = None) -> str:
         parsed = urlsplit(url)
         if parsed.scheme != "https":
             raise SecurityError(f"Disallowed non-HTTPS URL scheme in {url!r}")
         host = (parsed.hostname or "").lower()
-        if not host or host in _BANNED_HOSTS or host not in self.allowed_domains:
+        if not host or host in _BANNED_HOSTS:
             raise SecurityError(
                 f"Disallowed domain {host!r} in URL {url!r}; allowed={sorted(self.allowed_domains)}"
             )
-        return host
+        if host in self.allowed_domains:
+            if redirect_from_host is None:
+                return host
+            if _is_same_site_www_redirect(redirect_from_host, host) or _is_trusted_cdn_redirect(
+                redirect_from_host, host
+            ):
+                return host
+            raise SecurityError(
+                f"Cross-domain redirect blocked from {redirect_from_host!r} to {host!r}"
+            )
+        if redirect_from_host is not None and _is_trusted_cdn_redirect(redirect_from_host, host):
+            return host
+        raise SecurityError(
+            f"Disallowed domain {host!r} in URL {url!r}; allowed={sorted(self.allowed_domains)}"
+        )
 
     def _stream_once(
         self,
@@ -90,55 +257,52 @@ class SafeHttpFetcher:
         write_chunk: Callable[[bytes], object],
     ) -> str:
         current_url = url
-        with httpx.Client(
-            timeout=self.timeout_s,
-            follow_redirects=False,
-            transport=self._transport,
-        ) as client:
-            for _ in range(self.max_redirects + 1):
-                host = self._validate_url(current_url)
-                if not _is_same_site_www_redirect(initial_host, host):
-                    raise SecurityError(
-                        f"Cross-domain redirect blocked from {initial_host!r} to {host!r}"
-                    )
-                with client.stream("GET", current_url) as resp:
-                    if resp.status_code in (301, 302, 303, 307, 308):
-                        location = resp.headers.get("Location")
-                        if not location:
-                            raise SecurityError(
-                                f"Redirect response missing Location header for {current_url!r}"
-                            )
-                        next_url = urljoin(current_url, location)
-                        next_host = self._validate_url(next_url)
-                        if not _is_same_site_www_redirect(initial_host, next_host):
-                            raise SecurityError(
-                                f"Cross-domain redirect blocked from {initial_host!r} to {next_host!r}"
-                            )
-                        current_url = next_url
-                        continue
-                    resp.raise_for_status()
-                    hasher = hashlib.sha256()
-                    total_bytes = 0
-                    for chunk in resp.iter_bytes(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        total_bytes += len(chunk)
-                        if total_bytes > cap:
-                            raise SecurityError(
-                                f"Download from {current_url!r} exceeded size cap "
-                                f"({total_bytes} > {cap} bytes)"
-                            )
-                        hasher.update(chunk)
-                        write_chunk(chunk)
-                    actual_sha = hasher.hexdigest()
-                    if expected_sha256 and actual_sha.lower() != expected_sha256.strip().lower():
-                        raise ChecksumMismatchError(
-                            f"SHA-256 mismatch for {current_url!r}: "
-                            f"expected {expected_sha256}, got {actual_sha}"
+        client = self._get_client()
+        for _ in range(self.max_redirects + 1):
+            with client.stream("GET", current_url) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("Location")
+                    if not location:
+                        raise SecurityError(
+                            f"Redirect response missing Location header for {current_url!r}"
                         )
-                    return actual_sha
+                    next_url = urljoin(current_url, location)
+                    self._validate_url(next_url, redirect_from_host=initial_host)
+                    current_url = next_url
+                    continue
+                resp.raise_for_status()
+                hasher = hashlib.sha256()
+                total_bytes = 0
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > cap:
+                        raise SecurityError(
+                            f"Download from {current_url!r} exceeded size cap "
+                            f"({total_bytes} > {cap} bytes)"
+                        )
+                    hasher.update(chunk)
+                    write_chunk(chunk)
+                actual_sha = hasher.hexdigest()
+                if expected_sha256 and actual_sha.lower() != expected_sha256.strip().lower():
+                    raise ChecksumMismatchError(
+                        f"SHA-256 mismatch for {current_url!r}: "
+                        f"expected {expected_sha256}, got {actual_sha}"
+                    )
+                return actual_sha
 
         raise SecurityError(f"Exceeded max_redirects ({self.max_redirects}) for {url!r}")
+
+    def _compute_backoff(self, attempt: int, *, retry_after: float | None = None) -> float:
+        base = self.retry_backoff_s * (2**attempt)
+        if base > 0 and self.retry_jitter > 0:
+            delay = base * (1.0 + random.uniform(0.0, self.retry_jitter))
+        else:
+            delay = base
+        if retry_after is not None:
+            return max(delay, retry_after)
+        return delay
 
     def _stream_with_retry(
         self,
@@ -151,23 +315,30 @@ class SafeHttpFetcher:
     ) -> str:
         cap = self.max_bytes if max_bytes is None else max_bytes
         initial_host = self._validate_url(url)
+        self._check_circuit(initial_host)
 
         for attempt in range(self.max_retries + 1):
             reset_sink()
             try:
-                return self._stream_once(
+                digest = self._stream_once(
                     url,
                     initial_host,
                     cap=cap,
                     expected_sha256=expected_sha256,
                     write_chunk=write_chunk,
                 )
+                self._record_host_success(initial_host)
+                return digest
             except SecurityError:
                 raise
             except _RETRYABLE_EXCEPTIONS as exc:
-                if attempt >= self.max_retries:
+                if _is_permanent_error(exc):
+                    self._record_host_failure(initial_host)
                     raise
-                delay = self.retry_backoff_s * (2**attempt)
+                if attempt >= self.max_retries:
+                    self._record_host_failure(initial_host)
+                    raise
+                delay = self._compute_backoff(attempt)
                 log.warning(
                     "Transient HTTP error fetching %s (attempt %d/%d), retrying in %.2fs: %s",
                     url,
@@ -179,12 +350,18 @@ class SafeHttpFetcher:
                 if delay > 0:
                     time.sleep(delay)
             except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in _RETRYABLE_STATUS_CODES or attempt >= self.max_retries:
+                status = exc.response.status_code
+                is_retryable = status in _RETRYABLE_STATUS_CODES or 500 <= status < 600
+                if not is_retryable:
                     raise
-                delay = self.retry_backoff_s * (2**attempt)
+                if attempt >= self.max_retries:
+                    self._record_host_failure(initial_host)
+                    raise
+                retry_after = _parse_retry_after(exc.response) if status in (429, 503) else None
+                delay = self._compute_backoff(attempt, retry_after=retry_after)
                 log.warning(
                     "Transient HTTP %d fetching %s (attempt %d/%d), retrying in %.2fs",
-                    exc.response.status_code,
+                    status,
                     url,
                     attempt + 1,
                     self.max_retries + 1,
@@ -240,6 +417,4 @@ class SafeHttpFetcher:
         except Exception:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
-            if dest_path.exists():
-                dest_path.unlink(missing_ok=True)
             raise

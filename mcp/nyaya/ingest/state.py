@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -128,16 +129,21 @@ class IngestState:
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._con = sqlite3.connect(self.db_path)
+        self._lock = threading.RLock()
+        self._con = sqlite3.connect(self.db_path, check_same_thread=False)
         self._con.row_factory = sqlite3.Row
+        self._con.execute("PRAGMA journal_mode=WAL;")
+        self._con.execute("PRAGMA busy_timeout=30000;")
+        self._con.execute("PRAGMA synchronous=NORMAL;")
         self._con.executescript(STATE_SCHEMA_DDL)
         self._con.commit()
 
     def close(self) -> None:
-        try:
-            self._con.close()
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                self._con.close()
+            except Exception:
+                pass
 
     def plan_s3_delta(
         self,
@@ -145,6 +151,8 @@ class IngestState:
         listed_objects: Sequence[S3ObjectInfo] | str,
         *,
         index_json: Mapping[str, Any] | None = None,
+        local_exists_fn: Callable[[str], bool] | None = None,
+        raw_dir: Path | None = None,
     ) -> S3DeltaPlan:
         """Compare S3 objects across ALL years against recorded ETags and ``data.index.json``."""
         objects = (
@@ -152,11 +160,20 @@ class IngestState:
             if isinstance(listed_objects, str)
             else list(listed_objects)
         )
-        rows = self._con.execute(
-            "SELECT s3_key, etag FROM s3_etags WHERE bucket = ?",
-            (bucket,),
-        ).fetchall()
+        with self._lock:
+            rows = self._con.execute(
+                "SELECT s3_key, etag FROM s3_etags WHERE bucket = ?",
+                (bucket,),
+            ).fetchall()
         existing = {str(r["s3_key"]): str(r["etag"]) for r in rows}
+
+        def _is_local_present(key: str) -> bool:
+            if local_exists_fn is not None:
+                return bool(local_exists_fn(key))
+            if raw_dir is not None:
+                dest = raw_dir / key
+                return dest.is_file() and dest.stat().st_size > 0
+            return True
 
         plan = S3DeltaPlan(bucket=bucket)
         for obj in objects:
@@ -166,6 +183,8 @@ class IngestState:
                 plan.added.append(obj)
             elif prev_etag != cleaned_etag:
                 plan.modified.append(obj)
+            elif not _is_local_present(obj.key):
+                plan.added.append(obj)
             else:
                 plan.unchanged.append(obj)
 
@@ -208,13 +227,16 @@ class IngestState:
             )
             for o in objects
         ]
-        self._con.executemany(
-            "INSERT OR REPLACE INTO s3_etags "
-            "(bucket, s3_key, year, etag, size_bytes, last_mod, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            rows,
-        )
-        self._con.commit()
+        if not rows:
+            return
+        with self._lock:
+            self._con.executemany(
+                "INSERT OR REPLACE INTO s3_etags "
+                "(bucket, s3_key, year, etag, size_bytes, last_mod, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            self._con.commit()
 
     def has_artifact_changed(
         self,
@@ -225,11 +247,14 @@ class IngestState:
         release_tag: str = "",
         etag: str = "",
     ) -> bool:
-        row = self._con.execute(
-            "SELECT release_tag, sha256, etag FROM artifact_watermarks "
-            "WHERE source_id = ? AND artifact_key = ?",
-            (source_id, artifact_key),
-        ).fetchone()
+        if not (sha256.strip() or release_tag.strip() or etag.strip()):
+            return True
+        with self._lock:
+            row = self._con.execute(
+                "SELECT release_tag, sha256, etag FROM artifact_watermarks "
+                "WHERE source_id = ? AND artifact_key = ?",
+                (source_id, artifact_key),
+            ).fetchone()
         if row is None:
             return True
         if release_tag and str(row["release_tag"]) != release_tag:
@@ -249,36 +274,52 @@ class IngestState:
         release_tag: str = "",
         etag: str = "",
     ) -> None:
-        self._con.execute(
-            "INSERT OR REPLACE INTO artifact_watermarks "
-            "(source_id, artifact_key, release_tag, sha256, etag, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                source_id,
-                artifact_key,
-                release_tag,
-                sha256.strip().lower(),
-                _clean_etag(etag),
-                _utc_now_iso(),
-            ),
-        )
-        self._con.commit()
+        with self._lock:
+            self._con.execute(
+                "INSERT OR REPLACE INTO artifact_watermarks "
+                "(source_id, artifact_key, release_tag, sha256, etag, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    source_id,
+                    artifact_key,
+                    release_tag,
+                    sha256.strip().lower(),
+                    _clean_etag(etag),
+                    _utc_now_iso(),
+                ),
+            )
+            self._con.commit()
 
     def is_doc_unchanged(self, doc_id: str, text_sha256: str) -> bool:
-        row = self._con.execute(
-            "SELECT text_sha256 FROM indexed_docs WHERE doc_id = ?",
-            (doc_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._con.execute(
+                "SELECT text_sha256 FROM indexed_docs WHERE doc_id = ?",
+                (doc_id,),
+            ).fetchone()
         if row is None:
             return False
         return str(row["text_sha256"]).lower() == text_sha256.strip().lower()
 
     def mark_doc_indexed(self, doc_id: str, text_sha256: str) -> None:
-        self._con.execute(
-            "INSERT OR REPLACE INTO indexed_docs (doc_id, text_sha256, updated_at) VALUES (?, ?, ?)",
-            (doc_id, text_sha256.strip().lower(), _utc_now_iso()),
-        )
-        self._con.commit()
+        with self._lock:
+            self._con.execute(
+                "INSERT OR REPLACE INTO indexed_docs (doc_id, text_sha256, updated_at) VALUES (?, ?, ?)",
+                (doc_id, text_sha256.strip().lower(), _utc_now_iso()),
+            )
+            self._con.commit()
+
+    def mark_docs_indexed_batch(self, items: Iterable[tuple[str, str]]) -> int:
+        now = _utc_now_iso()
+        rows = [(doc_id, text_sha256.strip().lower(), now) for doc_id, text_sha256 in items]
+        if not rows:
+            return 0
+        with self._lock:
+            self._con.executemany(
+                "INSERT OR REPLACE INTO indexed_docs (doc_id, text_sha256, updated_at) VALUES (?, ?, ?)",
+                rows,
+            )
+            self._con.commit()
+        return len(rows)
 
 
 def dedupe_and_merge_hc_rows(

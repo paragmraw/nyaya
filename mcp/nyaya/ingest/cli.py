@@ -12,13 +12,17 @@ import os
 import re
 import shutil
 import sys
+import time
+import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+import duckdb
 import httpx
+import pyarrow as pa
 
 from ..retrieval.hybrid import (
     DEFAULT_FASTEMBED_MODEL,
@@ -26,6 +30,7 @@ from ..retrieval.hybrid import (
     FastEmbedEmbeddingProvider,
     HashedNgramEmbeddingProvider,
 )
+from ..storage.manifest import CorpusManifest
 from .builders.citation_graph import (
     _load_sqlite_corpus_inputs,
     _merge_edges_into_sqlite,
@@ -39,7 +44,7 @@ from .builders.sqlite_core import build_sqlite_core, create_mini_ingest_input
 from .extract.pdf import extract_pdf_file
 from .fetchers.cad_official import CadOfficialFetcher
 from .fetchers.cause_lists import CauseListPortalFetcher, publish_cause_lists_to_bucket
-from .fetchers.http import ChecksumMismatchError, SafeHttpFetcher, SecurityError
+from .fetchers.http import ChecksumMismatchError, CircuitOpenError, SafeHttpFetcher, SecurityError
 from .fetchers.official_statutes import OFFICIAL_SOURCE_IDS, OfficialStatutesFetcher
 from .fetchers.research_packs import RESEARCH_SOURCE_IDS, ResearchPacksFetcher
 from .fetchers.s3_dattam import DattamS3Fetcher
@@ -110,6 +115,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p_sync.add_argument("--commercial-safe-only", action="store_true")
         p_sync.add_argument("--fixture", "--fixture-mode", dest="fixture", action="store_true")
         p_sync.add_argument("--dry-run", action="store_true")
+        p_sync.add_argument("--summary-out", type=Path, default=None)
 
     # 2. extract
     p_ext = sub.add_parser("extract", help="Extract text and chunks from PDF files via pypdfium2.")
@@ -135,6 +141,9 @@ def _build_parser() -> argparse.ArgumentParser:
         p_lance.add_argument("--hot-hc-limit", type=int, default=200_000)
         p_lance.add_argument("--with-embeddings", action="store_true")
         p_lance.add_argument("--embedding-model", default=None)
+        p_lance.add_argument("--duckdb-memory-limit", default=None)
+        p_lance.add_argument("--duckdb-threads", type=int, default=2)
+        p_lance.add_argument("--lance-tables", default=None, help="Optional comma-separated LanceDB table subset.")
         p_lance.add_argument("--commercial-safe-only", action="store_true")
         p_lance.add_argument("--fixture", action="store_true")
 
@@ -159,6 +168,10 @@ def _build_parser() -> argparse.ArgumentParser:
         p_pq.add_argument("--work-dir", type=Path, default=Path("build/work"))
         p_pq.add_argument("--out", type=Path, default=Path("build"))
         p_pq.add_argument("--zstd-level", type=int, default=6)
+        p_pq.add_argument("--duckdb-memory-limit", default=None)
+        p_pq.add_argument("--datasets", default=None, help="Optional comma-separated dataset subset.")
+        p_pq.add_argument("--hc-year-from", type=int, default=None)
+        p_pq.add_argument("--hc-year-to", type=int, default=None)
         p_pq.add_argument("--commercial-safe-only", action="store_true")
         p_pq.add_argument("--fixture", action="store_true")
 
@@ -168,6 +181,11 @@ def _build_parser() -> argparse.ArgumentParser:
         p_gate.add_argument("--build-dir", "--data-dir", dest="build_dir", type=Path, default=Path("build"))
         p_gate.add_argument("--strict", action="store_true")
         p_gate.add_argument("--report", type=Path, default=None)
+        p_gate.add_argument("--delta-mode", action="store_true")
+        p_gate.add_argument("--baseline-manifest", type=Path, default=None)
+        p_gate.add_argument("--lance-tables", default=None)
+        p_gate.add_argument("--min-retention-ratio", type=float, default=0.90)
+        p_gate.add_argument("--allow-regression", action="store_true")
 
     # 7. publish
     p_pub = sub.add_parser("publish", help="Atomically publish gated artifacts to Railway Bucket & GitHub Releases.")
@@ -179,6 +197,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_pub.add_argument("--tag", default="v2026.11.22")
     p_pub.add_argument("--dry-run", action="store_true")
+    p_pub.add_argument("--merge-baseline", action="store_true")
+    p_pub.add_argument("--baseline-manifest", type=Path, default=None)
+    p_pub.add_argument("--delta-mode", action="store_true")
+    p_pub.add_argument("--keep-releases", type=int, default=3)
+
+    # 7b. fetch-baseline
+    p_base = sub.add_parser(
+        "fetch-baseline",
+        help="Fetch current/manifest.json from Railway Bucket for Approach A baseline-merged delta builds.",
+    )
+    p_base.add_argument("--out", type=Path, required=True)
 
     # 8. all
     p_all = sub.add_parser("all", help="Run fetch -> build-sqlite -> build-lance -> build-parquet -> gate -> publish.")
@@ -245,9 +274,26 @@ def _run_auxiliary_sync(
     sync_fn: Callable[[], object],
     *,
     bulk_sync: bool,
+    summary_records: dict[str, dict[str, Any]] | None = None,
 ) -> None:
+    started = time.monotonic()
     try:
-        sync_fn()
+        res = sync_fn()
+        elapsed = round(time.monotonic() - started, 3)
+        item_errors = list(getattr(res, "errors", []) or [])
+        if item_errors:
+            log.warning(
+                "Auxiliary source %s completed with %d item error(s): %s",
+                source_id,
+                len(item_errors),
+                item_errors[:3],
+            )
+        if summary_records is not None:
+            summary_records[source_id] = {
+                "status": "degraded" if item_errors else "succeeded",
+                "duration_s": elapsed,
+                "errors": item_errors[:10],
+            }
     except ChecksumMismatchError as exc:
         if not bulk_sync:
             raise
@@ -256,6 +302,12 @@ def _run_auxiliary_sync(
             source_id,
             exc,
         )
+        if summary_records is not None:
+            summary_records[source_id] = {
+                "status": "skipped",
+                "duration_s": round(time.monotonic() - started, 3),
+                "error": str(exc),
+            }
     except SecurityError as exc:
         exc_lower = str(exc).lower()
         if not bulk_sync or any(banned in exc_lower for banned in _BANNED_URI_SUBSTRINGS):
@@ -265,7 +317,23 @@ def _run_auxiliary_sync(
             source_id,
             exc,
         )
-    except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
+        if summary_records is not None:
+            summary_records[source_id] = {
+                "status": "skipped",
+                "duration_s": round(time.monotonic() - started, 3),
+                "error": str(exc),
+            }
+    except (
+        httpx.HTTPError,
+        CircuitOpenError,
+        RuntimeError,
+        ValueError,
+        OSError,
+        zipfile.BadZipFile,
+        duckdb.Error,
+        pa.ArrowInvalid,
+        ET.ParseError,
+    ) as exc:
         if not bulk_sync:
             raise
         log.warning(
@@ -273,6 +341,12 @@ def _run_auxiliary_sync(
             source_id,
             exc,
         )
+        if summary_records is not None:
+            summary_records[source_id] = {
+                "status": "skipped",
+                "duration_s": round(time.monotonic() - started, 3),
+                "error": str(exc),
+            }
 
 
 def _sync_auxiliary_source(
@@ -283,6 +357,7 @@ def _sync_auxiliary_source(
     dry_run: bool,
     fixture: bool,
     bulk_sync: bool,
+    summary_records: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     _run_auxiliary_sync(
         source_id,
@@ -293,6 +368,7 @@ def _sync_auxiliary_source(
             fixture=fixture,
         ),
         bulk_sync=bulk_sync,
+        summary_records=summary_records,
     )
 
 
@@ -342,13 +418,16 @@ def _sync_lecnet_citations(
                 fname = Path(str(f_obj.get("key") or f_obj.get("filename") or "")).name
                 raw_links = f_obj.get("links")
                 links: dict[str, Any] = raw_links if isinstance(raw_links, dict) else {}
-                dl_url = str(links.get("self") or links.get("download") or "").strip()
+                dl_url = str(
+                    links.get("content") or links.get("download") or links.get("self") or ""
+                ).strip()
                 if not fname or not dl_url:
                     continue
                 dest = raw_dir / fname
                 http_fetcher.download_to_file(dl_url, dest)
                 if dest.suffix.lower() == ".zip" and zipfile.is_zipfile(dest):
                     ResearchPacksFetcher._safe_extract_zip(dest, raw_dir)
+                    dest.unlink(missing_ok=True)
             return
 
     fname = Path(urlsplit(uri).path).name or "lecnet_citations.json"
@@ -356,6 +435,7 @@ def _sync_lecnet_citations(
     http_fetcher.download_to_file(uri, dest)
     if dest.suffix.lower() == ".zip" and zipfile.is_zipfile(dest):
         ResearchPacksFetcher._safe_extract_zip(dest, raw_dir)
+        dest.unlink(missing_ok=True)
 
 
 def _cmd_sync(
@@ -371,10 +451,14 @@ def _cmd_sync(
     fixture: bool = False,
     dry_run: bool = False,
     http_fetcher: SafeHttpFetcher | None = None,
+    summary_out: Path | None = None,
 ) -> int:
     lock = load_and_validate_lockfile(lockfile)
     work_dir.mkdir(parents=True, exist_ok=True)
     state = IngestState(work_dir / "ingest_state.sqlite")
+    resolved_http = http_fetcher or SafeHttpFetcher(allowed_domains=lock.allowed_domains)
+    summary_sources: dict[str, dict[str, Any]] = {}
+    sync_started = time.monotonic()
     try:
         tier_filter = None if tier == "all" else tier
         bulk_sync = sources.strip() == "all"
@@ -383,12 +467,21 @@ def _cmd_sync(
             tier=tier_filter,  # type: ignore[arg-type]
             source_ids=src_filter,
             commercial_safe_only=commercial_safe_only,
+            include_disabled=fixture,
         )
         selected_ids = {s.id for s in selected}
         if commercial_safe_only:
             selected_ids -= {"ddl_81m", "ildc"}
+        log.info(
+            "Starting sync: tier=%s bulk=%s fixture=%s dry_run=%s selected=%s",
+            tier,
+            bulk_sync,
+            fixture,
+            dry_run,
+            sorted(selected_ids),
+        )
 
-        resolved_http = http_fetcher or SafeHttpFetcher(allowed_domains=lock.allowed_domains)
+        ingest_workers = max(1, int(os.environ.get("NYAYA_INGEST_WORKERS", "8")))
         s3_fetcher = DattamS3Fetcher(state=state, http_fetcher=http_fetcher)
         vq_fetcher = VaquillFetcher(state=state, http_fetcher=http_fetcher)
         official_fetcher = OfficialStatutesFetcher(
@@ -418,35 +511,57 @@ def _cmd_sync(
                     "vaquill_tribunals": "tribunal",
                 }
                 cats = [cat_map[sid] for sid in sorted(vaquill_selected) if sid in cat_map]
+            t0 = time.monotonic()
             if fixture:
-                vq_fetcher.sync_packs(
+                vq_res = vq_fetcher.sync_packs(
                     work_dir,
                     categories=cats,
                     dry_run=dry_run,
                     fixture_sha256sums={"in_central_legislation.parquet": "a" * 64},
+                    max_workers=min(6, ingest_workers),
                 )
             else:
-                vq_fetcher.sync_packs(work_dir, categories=cats, dry_run=dry_run)
+                vq_res = vq_fetcher.sync_packs(
+                    work_dir,
+                    categories=cats,
+                    dry_run=dry_run,
+                    max_workers=min(6, ingest_workers),
+                )
+            summary_sources["vaquill"] = {
+                "status": "succeeded",
+                "duration_s": round(time.monotonic() - t0, 3),
+                "downloaded": len(vq_res.downloaded_files),
+                "skipped_unchanged": len(vq_res.skipped_unchanged),
+            }
 
         if "dattam_sc_judgments" in selected_ids:
+            t0 = time.monotonic()
             if fixture:
-                s3_fetcher.sync_bucket(
+                sc_res = s3_fetcher.sync_bucket(
                     "indian-supreme-court-judgments",
                     work_dir,
                     dry_run=dry_run,
                     fixture_xml=_SAMPLE_FIXTURE_S3_XML,
                 )
             else:
-                s3_fetcher.sync_bucket(
+                sc_res = s3_fetcher.sync_bucket(
                     "indian-supreme-court-judgments",
                     work_dir,
                     prefixes=["metadata/parquet/"],
                     dry_run=dry_run,
+                    max_workers=ingest_workers,
                 )
+            summary_sources["dattam_sc_judgments"] = {
+                "status": "succeeded",
+                "duration_s": round(time.monotonic() - t0, 3),
+                "downloaded": len(sc_res.downloaded_keys),
+                "skipped_unchanged": len(sc_res.delta.unchanged),
+            }
 
         if "dattam_hc_judgments" in selected_ids:
+            t0 = time.monotonic()
             if fixture:
-                s3_fetcher.sync_bucket(
+                hc_res = s3_fetcher.sync_bucket(
                     "indian-high-court-judgments",
                     work_dir,
                     year_from=hc_year_from,
@@ -455,14 +570,21 @@ def _cmd_sync(
                     fixture_xml=_SAMPLE_FIXTURE_HC_S3_XML,
                 )
             else:
-                s3_fetcher.sync_bucket(
+                hc_res = s3_fetcher.sync_bucket(
                     "indian-high-court-judgments",
                     work_dir,
                     prefixes=["metadata/parquet/", "metadata/parquet_case_details/"],
                     year_from=hc_year_from,
                     year_to=hc_year_to,
                     dry_run=dry_run,
+                    max_workers=ingest_workers,
                 )
+            summary_sources["dattam_hc_judgments"] = {
+                "status": "succeeded",
+                "duration_s": round(time.monotonic() - t0, 3),
+                "downloaded": len(hc_res.downloaded_keys),
+                "skipped_unchanged": len(hc_res.delta.unchanged),
+            }
 
         for sid in OFFICIAL_SOURCE_IDS:
             if sid == "cad_debates":
@@ -475,6 +597,7 @@ def _cmd_sync(
                     dry_run=dry_run,
                     fixture=fixture,
                     bulk_sync=bulk_sync,
+                    summary_records=summary_sources,
                 )
 
         if "cad_debates" in selected_ids:
@@ -491,6 +614,7 @@ def _cmd_sync(
                     dry_run=dry_run,
                 ),
                 bulk_sync=bulk_sync,
+                summary_records=summary_sources,
             )
 
         for sid in RESEARCH_SOURCE_IDS:
@@ -504,6 +628,7 @@ def _cmd_sync(
                     dry_run=dry_run,
                     fixture=fixture,
                     bulk_sync=bulk_sync,
+                    summary_records=summary_sources,
                 )
 
         backfill_fetcher = TribunalBackfillFetcher(
@@ -519,6 +644,7 @@ def _cmd_sync(
                     fixture=fixture,
                 ),
                 bulk_sync=bulk_sync,
+                summary_records=summary_sources,
             )
 
         if "overthelex_decisions" in selected_ids:
@@ -530,6 +656,7 @@ def _cmd_sync(
                     fixture=fixture,
                 ),
                 bulk_sync=bulk_sync,
+                summary_records=summary_sources,
             )
 
         if "ildc" in selected_ids and not commercial_safe_only:
@@ -541,6 +668,7 @@ def _cmd_sync(
                     fixture=fixture,
                 ),
                 bulk_sync=bulk_sync,
+                summary_records=summary_sources,
             )
 
         if "opennyai_legal_nlp" in selected_ids:
@@ -552,6 +680,7 @@ def _cmd_sync(
                     fixture=fixture,
                 ),
                 bulk_sync=bulk_sync,
+                summary_records=summary_sources,
             )
 
         if "ddl_81m" in selected_ids:
@@ -563,6 +692,7 @@ def _cmd_sync(
                     fixture=fixture,
                 ),
                 bulk_sync=bulk_sync,
+                summary_records=summary_sources,
             )
 
         if "india_public_courts" in selected_ids:
@@ -574,6 +704,7 @@ def _cmd_sync(
                     fixture=fixture,
                 ),
                 bulk_sync=bulk_sync,
+                summary_records=summary_sources,
             )
 
         if "lecnet_citations" in selected_ids:
@@ -588,8 +719,30 @@ def _cmd_sync(
                     fixture=fixture,
                 ),
                 bulk_sync=bulk_sync,
+                summary_records=summary_sources,
             )
+
+        if summary_out is not None:
+            summary_payload = {
+                "tier": tier,
+                "bulk_sync": bulk_sync,
+                "fixture": fixture,
+                "dry_run": dry_run,
+                "duration_s": round(time.monotonic() - sync_started, 3),
+                "sources": summary_sources,
+            }
+            summary_out.parent.mkdir(parents=True, exist_ok=True)
+            tmp_summary = summary_out.with_name(f"{summary_out.name}.tmp")
+            tmp_summary.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+            tmp_summary.replace(summary_out)
+        log.info(
+            "Sync finished in %.2fs (%d source entries recorded)",
+            time.monotonic() - sync_started,
+            len(summary_sources),
+        )
     finally:
+        if http_fetcher is None:
+            resolved_http.close()
         state.close()
     return 0
 
@@ -612,6 +765,7 @@ def _resolve_publish_clients(
         access_key = os.environ.get("NYAYA_BUCKET_ACCESS_KEY_ID", "").strip()
         secret_key = os.environ.get("NYAYA_BUCKET_SECRET_ACCESS_KEY", "").strip()
         region = (os.environ.get("NYAYA_BUCKET_REGION") or "auto").strip() or "auto"
+        url_style = (os.environ.get("NYAYA_BUCKET_URL_STYLE") or "vhost").strip() or "vhost"
         if endpoint and bucket_name and access_key and secret_key:
             bucket_client = Boto3BucketUploadClient(
                 endpoint_url=endpoint,
@@ -619,6 +773,7 @@ def _resolve_publish_clients(
                 access_key_id=access_key,
                 secret_access_key=secret_key,
                 region_name=region,
+                url_style=url_style,
             )
         elif target == "railway-bucket":
             raise RuntimeError(
@@ -632,10 +787,28 @@ def _resolve_publish_clients(
         if has_gh or target == "gh-release":
             public_client = GitHubReleaseUploadClient(tag=tag)
 
+    if target == "all" and bucket_client is None and public_client is None:
+        raise RuntimeError(
+            "No publish upload clients configured for target='all' "
+            "(missing NYAYA_BUCKET_* and gh/GITHUB_TOKEN)."
+        )
+
     return bucket_client, public_client
 
 
+def _parse_csv_set(raw: str | None) -> set[str] | None:
+    if not raw:
+        return None
+    items = {part.strip() for part in str(raw).split(",") if part.strip()}
+    return items or None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     cmd = str(args.command)
@@ -652,6 +825,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             commercial_safe_only=bool(args.commercial_safe_only),
             fixture=bool(args.fixture),
             dry_run=bool(args.dry_run),
+            summary_out=args.summary_out,
         )
 
     if cmd == "extract":
@@ -710,12 +884,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             compute_embeddings=with_embeddings,
             vector_dtype="float16",
             hc_staged_dir=hc_staged_dir,
+            duckdb_memory_limit=args.duckdb_memory_limit,
+            duckdb_threads=int(args.duckdb_threads),
+            tables=_parse_csv_set(args.lance_tables),
+            tmp_root=Path(args.work_dir),
         )
         return 0
 
     if cmd == "build-embeddings":
         import lancedb
-        import pyarrow as pa
 
         fe = FastEmbedEmbeddingProvider(
             model_name=str(args.embedding_model or DEFAULT_FASTEMBED_MODEL),
@@ -746,10 +923,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if tbl_name not in existing_tables:
                     continue
                 tbl = db.open_table(tbl_name)
-                rows = tbl.to_arrow().to_pylist()
+                total_rows = int(tbl.count_rows()) if hasattr(tbl, "count_rows") else None
                 base_fields = [f for f in tbl.schema if f.name != "vector"]
                 vec_schema = pa.schema([*base_fields, pa.field("vector", pa.list_(arrow_dtype, embedder.dim))])
-                if not rows:
+                if total_rows == 0:
                     db.create_table(
                         tbl_name,
                         data=pa.Table.from_pylist([], schema=vec_schema),
@@ -757,24 +934,55 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     summary_counts[tbl_name] = 0
                     continue
+                staging_name = f"{tbl_name}__emb_staging"
+                staging_path = out_dir / f"{staging_name}.lance"
+                shutil.rmtree(staging_path, ignore_errors=True)
                 new_tbl = None
-                for start in range(0, len(rows), batch_sz):
-                    chunk = rows[start : start + batch_sz]
-                    texts = [
-                        (f"{str(r.get('title') or '').strip()}\n{str(r.get('text') or '').strip()}").strip()
-                        for r in chunk
-                    ]
-                    vecs = embedder.embed(texts)
-                    for rec, vec in zip(chunk, vecs, strict=True):
-                        rec["vector"] = [float(x) for x in vec]
-                    pa_chunk = pa.Table.from_pylist(chunk, schema=vec_schema)
+                written = 0
+                try:
+                    for rec_batch in tbl.search().limit(None).to_batches(batch_sz):
+                        chunk = rec_batch.to_pylist()
+                        if not chunk:
+                            continue
+                        texts = [
+                            (f"{str(r.get('title') or '').strip()}\n{str(r.get('text') or '').strip()}").strip()
+                            for r in chunk
+                        ]
+                        vecs = embedder.embed(texts)
+                        for rec, vec in zip(chunk, vecs, strict=True):
+                            rec["vector"] = [float(x) for x in vec]
+                        pa_chunk = pa.Table.from_pylist(chunk, schema=vec_schema)
+                        if new_tbl is None:
+                            new_tbl = db.create_table(staging_name, data=pa_chunk, mode="overwrite")
+                        else:
+                            new_tbl.add(pa_chunk)
+                        written += len(chunk)
                     if new_tbl is None:
-                        new_tbl = db.create_table(tbl_name, data=pa_chunk, mode="overwrite")
+                        db.create_table(
+                            staging_name,
+                            data=pa.Table.from_pylist([], schema=vec_schema),
+                            mode="overwrite",
+                        )
                     else:
-                        new_tbl.add(pa_chunk)
-                if new_tbl is not None:
-                    new_tbl.create_fts_index("text", replace=True, with_position=True)
-                summary_counts[tbl_name] = len(rows)
+                        new_tbl.create_fts_index("text", replace=True, with_position=True)
+                    del new_tbl
+                    del tbl
+                    final_path = out_dir / f"{tbl_name}.lance"
+                    backup_path = out_dir / f"{tbl_name}__emb_backup.lance"
+                    shutil.rmtree(backup_path, ignore_errors=True)
+                    if final_path.exists():
+                        final_path.replace(backup_path)
+                    try:
+                        staging_path.replace(final_path)
+                    except Exception:
+                        if backup_path.exists() and not final_path.exists():
+                            backup_path.replace(final_path)
+                        raise
+                    shutil.rmtree(backup_path, ignore_errors=True)
+                except Exception:
+                    shutil.rmtree(staging_path, ignore_errors=True)
+                    raise
+                summary_counts[tbl_name] = written
             print(json.dumps(summary_counts, indent=2))
             return 0
 
@@ -832,6 +1040,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             commercial_safe_only=bool(args.commercial_safe_only),
             ddl_staged_dir=ddl_staged_dir,
             hc_staged_dir=hc_staged_dir,
+            memory_limit=args.duckdb_memory_limit,
+            zstd_level=int(args.zstd_level),
+            tmp_root=Path(args.work_dir),
+            datasets=_parse_csv_set(args.datasets),
+            hc_year_from=args.hc_year_from,
+            hc_year_to=args.hc_year_to,
         )
         return 0
 
@@ -918,6 +1132,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.build_dir,
             strict_landmarks=bool(args.strict),
             write_gate_pass=True,
+            baseline_manifest=args.baseline_manifest,
+            delta_mode=bool(args.delta_mode),
+            expected_lance_tables=_parse_csv_set(args.lance_tables),
+            min_retention_ratio=float(args.min_retention_ratio),
+            allow_regression=bool(args.allow_regression),
         )
         if args.report is not None:
             Path(args.report).parent.mkdir(parents=True, exist_ok=True)
@@ -926,6 +1145,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             for err in report.all_errors:
                 print(err, file=sys.stderr)
             return 1
+        return 0
+
+    if cmd == "fetch-baseline":
+        endpoint = os.environ.get("NYAYA_BUCKET_ENDPOINT", "").strip()
+        bucket_name = os.environ.get("NYAYA_BUCKET_NAME", "").strip()
+        access_key = os.environ.get("NYAYA_BUCKET_ACCESS_KEY_ID", "").strip()
+        secret_key = os.environ.get("NYAYA_BUCKET_SECRET_ACCESS_KEY", "").strip()
+        region = (os.environ.get("NYAYA_BUCKET_REGION") or "auto").strip() or "auto"
+        url_style = (os.environ.get("NYAYA_BUCKET_URL_STYLE") or "vhost").strip() or "vhost"
+        if not (endpoint and bucket_name and access_key and secret_key):
+            log.warning("Bucket credentials incomplete; skipping baseline manifest fetch.")
+            return 0
+        baseline_client = Boto3BucketUploadClient(
+            endpoint_url=endpoint,
+            bucket_name=bucket_name,
+            access_key_id=access_key,
+            secret_access_key=secret_key,
+            region_name=region,
+            url_style=url_style,
+        )
+        raw = baseline_client.download_bytes("current/manifest.json")
+        if raw is None:
+            log.info("No current/manifest.json found in bucket %s.", bucket_name)
+            return 0
+        manifest = CorpusManifest.model_validate(json.loads(raw.decode("utf-8")))
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_name(f"{out_path.name}.tmp")
+        tmp_path.write_text(json.dumps(manifest.model_dump(), indent=2), encoding="utf-8")
+        tmp_path.replace(out_path)
+        log.info(
+            "Fetched baseline manifest from s3://%s/current/manifest.json (tag=%s, datasets=%d)",
+            bucket_name,
+            manifest.release_tag,
+            len(manifest.datasets),
+        )
         return 0
 
     if cmd == "publish":
@@ -941,6 +1196,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             bucket_client=bucket_client,
             public_client=public_client,
             dry_run=bool(args.dry_run),
+            baseline_manifest=args.baseline_manifest,
+            merge_baseline=bool(args.merge_baseline),
+            delta_mode=bool(args.delta_mode),
+            keep_releases=int(args.keep_releases),
         )
         return 0
 
@@ -986,6 +1245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             input_data=bundle,
             commercial_safe_only=bool(args.commercial_safe_only),
             hc_staged_dir=hc_staged_dir,
+            tmp_root=Path(args.work_dir),
         )
         build_compacted_parquets(
             build_dir,
@@ -993,8 +1253,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             commercial_safe_only=bool(args.commercial_safe_only),
             ddl_staged_dir=ddl_staged_dir,
             hc_staged_dir=hc_staged_dir,
+            tmp_root=Path(args.work_dir),
         )
-        report = run_quality_gate(build_dir, write_gate_pass=True)
+        report = run_quality_gate(
+            build_dir,
+            strict_landmarks=not bool(args.fixture),
+            write_gate_pass=True,
+        )
         if not report.passed:
             for err in report.all_errors:
                 print(err, file=sys.stderr)

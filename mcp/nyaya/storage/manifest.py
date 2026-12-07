@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
+import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from pydantic import BaseModel, Field
@@ -13,6 +16,23 @@ from pydantic import BaseModel, Field
 from ..citations import canonicalize_court, normalize_jurisdiction
 from ..exceptions import CommercialLicenseBlocked, StorageUnavailable
 from ..models import TermsStatus
+
+_TRUSTED_REDIRECT_SUFFIXES: tuple[str, ...] = (
+    "github.com",
+    "githubusercontent.com",
+    "huggingface.co",
+    "hf.co",
+    "storageapi.dev",
+    "r2.cloudflarestorage.com",
+    "amazonaws.com",
+    "cloudfront.net",
+    "fastly.net",
+    "jsdelivr.net",
+)
+_BLOCKED_REDIRECT_HOSTS: frozenset[str] = frozenset(
+    {"localhost", "metadata.google.internal", "169.254.169.254"}
+)
+_RELEASE_PREFIX_RE = re.compile(r"^releases/[^/]+/")
 
 
 class PartitionEntry(BaseModel):
@@ -41,18 +61,68 @@ class DatasetManifest(BaseModel):
 class CorpusManifest(BaseModel):
     schema_version: str = "2.0"
     generated_at: str = ""
+    release_tag: str | None = None
+    lancedb_prefix: str | None = None
+    lancedb_tables: dict[str, str] = Field(default_factory=dict)
+    core_sqlite: dict[str, Any] | None = None
     datasets: dict[str, DatasetManifest] = Field(default_factory=dict)
 
 
-def verify_partition_sha256(path: Path, expected_sha256: str) -> bool:
+def verify_partition_sha256(
+    path: Path,
+    expected_sha256: str,
+    *,
+    allow_empty: bool = False,
+) -> bool:
     """Verify SHA-256 checksum of a downloaded local partition file."""
-    if not expected_sha256:
-        return True
+    cleaned = expected_sha256.strip().lower()
+    if not cleaned:
+        return bool(allow_empty)
+    if not path.is_file():
+        return False
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest().lower() == expected_sha256.strip().lower()
+    return h.hexdigest().lower() == cleaned
+
+
+def _is_trusted_redirect_host(source_host: str, target_host: str) -> bool:
+    src = source_host.strip().lower().removeprefix("www.")
+    tgt = target_host.strip().lower()
+    tgt_bare = tgt.removeprefix("www.")
+    if tgt_bare == src:
+        return True
+    return any(tgt == sfx or tgt.endswith(f".{sfx}") for sfx in _TRUSTED_REDIRECT_SUFFIXES)
+
+
+def _validate_manifest_redirect_target(source_url: str, target_url: str) -> None:
+    src_parsed = urlsplit(source_url)
+    tgt_parsed = urlsplit(target_url)
+    if tgt_parsed.scheme.lower() != "https":
+        raise ValueError(f"Blocked non-HTTPS manifest redirect to {target_url!r}")
+    if not tgt_parsed.hostname or tgt_parsed.username is not None or tgt_parsed.password is not None:
+        raise ValueError(f"Invalid manifest redirect URL {target_url!r}")
+    host = tgt_parsed.hostname.strip().lower()
+    if host in _BLOCKED_REDIRECT_HOSTS or host.endswith((".local", ".internal")):
+        raise ValueError(f"Blocked private/local manifest redirect host {host!r}")
+    try:
+        ip = ipaddress.ip_address(host)
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            raise ValueError(f"Blocked non-public IP redirect host {host!r}")
+    except ValueError as exc:
+        if "Blocked non-public IP" in str(exc):
+            raise
+    src_host = (src_parsed.hostname or "").strip().lower()
+    if not _is_trusted_redirect_host(src_host, host):
+        raise ValueError(f"Blocked untrusted manifest redirect host {host!r}")
 
 
 def load_manifest(
@@ -78,9 +148,23 @@ def load_manifest(
             degraded_capabilities=["parquet_cold"],
         )
     try:
-        resp = httpx.get(str(source), timeout=timeout_s, follow_redirects=False)
-        resp.raise_for_status()
-        data: Any = resp.json()
+        current_url = str(source)
+        data: Any = None
+        for _ in range(6):
+            resp = httpx.get(current_url, timeout=timeout_s, follow_redirects=False)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location") or resp.headers.get("location")
+                if not location:
+                    raise ValueError(f"Redirect {resp.status_code} missing Location header")
+                next_url = urljoin(current_url, location)
+                _validate_manifest_redirect_target(current_url, next_url)
+                current_url = next_url
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            break
+        else:
+            raise ValueError("Too many redirects while fetching manifest")
     except Exception as exc:
         raise StorageUnavailable(
             f"Failed to fetch manifest from {source}: {exc}",
@@ -148,10 +232,18 @@ def resolve_partitions(
             continue
 
         if base_dir is not None:
-            local_path = base_dir / part.s3_key
-            if local_path.is_file():
-                uris.append(str(local_path))
-                continue
+            clean_key = part.s3_key.lstrip("/")
+            if "\\" not in clean_key and not Path(clean_key).is_absolute() and ".." not in Path(clean_key).parts:
+                local_path = base_dir / clean_key
+                if local_path.is_file():
+                    uris.append(str(local_path))
+                    continue
+                stripped_key = _RELEASE_PREFIX_RE.sub("", clean_key)
+                if stripped_key != clean_key and "\\" not in stripped_key and ".." not in Path(stripped_key).parts:
+                    stripped_path = base_dir / stripped_key
+                    if stripped_path.is_file():
+                        uris.append(str(stripped_path))
+                        continue
         if s3_bucket and not offline_only:
             uris.append(f"s3://{s3_bucket}/{part.s3_key}")
         elif part.public_url and not offline_only:

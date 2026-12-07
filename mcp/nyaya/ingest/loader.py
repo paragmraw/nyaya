@@ -38,7 +38,7 @@ _HTML_OR_ERROR_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _COMMERCIAL_HEADNOTE_RE = re.compile(
-    r"\b(?:SCC\s+Online|Manupatra|AIR\s+Headnote)\b",
+    r"\b(?:SCC\s+OnLine\s*(?:Headnote|Editorial|Digest|Copyright|Summary|Disclaimer|:)|Manupatra|AIR\s+Headnote)\b",
     re.IGNORECASE,
 )
 _VAQUILL_HEADER_RE = re.compile(r"^Act:\s*[^\n]+\n(?:Chapter\s+[^\n]+?\s*\|\s*)?")

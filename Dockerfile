@@ -10,8 +10,8 @@
 #                    SPA + REST + /mcp + /preview from one origin (:8000)
 
 # --- Stage 1: build the SPA (static export -> /web/out) -----------------------
-# node:20-alpine pinned by linux/amd64 manifest digest.
-FROM node:20-alpine@sha256:afdf98210b07b586eb71fa22ba2e432e058e4cd1304d31ed60888755b8c865fb AS web-builder
+# node:26-alpine pinned by linux/amd64 manifest digest.
+FROM node:26-alpine@sha256:25872ce423ce85ce4998f8add762111cafba01acd22447fb776e30ec0b11938b AS web-builder
 ENV NODE_ENV=production
 WORKDIR /web
 # Install deps first for layer caching. Use `npm install` (not `npm ci`) so

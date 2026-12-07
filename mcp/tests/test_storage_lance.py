@@ -143,3 +143,86 @@ def test_lance_health_states(tmp_path: Path, lance_store: LanceStore) -> None:
     h_ok = lance_store.health()
     assert h_ok["status"] == "ok"
     assert set(h_ok["tables"]) >= {"sc_chunks", "hc_hot_chunks", "state_acts_regulators"}
+
+
+def test_lance_store_table_bucket_uris_and_local_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pyarrow as pa
+
+    local_dir = tmp_path / "lancedb"
+    local_dir.mkdir(parents=True)
+    local_db = lancedb.connect(str(local_dir))
+    local_db.create_table(
+        "sc_chunks",
+        data=pa.table({"case_id": ["sc:1"], "text": ["local text"]}),
+        mode="overwrite",
+    )
+
+    connect_calls: list[str] = []
+
+    class _FakeRemoteTable:
+        def __init__(self, name: str, uri: str) -> None:
+            self.name = name
+            self.uri = uri
+
+    class _FakeRemoteDB:
+        def __init__(self, uri: str) -> None:
+            self.uri = uri
+
+        def open_table(self, name: str) -> _FakeRemoteTable:
+            return _FakeRemoteTable(name, self.uri)
+
+    real_connect = lancedb.connect
+
+    def _patched_connect(uri: str, **kwargs: Any) -> Any:
+        connect_calls.append(str(uri))
+        if str(uri).startswith("s3://"):
+            return _FakeRemoteDB(str(uri))
+        return real_connect(uri, **kwargs)
+
+    monkeypatch.setattr(lancedb, "connect", _patched_connect)
+
+    store = LanceStore(
+        local_dir=local_dir,
+        bucket_uri="s3://nyaya-prod-bucket/releases/v2/lancedb",
+        table_bucket_uris={
+            "sc_chunks": "s3://nyaya-prod-bucket/releases/v1/lancedb",
+            "cad_debates": "s3://nyaya-prod-bucket/releases/v1/lancedb",
+        },
+        offline_only=False,
+    )
+    # Local sc_chunks.lance takes precedence over table_bucket_uris
+    sc_tbl = store._open_table("sc_chunks")
+    assert not isinstance(sc_tbl, _FakeRemoteTable)
+
+    # Missing locally, present in table_bucket_uris -> uses v1 URI and caches in _extra_dbs
+    cad_tbl = store._open_table("cad_debates")
+    assert isinstance(cad_tbl, _FakeRemoteTable)
+    assert cad_tbl.uri == "s3://nyaya-prod-bucket/releases/v1/lancedb"
+    assert "s3://nyaya-prod-bucket/releases/v1/lancedb" in store._extra_dbs
+
+    store.close()
+    assert store._extra_dbs == {}
+
+
+def test_build_lance_resolves_manifest_prefix_and_table_uris(tmp_path: Path) -> None:
+    from nyaya.storage.manifest import CorpusManifest
+
+    settings = _settings(tmp_path, url_style="vhost")
+    manifest = CorpusManifest(
+        release_tag="v2026.12.07",
+        lancedb_prefix="releases/v2026.12.07/lancedb",
+        lancedb_tables={
+            "sc_chunks": "releases/v2026.12.07/lancedb",
+            "cad_debates": "releases/v2026.12.01/lancedb",
+        },
+    )
+    store = _build_lance(settings, manifest=manifest)
+    assert store.bucket_uri == "s3://nyaya-prod-bucket/releases/v2026.12.07/lancedb"
+    assert store.table_bucket_uris == {
+        "sc_chunks": "s3://nyaya-prod-bucket/releases/v2026.12.07/lancedb",
+        "cad_debates": "s3://nyaya-prod-bucket/releases/v2026.12.01/lancedb",
+    }
+

@@ -361,9 +361,15 @@ class ResearchPacksFetcher:
                 if target.suffix.lower() not in {".parquet", ".csv", ".json", ".jsonl"}:
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(member, "r") as src, target.open("wb") as dst:
-                    while chunk := src.read(65536):
-                        dst.write(chunk)
+                tmp_target = target.with_suffix(target.suffix + ".part")
+                try:
+                    with zf.open(member, "r") as src, tmp_target.open("wb") as dst:
+                        while chunk := src.read(65536):
+                            dst.write(chunk)
+                    tmp_target.replace(target)
+                except Exception:
+                    tmp_target.unlink(missing_ok=True)
+                    raise
                 extracted.append(target)
         return extracted
 
@@ -415,13 +421,17 @@ class ResearchPacksFetcher:
             expected_sha256=expected_sha256,
         )
         if extract_zip and zipfile.is_zipfile(dest_path):
-            self._safe_extract_zip(dest_path, raw_dir)
+            extracted = self._safe_extract_zip(dest_path, raw_dir)
+            byte_count = sum(p.stat().st_size for p in extracted if p.is_file())
+            dest_path.unlink(missing_ok=True)
+        else:
+            byte_count = dest_path.stat().st_size
         return ResearchFetchResult(
             source_id="ddl_81m",
             uri=target_url,
             dest_path=dest_path,
             sha256=digest,
-            byte_count=dest_path.stat().st_size,
+            byte_count=byte_count,
         )
 
     def sync_india_public_courts(

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
+import time
 from datetime import date as Date
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -23,7 +25,10 @@ from .sqlite_store import SqliteStore
 
 log = logging.getLogger("nyaya.storage")
 
+DEFAULT_MANIFEST_TTL_S = 600.0
+
 _lock = threading.Lock()
+_refresh_lock = threading.Lock()
 _backend: CorpusBackend | None = None
 _retrieval: RetrievalEngine | None = None
 _pdf_fetcher: PdfFetcher | None = None
@@ -31,6 +36,8 @@ _analytics: AnalyticsEngine | None = None
 _lance: LanceStore | None = None
 _duckdb: DuckDBStore | None = None
 _cold_settings: Settings | None = None
+_manifest: CorpusManifest | None = None
+_manifest_fetched_at: float = 0.0
 
 
 def build_lance_storage_options(settings: Settings) -> dict[str, str]:
@@ -68,9 +75,31 @@ def build_lance_storage_options(settings: Settings) -> dict[str, str]:
     return storage_opts
 
 
-def _build_lance(settings: Settings) -> LanceStore:
+def _build_lance(
+    settings: Settings,
+    *,
+    manifest: CorpusManifest | None = None,
+) -> LanceStore:
     local_dir = settings.data_dir / "lancedb"
-    bucket_uri = f"s3://{settings.bucket_name}/lancedb" if settings.has_bucket_config else None
+    bucket_uri: str | None = None
+    table_bucket_uris: dict[str, str] = {}
+    if settings.has_bucket_config and settings.bucket_name:
+        if manifest is not None and manifest.lancedb_prefix:
+            prefix = manifest.lancedb_prefix.strip().lstrip("/")
+            bucket_uri = f"s3://{settings.bucket_name}/{prefix}"
+        else:
+            bucket_uri = f"s3://{settings.bucket_name}/lancedb"
+        if manifest is not None and manifest.lancedb_tables:
+            for tbl_name, raw_prefix in manifest.lancedb_tables.items():
+                cleaned = str(raw_prefix).strip()
+                if not cleaned:
+                    continue
+                if cleaned.startswith("s3://"):
+                    table_bucket_uris[tbl_name] = cleaned
+                else:
+                    table_bucket_uris[tbl_name] = (
+                        f"s3://{settings.bucket_name}/{cleaned.lstrip('/')}"
+                    )
     storage_opts = build_lance_storage_options(settings)
     if settings.hybrid_search:
         from ..retrieval.hybrid import EmbeddingProvider, get_default_embedding_provider
@@ -81,6 +110,7 @@ def _build_lance(settings: Settings) -> LanceStore:
     return LanceStore(
         local_dir=local_dir,
         bucket_uri=bucket_uri,
+        table_bucket_uris=table_bucket_uris or None,
         storage_options=storage_opts,
         offline_only=settings.offline_only,
         default_commercial_safe_only=settings.commercial_safe_only,
@@ -167,8 +197,31 @@ def _load_optional_manifest(settings: Settings) -> CorpusManifest | None:
     return None
 
 
+def _manifest_ttl_s() -> float:
+    raw = os.environ.get("NYAYA_MANIFEST_TTL_S")
+    if raw is None or not raw.strip():
+        return DEFAULT_MANIFEST_TTL_S
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        log.warning("Invalid NYAYA_MANIFEST_TTL_S=%r; using default %.0fs", raw, DEFAULT_MANIFEST_TTL_S)
+        return DEFAULT_MANIFEST_TTL_S
+    return max(0.0, val)
+
+
+def _fetch_live_manifest(settings: Settings) -> CorpusManifest | None:
+    for cand in (settings.data_dir / "manifest.json", settings.data_dir / "parquet" / "manifest.json"):
+        if cand.is_file():
+            return load_manifest(cand, offline_only=settings.offline_only)
+    if settings.has_bucket_config and not settings.offline_only:
+        return fetch_bucket_manifest(settings)
+    if settings.manifest_url and not settings.offline_only:
+        return load_manifest(settings.manifest_url, offline_only=False)
+    return None
+
+
 def _sync_cold_settings_unlocked(settings: Settings) -> None:
-    global _lance, _duckdb, _cold_settings
+    global _lance, _duckdb, _cold_settings, _manifest, _manifest_fetched_at
     if _cold_settings != settings:
         if _duckdb is not None:
             try:
@@ -182,14 +235,84 @@ def _sync_cold_settings_unlocked(settings: Settings) -> None:
             except Exception:
                 pass
             _lance = None
+        _manifest = None
+        _manifest_fetched_at = 0.0
         _cold_settings = settings
+
+
+def _refresh_manifest_if_due(settings: Settings) -> None:
+    """Fetch a fresh remote manifest outside `_lock` when TTL has expired, then swap atomically."""
+    global _manifest, _manifest_fetched_at, _duckdb, _lance, _analytics
+    with _lock:
+        _sync_cold_settings_unlocked(settings)
+        cur_manifest = _manifest
+        fetched_at = _manifest_fetched_at
+    if cur_manifest is None or settings.offline_only:
+        return
+    if (time.monotonic() - fetched_at) < _manifest_ttl_s():
+        return
+    if not _refresh_lock.acquire(blocking=False):
+        return
+    try:
+        with _lock:
+            if _cold_settings != settings or _manifest is None:
+                return
+            if (time.monotonic() - _manifest_fetched_at) < _manifest_ttl_s():
+                return
+            _manifest_fetched_at = time.monotonic()
+        try:
+            fresh = _fetch_live_manifest(settings)
+        except Exception:
+            log.warning("Failed to refresh corpus manifest; keeping current manifest.", exc_info=True)
+            return
+        if fresh is None:
+            return
+        with _lock:
+            if _cold_settings != settings or _manifest is None:
+                return
+            changed = (
+                fresh.release_tag != _manifest.release_tag
+                or fresh.generated_at != _manifest.generated_at
+            )
+            if not changed:
+                return
+            _manifest = fresh
+            if _duckdb is not None:
+                old_duck = _duckdb
+                new_duck = DuckDBStore(
+                    manifest=_manifest,
+                    settings=settings,
+                    offline_only=settings.offline_only,
+                    default_commercial_safe_only=settings.commercial_safe_only,
+                )
+                _duckdb = new_duck
+                if _analytics is old_duck:
+                    _analytics = new_duck
+                if _retrieval is not None and getattr(_retrieval, "duckdb", None) is old_duck:
+                    _retrieval.duckdb = new_duck  # type: ignore[attr-defined]
+            if _lance is not None:
+                old_lance = _lance
+                new_lance = _build_lance(settings, manifest=_manifest)
+                _lance = new_lance
+                if _retrieval is not None and getattr(_retrieval, "lance", None) is old_lance:
+                    _retrieval.lance = new_lance  # type: ignore[attr-defined]
+    finally:
+        _refresh_lock.release()
+
+
+def _maybe_refresh_manifest_unlocked(settings: Settings) -> CorpusManifest | None:
+    global _manifest, _manifest_fetched_at
+    _sync_cold_settings_unlocked(settings)
+    if _manifest is None:
+        _manifest = _load_optional_manifest(settings)
+        _manifest_fetched_at = time.monotonic()
+    return _manifest
 
 
 def _get_duckdb_unlocked(settings: Settings) -> DuckDBStore:
     global _duckdb
-    _sync_cold_settings_unlocked(settings)
+    manifest = _maybe_refresh_manifest_unlocked(settings)
     if _duckdb is None:
-        manifest = _load_optional_manifest(settings)
         _duckdb = DuckDBStore(
             manifest=manifest,
             settings=settings,
@@ -201,14 +324,15 @@ def _get_duckdb_unlocked(settings: Settings) -> DuckDBStore:
 
 def _get_lance_unlocked(settings: Settings) -> LanceStore:
     global _lance
-    _sync_cold_settings_unlocked(settings)
+    manifest = _maybe_refresh_manifest_unlocked(settings)
     if _lance is None:
-        _lance = _build_lance(settings)
+        _lance = _build_lance(settings, manifest=manifest)
     return _lance
 
 
 def _snapshot_cold_tiers() -> tuple[Any, Any]:
     settings = get_settings()
+    _refresh_manifest_if_due(settings)
     with _lock:
         lance = getattr(_retrieval, "lance", None) if _retrieval is not None else None
         if lance is None:
@@ -375,10 +499,10 @@ def set_backend(backend: CorpusBackend | None) -> None:
 def get_retrieval() -> RetrievalEngine:
     global _retrieval, _backend
     with _lock:
+        settings = get_settings()
         if _retrieval is None:
             from ..retrieval import build_retrieval_engine
 
-            settings = get_settings()
             backend = _backend
             if backend is None:
                 backend = SqliteStore(
@@ -392,6 +516,8 @@ def get_retrieval() -> RetrievalEngine:
                 lance=_get_lance_unlocked(settings),
                 duckdb=_get_duckdb_unlocked(settings),
             )
+        else:
+            _maybe_refresh_manifest_unlocked(settings)
         return _retrieval
 
 
@@ -431,9 +557,11 @@ def set_pdf_fetcher(fetcher: PdfFetcher | None) -> None:
 def get_analytics() -> AnalyticsEngine:
     global _analytics
     with _lock:
+        settings = get_settings()
         if _analytics is None:
-            settings = get_settings()
             _analytics = _get_duckdb_unlocked(settings)
+        else:
+            _maybe_refresh_manifest_unlocked(settings)
         return _analytics
 
 
@@ -444,7 +572,7 @@ def set_analytics(analytics: AnalyticsEngine | None) -> None:
 
 
 def close_all() -> None:
-    global _backend, _retrieval, _pdf_fetcher, _analytics, _lance, _duckdb, _cold_settings
+    global _backend, _retrieval, _pdf_fetcher, _analytics, _lance, _duckdb, _cold_settings, _manifest, _manifest_fetched_at
     with _lock:
         for obj in (_retrieval, _backend, _lance, _duckdb, _analytics):
             if obj is not None:
@@ -460,6 +588,8 @@ def close_all() -> None:
         _lance = None
         _duckdb = None
         _cold_settings = None
+        _manifest = None
+        _manifest_fetched_at = 0.0
 
 
 async def aclose_all() -> None:

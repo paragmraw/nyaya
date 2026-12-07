@@ -4,10 +4,12 @@ superseded_files / part-*-refetch.tar detection, and HC web vs mobile deduplicat
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from nyaya.ingest.state import (
     IngestState,
+    S3ObjectInfo,
     dedupe_and_merge_hc_rows,
     parse_s3_list_objects_xml,
 )
@@ -209,3 +211,69 @@ def test_dedupe_and_merge_hc_web_and_mobile_rows() -> None:
     assert final_order["filing_date"] == "2024-01-10"
     assert final_order["hearing_count"] == 4
     assert "CrPC s.438" in final_order["acts_sections"]
+
+
+def test_plan_s3_delta_never_marks_missing_or_zero_byte_local_file_unchanged(tmp_path: Path) -> None:
+    state = IngestState(tmp_path / "ingest_state.sqlite")
+    bucket = "indian-high-court-judgments"
+    raw_dir = tmp_path / "raw" / bucket
+    key = "metadata/parquet/year=2024/court=7_26/metadata.parquet"
+    obj = S3ObjectInfo(key=key, etag="etag-1", size_bytes=128)
+    state.commit_s3_objects(bucket, [obj])
+
+    # Missing on disk -> must NOT be marked unchanged
+    delta_missing = state.plan_s3_delta(bucket, [obj], raw_dir=raw_dir)
+    assert [o.key for o in delta_missing.unchanged] == []
+    assert [o.key for o in delta_missing.added] == [key]
+    assert delta_missing.has_changes is True
+
+    # 0-byte on disk -> must NOT be marked unchanged
+    dest = raw_dir / key
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"")
+    delta_zero = state.plan_s3_delta(bucket, [obj], raw_dir=raw_dir)
+    assert [o.key for o in delta_zero.unchanged] == []
+    assert delta_zero.has_changes is True
+
+    # Non-empty on disk -> marked unchanged
+    dest.write_bytes(b"PAR1-nonempty")
+    delta_ok = state.plan_s3_delta(bucket, [obj], raw_dir=raw_dir)
+    assert [o.key for o in delta_ok.unchanged] == [key]
+    assert delta_ok.has_changes is False
+
+    # Custom local_exists_fn also works
+    delta_fn = state.plan_s3_delta(bucket, [obj], local_exists_fn=lambda _k: False)
+    assert [o.key for o in delta_fn.unchanged] == []
+    state.close()
+
+
+def test_has_artifact_changed_returns_true_when_all_metadata_empty(tmp_path: Path) -> None:
+    state = IngestState(tmp_path / "ingest_state.sqlite")
+    state.record_artifact_watermark("src", "file.json", sha256="abc123", release_tag="v1")
+    assert state.has_artifact_changed("src", "file.json") is True
+    state.close()
+
+
+def test_state_wal_thread_safe_commits_and_mark_docs_indexed_batch(tmp_path: Path) -> None:
+    db_path = tmp_path / "wal_state.sqlite"
+    state = IngestState(db_path)
+    mode = state._con.execute("PRAGMA journal_mode;").fetchone()[0]
+    assert str(mode).lower() == "wal"
+
+    def _worker(idx: int) -> None:
+        state.commit_s3_objects(
+            "indian-supreme-court-judgments",
+            [S3ObjectInfo(key=f"metadata/parquet/year=2024/p{idx}.parquet", etag=f"e-{idx}", size_bytes=10)],
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_worker, range(24)))
+
+    count = state._con.execute("SELECT COUNT(*) FROM s3_etags").fetchone()[0]
+    assert count == 24
+
+    written = state.mark_docs_indexed_batch([("doc:1", "SHA1"), ("doc:2", "SHA2")])
+    assert written == 2
+    assert state.is_doc_unchanged("doc:1", "sha1") is True
+    assert state.is_doc_unchanged("doc:2", "sha2") is True
+    state.close()

@@ -48,6 +48,7 @@ _ANALYTICS_DATASET_MAP: dict[str, str] = {
     "regulator": "regulator",
 }
 
+# Note: CorpusCounts.regulators counts regulator bodies from SQLite acts, not order rows.
 _MANIFEST_COUNT_MAP: dict[str, str] = {
     "supreme_court": "sc_judgments",
     "high_court": "hc_judgments",
@@ -83,7 +84,7 @@ _GROUP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[/\\])court=([^/\\]+)"),
     re.compile(r"(?:^|[/\\])state=([^/\\]+)"),
     re.compile(r"(?:^|[/\\])forum=([^/\\]+)"),
-    re.compile(r"(?:^|[/\\])regulator=([^/\\]+)"),
+    re.compile(r"(?:^|[/\\])(?:regulator|body)=([^/\\]+)"),
 )
 _YEAR_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[/\\])year=(\d{4})"),

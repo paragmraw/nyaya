@@ -7,7 +7,7 @@ Thank you for your interest in contributing to nyaya! This document covers local
 ### Prerequisites
 
 - Python 3.11.5+ (`mcp/pyproject.toml` floor; CI targets Python 3.12)
-- Node.js 20+
+- Node.js 26+
 - [`uv`](https://docs.astral.sh/uv/) (`0.11.x`; CI pins `0.11.25`)
 
 No external database service and no API keys are required for MCP development or offline tests.
@@ -80,7 +80,7 @@ nyaya/
 ├── .github/workflows/  # ci.yml, security.yml, release-pypi.yml, ingest-refresh.yml, cause-list-refresh.yml
 ├── .railway/           # Railway IaC (railway.ts)
 ├── .env.example        # Environment variable reference (zero secrets required for MCP)
-├── Dockerfile          # Multi-stage Debian-slim build (Node 20 + Python 3.12)
+├── Dockerfile          # Multi-stage Debian-slim build (Node 26 + Python 3.12)
 ├── docker-compose.yml  # Hardened local container run (disk-backed nyaya_cache)
 ├── CHANGELOG.md        # Keep-a-Changelog release & corpus history
 ├── CODE_OF_CONDUCT.md  # Contributor Covenant v2.1

@@ -574,3 +574,250 @@ def test_duckdb_cross_hc_diversity_and_strict_anticipatory_bail(tmp_path: Path) 
         assert by_code["19_16"] == "High Court at Calcutta"
     finally:
         store.close()
+
+
+def test_corpus_manifest_new_fields_and_backwards_compat() -> None:
+    legacy = CorpusManifest.model_validate({"schema_version": "2.0", "generated_at": "2026-11-01T00:00:00Z"})
+    assert legacy.release_tag is None
+    assert legacy.lancedb_prefix is None
+    assert legacy.lancedb_tables == {}
+    assert legacy.core_sqlite is None
+
+    modern = CorpusManifest.model_validate(
+        {
+            "schema_version": "2.0",
+            "generated_at": "2026-12-07T00:00:00Z",
+            "release_tag": "v2026.12.07",
+            "lancedb_prefix": "releases/v2026.12.07/lancedb",
+            "lancedb_tables": {"sc_chunks": "releases/v2026.12.07/lancedb"},
+            "core_sqlite": {"url": "https://example.org/core.zst", "sha256": "a" * 64},
+        }
+    )
+    assert modern.release_tag == "v2026.12.07"
+    assert modern.lancedb_prefix == "releases/v2026.12.07/lancedb"
+    assert modern.lancedb_tables == {"sc_chunks": "releases/v2026.12.07/lancedb"}
+    assert modern.core_sqlite == {"url": "https://example.org/core.zst", "sha256": "a" * 64}
+
+
+def test_verify_partition_sha256_rejects_empty_unless_allowed(tmp_path: Path) -> None:
+    from nyaya.storage.manifest import verify_partition_sha256
+
+    sample = tmp_path / "part.parquet"
+    sample.write_bytes(b"parquet-data")
+
+    assert verify_partition_sha256(sample, "") is False
+    assert verify_partition_sha256(sample, "   ") is False
+    assert verify_partition_sha256(sample, "", allow_empty=True) is True
+
+
+def test_load_manifest_trusted_https_redirects_and_ssrf_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from nyaya.exceptions import StorageUnavailable
+
+    manifest_payload = {"schema_version": "2.0", "generated_at": "2026-12-07T00:00:00Z", "datasets": {}}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, *, headers: dict[str, str] | None = None, json_data: Any = None) -> None:
+            self.status_code = status_code
+            self.headers = headers or {}
+            self._json = json_data
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=httpx.Request("GET", "https://x"), response=self)  # type: ignore[arg-type]
+
+        def json(self) -> Any:
+            return self._json
+
+    # 1. Trusted GitHub -> objects.githubusercontent.com HTTPS redirect succeeds
+    def _ok_redirect(url: str, **_kwargs: Any) -> _FakeResp:
+        if url.startswith("https://github.com/"):
+            return _FakeResp(302, headers={"Location": "https://objects.githubusercontent.com/asset/manifest.json"})
+        return _FakeResp(200, json_data=manifest_payload)
+
+    monkeypatch.setattr(httpx, "get", _ok_redirect)
+    loaded = load_manifest("https://github.com/paragmraw/nyaya/releases/download/v1/manifest.json")
+    assert loaded.generated_at == "2026-12-07T00:00:00Z"
+
+    # 2. HTTP downgrade redirect is rejected
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda *_a, **_kw: _FakeResp(302, headers={"Location": "http://objects.githubusercontent.com/manifest.json"}),
+    )
+    with pytest.raises(StorageUnavailable):
+        load_manifest("https://github.com/paragmraw/nyaya/releases/download/v1/manifest.json")
+
+    # 3. Private IP / localhost redirect is rejected
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda *_a, **_kw: _FakeResp(302, headers={"Location": "https://127.0.0.1/manifest.json"}),
+    )
+    with pytest.raises(StorageUnavailable):
+        load_manifest("https://github.com/paragmraw/nyaya/releases/download/v1/manifest.json")
+
+    # 4. Untrusted third-party host redirect is rejected
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda *_a, **_kw: _FakeResp(302, headers={"Location": "https://evil.example.com/manifest.json"}),
+    )
+    with pytest.raises(StorageUnavailable):
+        load_manifest("https://github.com/paragmraw/nyaya/releases/download/v1/manifest.json")
+
+
+def test_resolve_partitions_strips_release_prefix_fallback(tmp_path: Path) -> None:
+    from nyaya.storage.manifest import DatasetManifest, PartitionEntry
+
+    local_part = tmp_path / "parquet" / "high_court" / "court=7_26" / "year=2024.parquet"
+    local_part.parent.mkdir(parents=True)
+    local_part.write_bytes(b"PAR1")
+
+    manifest = CorpusManifest(
+        datasets={
+            "high_court": DatasetManifest(
+                license_spdx="CC-BY-4.0",
+                commercial_safe=True,
+                row_count=1,
+                partitions=[
+                    PartitionEntry(
+                        court_code="7_26",
+                        year_min=2024,
+                        year_max=2024,
+                        rows=1,
+                        s3_key="releases/v2026.12.07/parquet/high_court/court=7_26/year=2024.parquet",
+                    )
+                ],
+            )
+        }
+    )
+    resolved = resolve_partitions(manifest, "high_court", base_dir=tmp_path, offline_only=True)
+    assert resolved == [str(local_part)]
+
+
+def test_duckdb_group_patterns_match_regulator_and_body_prefixes() -> None:
+    uris = [
+        "s3://nyaya/parquet/regulator/body=SEBI/year=2024.parquet",
+        "s3://nyaya/parquet/regulator/body=SEBI/year=2025.parquet",
+        "s3://nyaya/parquet/regulator/body=RBI/year=2024.parquet",
+        "s3://nyaya/parquet/regulator/regulator=TRAI/year=2024.parquet",
+    ]
+    selected = _select_diverse_partitions(uris, max_partitions=3)
+    assert len(selected) == 3
+    # Round-robin picks one from each distinct regulator/body group (SEBI, RBI, TRAI)
+    assert any("body=SEBI" in u for u in selected)
+    assert any("body=RBI" in u for u in selected)
+    assert any("regulator=TRAI" in u for u in selected)
+
+
+def test_cause_list_store_boto3_honors_url_style_and_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from nyaya.storage.cause_list_store import fetch_bucket_cause_lists_text
+
+    captured_configs: list[Any] = []
+
+    class _FakeConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    class _FakeBody:
+        def read(self) -> bytes:
+            return b'{"court":"SCI","cause_list_date":"2026-12-07"}\n'
+
+    class _FakeS3:
+        def get_object(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"Body": _FakeBody()}
+
+    def _fake_boto_client(service: str, **kwargs: Any) -> _FakeS3:
+        assert service == "s3"
+        captured_configs.append(kwargs.get("config"))
+        return _FakeS3()
+
+    monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(client=_fake_boto_client))
+    monkeypatch.setitem(sys.modules, "botocore", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "botocore.config", SimpleNamespace(Config=_FakeConfig))
+
+    settings_vhost = _bucket_settings(tmp_path)
+    out = fetch_bucket_cause_lists_text(settings_vhost)
+    assert out is not None and "SCI" in out
+    assert captured_configs[0] is not None
+    assert captured_configs[0].s3["addressing_style"] == "virtual"
+    assert captured_configs[0].retries["mode"] == "adaptive"
+
+
+def test_storage_ttl_manifest_refresh_swaps_stores_and_handles_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nyaya.config import get_settings
+
+    monkeypatch.setenv("NYAYA_DATA_DIR", str(tmp_path / "empty_data"))
+    monkeypatch.setenv("NYAYA_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("NYAYA_BUCKET_ENDPOINT", "https://t3.storageapi.dev")
+    monkeypatch.setenv("NYAYA_BUCKET_NAME", "nyaya-prod-bucket")
+    monkeypatch.setenv("NYAYA_BUCKET_ACCESS_KEY_ID", "tid")
+    monkeypatch.setenv("NYAYA_BUCKET_SECRET_ACCESS_KEY", "tsec")
+    monkeypatch.setenv("NYAYA_OFFLINE_ONLY", "0")
+    monkeypatch.setenv("NYAYA_MANIFEST_TTL_S", "0.05")
+    get_settings.cache_clear()
+    storage_pkg.close_all()
+
+    m1 = CorpusManifest(
+        release_tag="v1",
+        generated_at="2026-12-01T00:00:00Z",
+        lancedb_prefix="releases/v1/lancedb",
+    )
+    m2 = CorpusManifest(
+        release_tag="v2",
+        generated_at="2026-12-02T00:00:00Z",
+        lancedb_prefix="releases/v2/lancedb",
+    )
+
+    state = {"phase": 1, "now": 100.0}
+
+    def _fake_fetch(_settings: Settings) -> CorpusManifest:
+        if state["phase"] == 1:
+            return m1
+        if state["phase"] == 2:
+            raise RuntimeError("transient S3 error")
+        return m2
+
+    import time
+
+    monkeypatch.setattr(storage_pkg, "fetch_bucket_manifest", _fake_fetch)
+    monkeypatch.setattr(time, "monotonic", lambda: state["now"])
+
+    try:
+        lance1, duck1 = storage_pkg._snapshot_cold_tiers()
+        assert lance1.bucket_uri == "s3://nyaya-prod-bucket/releases/v1/lancedb"
+        assert duck1.manifest.release_tag == "v1"
+
+        # Expire TTL while fetch fails -> keeps v1 cleanly
+        state["phase"] = 2
+        state["now"] = 101.0
+        lance_err, duck_err = storage_pkg._snapshot_cold_tiers()
+        assert lance_err is lance1
+        assert duck_err is duck1
+
+        # Expire TTL with new v2 manifest -> swaps stores
+        state["phase"] = 3
+        state["now"] = 102.0
+        lance2, duck2 = storage_pkg._snapshot_cold_tiers()
+        assert lance2 is not lance1
+        assert duck2 is not duck1
+        assert lance2.bucket_uri == "s3://nyaya-prod-bucket/releases/v2/lancedb"
+        assert duck2.manifest.release_tag == "v2"
+    finally:
+        storage_pkg.close_all()
+        get_settings.cache_clear()
+

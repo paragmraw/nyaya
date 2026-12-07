@@ -19,9 +19,11 @@ from ...sanitize import (
     strip_control_chars,
 )
 
-# Commercial reporter headnote markers prohibited under EBC v. D.B. Modak (2008) 1 SCC 1
+# Commercial reporter headnote markers prohibited under EBC v. D.B. Modak (2008) 1 SCC 1.
+# Narrowed for SCC OnLine so legitimate neutral-style citations (e.g. `2023 SCC OnLine SC 1234`)
+# are preserved while proprietary headnotes/editorials are stripped.
 _COMMERCIAL_HEADNOTE_LINE_RE = re.compile(
-    r"^[^\n]*(?:SCC\s+Online|Manupatra|AIR\s+Headnote)[^\n]*$",
+    r"^[^\n]*(?:SCC\s+OnLine\s*(?:Headnote|Editorial|Digest|Copyright|Summary|Disclaimer|:)|Manupatra|AIR\s+Headnote)[^\n]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -54,9 +56,9 @@ def normalize_legal_record(
     """
     nfc = unicodedata.normalize("NFC", text or "")
     inj_rules = detect_suspected_injection(nfc)
-    ban_res = check_publication_ban(nfc, metadata=metadata)
 
     cleaned = strip_control_chars(nfc)
+    ban_res = check_publication_ban(cleaned, metadata=metadata)
     cleaned = strip_commercial_headnotes(cleaned)
     cleaned = escape_corpus_delimiters(cleaned)
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n").strip()

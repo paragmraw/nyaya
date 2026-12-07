@@ -35,6 +35,7 @@ class LanceStore:
         *,
         local_dir: Path | str | None = None,
         bucket_uri: str | None = None,
+        table_bucket_uris: dict[str, str] | None = None,
         storage_options: dict[str, str] | None = None,
         offline_only: bool = False,
         default_commercial_safe_only: bool = False,
@@ -42,11 +43,13 @@ class LanceStore:
     ) -> None:
         self.local_dir = Path(local_dir) if local_dir else None
         self.bucket_uri = bucket_uri
+        self.table_bucket_uris = dict(table_bucket_uris or {})
         self.storage_options = dict(storage_options or {})
         self.offline_only = offline_only
         self.default_commercial_safe_only = default_commercial_safe_only
         self.embedding_provider = embedding_provider
         self._db: Any = None
+        self._extra_dbs: dict[str, Any] = {}
         self._tables: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
@@ -91,11 +94,39 @@ class LanceStore:
                 degraded_capabilities=["lance_fts"],
             )
 
+    def _connect_extra_db_unlocked(self, uri: str) -> Any:
+        db = self._extra_dbs.get(uri)
+        if db is not None:
+            return db
+        try:
+            db = lancedb.connect(uri, storage_options=self.storage_options)
+        except Exception as exc:
+            raise StorageUnavailable(
+                f"Failed to connect to LanceDB bucket {uri}: {exc}",
+                degraded_capabilities=["lance_fts"],
+            ) from exc
+        self._extra_dbs[uri] = db
+        return db
+
     def _open_table(self, name: str) -> Any:
         tbl = self._tables.get(name)
         if tbl is not None:
             return tbl
-        db = self._connect()
+        has_local_table = (
+            self.local_dir is not None and (self.local_dir / f"{name}.lance").is_dir()
+        )
+        if has_local_table:
+            db = self._connect()
+        else:
+            table_uri = self.table_bucket_uris.get(name)
+            if table_uri and not self.offline_only:
+                with self._lock:
+                    tbl = self._tables.get(name)
+                    if tbl is not None:
+                        return tbl
+                    db = self._connect_extra_db_unlocked(table_uri)
+            else:
+                db = self._connect()
         with self._lock:
             tbl = self._tables.get(name)
             if tbl is not None:
@@ -113,22 +144,38 @@ class LanceStore:
     def is_available(self) -> bool:
         if self.local_dir is not None and self.local_dir.is_dir():
             return True
-        return bool(self.bucket_uri and not self.offline_only)
+        return bool((self.bucket_uri or self.table_bucket_uris) and not self.offline_only)
 
     def health(self) -> dict[str, Any]:
         has_local = self.local_dir is not None and self.local_dir.is_dir()
-        if not has_local and not self.bucket_uri:
+        if not has_local and not self.bucket_uri and not self.table_bucket_uris:
             return {"status": "unconfigured"}
         if not self.is_available():
             return {"status": "unavailable"}
         try:
-            db = self._connect()
-            if hasattr(db, "list_tables"):
-                res = db.list_tables()
-                names = list(getattr(res, "tables", res))
-            else:
-                names = list(db.table_names())
-            return {"status": "ok", "tables": names}
+            names_set: set[str] = set()
+            if has_local or self.bucket_uri:
+                db = self._connect()
+                if hasattr(db, "list_tables"):
+                    res = db.list_tables()
+                    names_set.update(getattr(res, "tables", res))
+                else:
+                    names_set.update(db.table_names())
+            if not has_local and self.table_bucket_uris:
+                with self._lock:
+                    extra_uris = [
+                        uri
+                        for uri in dict.fromkeys(self.table_bucket_uris.values())
+                        if uri and uri != self.bucket_uri
+                    ]
+                    for uri in extra_uris:
+                        db = self._connect_extra_db_unlocked(uri)
+                        if hasattr(db, "list_tables"):
+                            res = db.list_tables()
+                            names_set.update(getattr(res, "tables", res))
+                        else:
+                            names_set.update(db.table_names())
+            return {"status": "ok", "tables": sorted(names_set)}
         except Exception as exc:
             return {"status": "degraded", "error": str(exc)}
 
@@ -472,6 +519,21 @@ class LanceStore:
     def close(self) -> None:
         with self._lock:
             self._tables.clear()
+            for db in self._extra_dbs.values():
+                close_fn = getattr(db, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+            self._extra_dbs.clear()
+            if self._db is not None:
+                close_fn = getattr(self._db, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
             self._db = None
             executor = self._executor
             self._executor = None

@@ -7,8 +7,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import random
 import re
 import sqlite3
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -25,7 +27,12 @@ from ..sanitize import (
     UNICODE_TAG_RE,
     check_publication_ban,
 )
-from ..storage.manifest import load_manifest, verify_partition_sha256
+from ..storage.manifest import (
+    CorpusManifest,
+    PartitionEntry,
+    load_manifest,
+    verify_partition_sha256,
+)
 from ..storage.pdf_fetcher import ALLOWED_PDF_BUCKETS
 from .extract.pdf import extract_pdf_bytes
 from .fetchers.official_statutes import (
@@ -46,7 +53,7 @@ _HTML_OR_ERROR_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _COMMERCIAL_HEADNOTE_RE = re.compile(
-    r"\b(?:SCC\s+Online|Manupatra|AIR\s+Headnote)\b",
+    r"\b(?:SCC\s+OnLine\s*(?:Headnote|Editorial|Digest|Copyright|Summary|Disclaimer|:)|Manupatra|AIR\s+Headnote)\b",
     re.IGNORECASE,
 )
 _BANNED_LICENSE_RE = re.compile(
@@ -62,7 +69,26 @@ _LANDMARK_SPECS: tuple[tuple[str, str], ...] = (
 )
 _LANDMARK_MIN_CHARS = 500_000
 _LANDMARK_MAX_PDF_BYTES = 200 * 1024 * 1024
-_LANDMARK_MAX_PDF_PAGES = 1200
+_LANDMARK_MAX_PDF_PAGES = 2500
+_RELEASE_PREFIX_RE = re.compile(r"^releases/[^/]+/")
+ALL_LANCE_TABLES: frozenset[str] = frozenset(
+    {
+        "sc_chunks",
+        "hc_hot_chunks",
+        "state_acts_regulators",
+        "core_provisions",
+        "tribunal_chunks",
+        "cad_debates",
+    }
+)
+_CORE_LANCE_TABLES: frozenset[str] = frozenset(
+    {
+        "sc_chunks",
+        "hc_hot_chunks",
+        "state_acts_regulators",
+        "core_provisions",
+    }
+)
 
 # 1. Golden Constitutional Amendments (1st through 106th historical pins)
 _GOLDEN_AMENDMENTS: dict[int, dict[str, Any]] = {
@@ -165,6 +191,8 @@ class GateReport:
     results: list[GateSuiteResult] = field(default_factory=list)
     artifact_sha256s: dict[str, str] = field(default_factory=dict)
     landmark_char_lengths: dict[str, int] = field(default_factory=dict)
+    strict_landmarks: bool = False
+    delta_mode: bool = False
 
     @property
     def all_errors(self) -> list[str]:
@@ -174,6 +202,8 @@ class GateReport:
         payload: dict[str, Any] = {
             "passed": self.passed,
             "checked_at": self.checked_at,
+            "strict_landmarks": self.strict_landmarks,
+            "delta_mode": self.delta_mode,
             "artifact_sha256s": self.artifact_sha256s,
             "suites": [
                 {"rule_id": r.rule_id, "passed": r.passed, "errors": r.errors}
@@ -320,6 +350,7 @@ def check_coverage_and_non_truncation(
     sqlite_path: Path | None = None,
     landmark_char_lengths: Mapping[str, int] | None = None,
     strict_landmarks: bool = False,
+    require_sqlite: bool = False,
 ) -> GateSuiteResult:
     """Suite 4: Verify SQLite table row counts, FTS5 sync, citation graph edges, and non-truncation."""
     errors: list[str] = []
@@ -332,6 +363,10 @@ def check_coverage_and_non_truncation(
                 errors.append(
                     f"Landmark judgment {cite!r} text length ({char_len} chars) < 500,000-char non-truncation floor."
                 )
+
+    if require_sqlite and (sqlite_path is None or not sqlite_path.is_file()):
+        errors.append(f"Required SQLite core database is missing: {sqlite_path}")
+        return GateSuiteResult(rule_id="GATE_COVERAGE", passed=False, errors=errors)
 
     if sqlite_path is not None and sqlite_path.is_file():
         con = sqlite3.connect(sqlite_path)
@@ -404,11 +439,56 @@ def check_extraction_quality(
     return GateSuiteResult(rule_id="GATE_EXTRACTION_QUALITY", passed=not errors, errors=errors)
 
 
+def _resolve_local_partition_file(base_dir: Path, s3_key: str) -> Path:
+    clean_key = s3_key.lstrip("/")
+    pfile = base_dir / clean_key
+    if pfile.is_file():
+        return pfile
+    stripped = _RELEASE_PREFIX_RE.sub("", clean_key)
+    if stripped != clean_key:
+        cand = base_dir / stripped
+        if cand.is_file():
+            return cand
+    return pfile
+
+
+def _check_licensing_record(rec: Mapping[str, Any], errors: list[str]) -> None:
+    doc_id = str(rec.get("doc_id") or rec.get("case_id") or "<unknown>")
+    terms = str(rec.get("terms_status") or "").strip().lower()
+    lic = str(rec.get("license_spdx") or "").strip()
+    src_id = str(rec.get("source_id") or "").strip().lower()
+    src_url = str(rec.get("source_url") or "").strip()
+    sha = str(rec.get("text_sha256") or "").strip()
+    comm_safe = bool(rec.get("commercial_safe", True))
+    text = str(rec.get("text") or "")
+
+    if terms == "red":
+        errors.append(f"Record {doc_id!r} carries prohibited terms_status='red'.")
+    if _BANNED_LICENSE_RE.match(lic):
+        errors.append(f"Record {doc_id!r} carries banned/unknown license_spdx={lic!r}.")
+    if not src_id or not src_url or not sha:
+        errors.append(f"Record {doc_id!r} is missing mandatory provenance (source_id/source_url/text_sha256).")
+    if (
+        src_id in ("ddl_81m", "ddl_district", "ddl-district", "ildc", "ildc_research", "ildc-research")
+        or is_non_commercial_license(lic)
+        or terms == "non_commercial_only"
+    ) and comm_safe:
+        errors.append(
+            f"Non-commercial record {doc_id!r} (source={src_id}, license={lic}) illegally marked commercial_safe=True."
+        )
+    if _COMMERCIAL_HEADNOTE_RE.search(text):
+        errors.append(
+            f"Record {doc_id!r} contains proprietary reporter headnote signature (EBC v. Modak violation)."
+        )
+
+
 def check_licensing_and_provenance(
     *,
     records: Sequence[Mapping[str, Any]] | None = None,
     manifest_path: Path | None = None,
     lockfile_path: Path = DEFAULT_LOCKFILE_PATH,
+    require_manifest: bool = False,
+    precomputed_shas: dict[str, str] | None = None,
 ) -> GateSuiteResult:
     """Suite 6: Verify 0 terms_status='red' or copyleft SPDX, NC datasets marked commercial_safe=False,
     0 commercial headnote leaks, and manifest.json SHA-256 partition integrity.
@@ -420,44 +500,27 @@ def check_licensing_and_provenance(
         errors.append(f"Lockfile validation failed: {exc}")
 
     for rec in records or []:
-        doc_id = str(rec.get("doc_id") or rec.get("case_id") or "<unknown>")
-        terms = str(rec.get("terms_status") or "").strip().lower()
-        lic = str(rec.get("license_spdx") or "").strip()
-        src_id = str(rec.get("source_id") or "").strip().lower()
-        src_url = str(rec.get("source_url") or "").strip()
-        sha = str(rec.get("text_sha256") or "").strip()
-        comm_safe = bool(rec.get("commercial_safe", True))
-        text = str(rec.get("text") or "")
+        _check_licensing_record(rec, errors)
 
-        if terms == "red":
-            errors.append(f"Record {doc_id!r} carries prohibited terms_status='red'.")
-        if _BANNED_LICENSE_RE.match(lic):
-            errors.append(f"Record {doc_id!r} carries banned/unknown license_spdx={lic!r}.")
-        if not src_id or not src_url or not sha:
-            errors.append(f"Record {doc_id!r} is missing mandatory provenance (source_id/source_url/text_sha256).")
-        if (
-            src_id in ("ddl_81m", "ddl_district", "ddl-district", "ildc", "ildc_research", "ildc-research")
-            or is_non_commercial_license(lic)
-            or terms == "non_commercial_only"
-        ) and comm_safe:
-            errors.append(
-                f"Non-commercial record {doc_id!r} (source={src_id}, license={lic}) illegally marked commercial_safe=True."
-            )
-        if _COMMERCIAL_HEADNOTE_RE.search(text):
-            errors.append(
-                f"Record {doc_id!r} contains proprietary reporter headnote signature (EBC v. Modak violation)."
-            )
-
-    if manifest_path is not None and manifest_path.is_file():
+    if require_manifest and (manifest_path is None or not manifest_path.is_file()):
+        errors.append(f"Required corpus manifest.json is missing: {manifest_path}")
+    elif manifest_path is not None and manifest_path.is_file():
         manifest = load_manifest(manifest_path)
         base_dir = manifest_path.parent
         for ds_name, ds in manifest.datasets.items():
             if ds_name == "district_court" and ds.commercial_safe:
                 errors.append("Dataset 'district_court' in manifest.json must have commercial_safe=False.")
             for part in ds.partitions:
-                pfile = base_dir / part.s3_key
+                pfile = _resolve_local_partition_file(base_dir, part.s3_key)
                 if not pfile.is_file():
                     errors.append(f"Manifest partition file missing: {pfile}")
+                elif not part.sha256 or not part.sha256.strip():
+                    errors.append(f"Manifest partition missing SHA-256 checksum for {part.s3_key}")
+                elif precomputed_shas is not None:
+                    actual_sha = _sha256_file(pfile)
+                    precomputed_shas[part.s3_key] = actual_sha
+                    if actual_sha.lower() != part.sha256.strip().lower():
+                        errors.append(f"Manifest partition SHA-256 mismatch for {part.s3_key}")
                 elif not verify_partition_sha256(pfile, part.sha256):
                     errors.append(f"Manifest partition SHA-256 mismatch for {part.s3_key}")
 
@@ -503,8 +566,221 @@ def check_owasp_llm01(
     return GateSuiteResult(rule_id="GATE_OWASP_LLM01", passed=not errors, errors=errors)
 
 
-def collect_artifact_sha256s(data_dir: Path) -> dict[str, str]:
-    """Compute SHA-256 checksums for `nyaya-core.sqlite`, `manifest.json`, and all Parquet partitions."""
+def check_lance_tables(
+    lancedb_dir: Path,
+    *,
+    expected_tables: set[str] | frozenset[str] | None = None,
+    delta_mode: bool = False,
+    require_all_non_empty: bool = True,
+) -> GateSuiteResult:
+    """Verify LanceDB directory, expected tables, non-zero row counts, and FTS indexes."""
+    errors: list[str] = []
+    if not lancedb_dir.is_dir():
+        return GateSuiteResult(
+            rule_id="GATE_LANCE",
+            passed=False,
+            errors=[f"Required LanceDB directory is missing: {lancedb_dir}"],
+        )
+
+    if expected_tables is not None:
+        req_tables = set(expected_tables)
+    elif delta_mode:
+        req_tables = {"sc_chunks", "hc_hot_chunks"}
+    else:
+        req_tables = set(ALL_LANCE_TABLES)
+
+    try:
+        db: Any = lancedb.connect(str(lancedb_dir))
+        if hasattr(db, "list_tables"):
+            res = db.list_tables()
+            existing = set(getattr(res, "tables", res))
+        else:
+            existing = set(db.table_names())
+    except Exception as exc:
+        return GateSuiteResult(
+            rule_id="GATE_LANCE",
+            passed=False,
+            errors=[f"Failed to connect to LanceDB {lancedb_dir}: {exc}"],
+        )
+
+    missing = sorted(req_tables - existing)
+    if missing:
+        errors.append(f"Missing required LanceDB tables: {missing}")
+
+    for tname in sorted(req_tables & existing):
+        try:
+            tbl: Any = db.open_table(tname)
+            cnt = int(tbl.count_rows())
+        except Exception as exc:
+            errors.append(f"Failed to inspect LanceDB table {tname!r}: {exc}")
+            continue
+
+        must_non_empty = require_all_non_empty or (tname in _CORE_LANCE_TABLES)
+        if must_non_empty and cnt <= 0:
+            errors.append(f"LanceDB table {tname!r} is empty (count={cnt}).")
+
+        if cnt > 0 and hasattr(tbl, "list_indices"):
+            try:
+                indices = list(tbl.list_indices())
+            except Exception as exc:
+                errors.append(f"Failed to list indices for LanceDB table {tname!r}: {exc}")
+                continue
+            has_fts = any(
+                str(getattr(idx, "index_type", "")).upper() == "FTS"
+                or "fts" in str(getattr(idx, "name", "")).lower()
+                for idx in indices
+            )
+            if not has_fts:
+                errors.append(
+                    f"LanceDB table {tname!r} has {cnt} rows but is missing an FTS index."
+                )
+
+    return GateSuiteResult(rule_id="GATE_LANCE", passed=not errors, errors=errors)
+
+
+_HC_PART_RE = re.compile(r"court=([^/]+)/decade=([^/.]+)")
+_DC_PART_RE = re.compile(r"state=([^/]+)/year=([^/.]+)")
+
+
+def _partition_logical_key(part: PartitionEntry) -> tuple[Any, ...]:
+    rel_key = _RELEASE_PREFIX_RE.sub("", part.s3_key.lstrip("/"))
+    hc_match = _HC_PART_RE.search(rel_key)
+    if hc_match or (part.court_code and part.court_code != "SCI"):
+        court = part.court_code or (hc_match.group(1) if hc_match else "")
+        decade = (
+            hc_match.group(2)
+            if hc_match
+            else (f"{(int(part.year_min) // 10) * 10}s" if part.year_min else "unknown")
+        )
+        return ("hc", court, decade)
+    dc_match = _DC_PART_RE.search(rel_key)
+    if part.state_code or dc_match:
+        state = part.state_code or (dc_match.group(1) if dc_match else "")
+        yr = dc_match.group(2) if dc_match else str(part.year_min or part.year_max or "unknown")
+        return ("dc", state, yr)
+    if part.forum_code:
+        return ("tribunal", part.forum_code)
+    if part.regulator_code:
+        return ("regulator", part.regulator_code)
+    if part.court_code == "SCI" or "parquet/supreme_court/" in rel_key:
+        return ("sc", Path(rel_key).name)
+    return ("__s3_key__", rel_key)
+
+
+def _dataset_row_total(ds: Any) -> int:
+    part_sum = sum(int(p.rows or 0) for p in ds.partitions)
+    return max(int(ds.row_count or 0), part_sum)
+
+
+def check_baseline_regression(
+    *,
+    manifest_path: Path | None,
+    baseline_manifest: CorpusManifest | Path,
+    lancedb_dir: Path | None = None,
+    delta_mode: bool = False,
+    min_retention_ratio: float = 0.90,
+    allow_regression: bool = False,
+) -> GateSuiteResult:
+    """Verify candidate (or simulated delta-merged) corpus does not regress vs baseline."""
+    if allow_regression:
+        return GateSuiteResult(rule_id="GATE_ANTI_REGRESSION", passed=True, errors=[])
+
+    errors: list[str] = []
+    try:
+        baseline = (
+            baseline_manifest
+            if isinstance(baseline_manifest, CorpusManifest)
+            else load_manifest(Path(baseline_manifest))
+        )
+    except Exception as exc:
+        return GateSuiteResult(
+            rule_id="GATE_ANTI_REGRESSION",
+            passed=False,
+            errors=[f"Failed to load baseline_manifest: {exc}"],
+        )
+
+    if manifest_path is None or not manifest_path.is_file():
+        return GateSuiteResult(
+            rule_id="GATE_ANTI_REGRESSION",
+            passed=False,
+            errors=[f"Cannot verify anti-regression: missing candidate manifest {manifest_path}"],
+        )
+
+    candidate = load_manifest(manifest_path)
+    ratio = max(0.0, float(min_retention_ratio))
+
+    if not delta_mode:
+        for ds_name, base_ds in baseline.datasets.items():
+            base_rows = _dataset_row_total(base_ds)
+            if base_rows <= 0:
+                continue
+            cand_ds = candidate.datasets.get(ds_name)
+            if cand_ds is None:
+                errors.append(
+                    f"Baseline dataset {ds_name!r} (rows={base_rows}) is missing from candidate manifest."
+                )
+                continue
+            cand_rows = _dataset_row_total(cand_ds)
+            min_allowed = int(base_rows * ratio)
+            if cand_rows < min_allowed:
+                errors.append(
+                    f"Dataset {ds_name!r} regressed from {base_rows} to {cand_rows} rows "
+                    f"(< {ratio:.0%} retention floor of {min_allowed})."
+                )
+
+        if baseline.lancedb_tables and lancedb_dir is not None and lancedb_dir.is_dir():
+            try:
+                db: Any = lancedb.connect(str(lancedb_dir))
+                res = db.list_tables() if hasattr(db, "list_tables") else db.table_names()
+                existing = set(getattr(res, "tables", res))
+                for tname in sorted(baseline.lancedb_tables):
+                    if tname not in existing:
+                        errors.append(f"Baseline LanceDB table {tname!r} missing in full mode.")
+                    else:
+                        cnt = int(db.open_table(tname).count_rows())
+                        if cnt <= 0:
+                            errors.append(f"Baseline LanceDB table {tname!r} is empty in full mode.")
+            except Exception as exc:
+                errors.append(f"Failed to verify baseline LanceDB tables: {exc}")
+    else:
+        for ds_name, cand_ds in candidate.datasets.items():
+            base_ds_opt = baseline.datasets.get(ds_name)
+            if base_ds_opt is None:
+                continue
+            base_by_key = {_partition_logical_key(p): p for p in base_ds_opt.partitions}
+            cand_by_key = {_partition_logical_key(p): p for p in cand_ds.partitions}
+
+            overlap_base_rows = sum(
+                int(base_by_key[k].rows or 0) for k in cand_by_key if k in base_by_key
+            )
+            overlap_cand_rows = sum(
+                int(cand_by_key[k].rows or 0) for k in cand_by_key if k in base_by_key
+            )
+            if overlap_base_rows > 0 and overlap_cand_rows < int(overlap_base_rows * ratio):
+                errors.append(
+                    f"Delta dataset {ds_name!r} overlapping partitions regressed from "
+                    f"{overlap_base_rows} to {overlap_cand_rows} rows (< {ratio:.0%} floor)."
+                )
+
+            merged_by_key = dict(base_by_key)
+            merged_by_key.update(cand_by_key)
+            merged_rows = sum(int(p.rows or 0) for p in merged_by_key.values())
+            base_rows = _dataset_row_total(base_ds_opt)
+            if base_rows > 0 and merged_rows < int(base_rows * ratio):
+                errors.append(
+                    f"Delta-merged dataset {ds_name!r} regressed from {base_rows} to {merged_rows} rows "
+                    f"(< {ratio:.0%} retention floor)."
+                )
+
+    return GateSuiteResult(rule_id="GATE_ANTI_REGRESSION", passed=not errors, errors=errors)
+
+
+def collect_artifact_sha256s(
+    data_dir: Path,
+    *,
+    precomputed_shas: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Compute SHA-256 checksums for `nyaya-core.sqlite`, `manifest.json`, Parquet partitions, and `lancedb/`."""
     checksums: dict[str, str] = {}
     sqlite_path = data_dir / "nyaya-core.sqlite"
     if sqlite_path.is_file():
@@ -515,9 +791,17 @@ def collect_artifact_sha256s(data_dir: Path) -> dict[str, str]:
         manifest = load_manifest(manifest_path)
         for ds in manifest.datasets.values():
             for part in ds.partitions:
-                pfile = data_dir / part.s3_key
+                if precomputed_shas is not None and part.s3_key in precomputed_shas:
+                    checksums[part.s3_key] = precomputed_shas[part.s3_key]
+                    continue
+                pfile = _resolve_local_partition_file(data_dir, part.s3_key)
                 if pfile.is_file():
                     checksums[part.s3_key] = _sha256_file(pfile)
+    lancedb_dir = data_dir / "lancedb"
+    if lancedb_dir.is_dir():
+        for fpath in sorted(p for p in lancedb_dir.rglob("*") if p.is_file()):
+            rel = f"lancedb/{fpath.relative_to(lancedb_dir).as_posix()}"
+            checksums[rel] = _sha256_file(fpath)
     return checksums
 
 
@@ -569,33 +853,54 @@ def _resolve_landmark_pdf_url(
 
 
 def _fetch_s3_pdf_bytes(url: str) -> bytes:
-    with httpx.Client(follow_redirects=False, timeout=30.0) as client:
-        with client.stream("GET", url) as resp:
-            resp.raise_for_status()
-            cl_raw = resp.headers.get("Content-Length")
-            if cl_raw is not None:
-                try:
-                    cl_int = int(cl_raw)
-                except ValueError:
-                    cl_int = -1
-                if cl_int > _LANDMARK_MAX_PDF_BYTES:
-                    raise ValueError(
-                        f"Landmark PDF Content-Length {cl_int} exceeds 200 MiB cap."
-                    )
-            buf = bytearray()
-            for chunk in resp.iter_bytes(65_536):
-                if not chunk:
-                    continue
-                buf.extend(chunk)
-                if len(buf) > _LANDMARK_MAX_PDF_BYTES:
-                    raise ValueError("Streamed landmark PDF exceeds 200 MiB size limit.")
-            return bytes(buf)
+    timeout = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            with httpx.Client(follow_redirects=False, timeout=timeout) as client:
+                with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    cl_raw = resp.headers.get("Content-Length")
+                    if cl_raw is not None:
+                        try:
+                            cl_int = int(cl_raw)
+                        except ValueError:
+                            cl_int = -1
+                        if cl_int > _LANDMARK_MAX_PDF_BYTES:
+                            raise ValueError(
+                                f"Landmark PDF Content-Length {cl_int} exceeds 200 MiB cap."
+                            )
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(65_536):
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > _LANDMARK_MAX_PDF_BYTES:
+                            raise ValueError("Streamed landmark PDF exceeds 200 MiB size limit.")
+                    return bytes(buf)
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            if code != 429 and code < 500:
+                raise
+            last_exc = exc
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_exc = exc
+
+        if attempt < 2:
+            delay = (0.5 * (2**attempt)) + random.uniform(0.0, 0.25)
+            time.sleep(delay)
+
+    assert last_exc is not None
+    raise last_exc
 
 
-def _measure_lancedb_landmark_lengths(lancedb_dir: Path) -> dict[str, int]:
+def _measure_lancedb_landmarks_and_urls(
+    lancedb_dir: Path,
+) -> tuple[dict[str, int], dict[str, list[str]]]:
     lengths: dict[str, int] = {cite: 0 for cite, _ in _LANDMARK_SPECS}
+    urls: dict[str, list[str]] = {cite: [] for cite, _ in _LANDMARK_SPECS}
     if not lancedb_dir.is_dir():
-        return lengths
+        return lengths, urls
     try:
         db: Any = lancedb.connect(str(lancedb_dir))
         if hasattr(db, "list_tables"):
@@ -604,14 +909,18 @@ def _measure_lancedb_landmark_lengths(lancedb_dir: Path) -> dict[str, int]:
         else:
             table_names = set(db.table_names())
         if "sc_chunks" not in table_names:
-            return lengths
+            return lengths, urls
 
         tbl: Any = db.open_table("sc_chunks")
         schema_cols = set(tbl.schema.names)
         if "text" not in schema_cols:
-            return lengths
+            return lengths, urls
 
-        select_cols = [c for c in ("case_id", "air_citation", "scc_citation", "text") if c in schema_cols]
+        select_cols = [
+            c
+            for c in ("case_id", "air_citation", "scc_citation", "text", "source_url")
+            if c in schema_cols
+        ]
         for cite, default_case_id in _LANDMARK_SPECS:
             clauses: list[str] = []
             if "case_id" in schema_cols:
@@ -631,13 +940,23 @@ def _measure_lancedb_landmark_lengths(lancedb_dir: Path) -> dict[str, int]:
                 .to_list()
             )
             by_case: dict[str, int] = {}
+            seen_urls: set[str] = set()
             for row in rows:
                 cid = str(row.get("case_id") or default_case_id)
                 by_case[cid] = by_case.get(cid, 0) + len(str(row.get("text") or ""))
+                src_u = str(row.get("source_url") or "").strip()
+                if src_u and src_u not in seen_urls:
+                    seen_urls.add(src_u)
+                    urls[cite].append(src_u)
             if by_case:
                 lengths[cite] = max(lengths[cite], max(by_case.values()))
     except Exception as exc:
         log.warning("Failed to measure landmark lengths from LanceDB %s: %s", lancedb_dir, exc)
+    return lengths, urls
+
+
+def _measure_lancedb_landmark_lengths(lancedb_dir: Path) -> dict[str, int]:
+    lengths, _ = _measure_lancedb_landmarks_and_urls(lancedb_dir)
     return lengths
 
 
@@ -649,71 +968,92 @@ def collect_landmark_char_lengths(
 ) -> dict[str, int]:
     """Measure landmark judgment character lengths from local LanceDB/SQLite and S3 PDFs."""
     root = Path(data_dir)
-    lengths = _measure_lancedb_landmark_lengths(root / "lancedb")
+    lengths, lance_urls = _measure_lancedb_landmarks_and_urls(root / "lancedb")
+    loader = pdf_bytes_loader or _fetch_s3_pdf_bytes
 
     sqlite_path = root / "nyaya-core.sqlite"
-    if not sqlite_path.is_file():
-        return lengths
+    if sqlite_path.is_file():
+        con = sqlite3.connect(sqlite_path)
+        con.row_factory = sqlite3.Row
+        try:
+            cols = {
+                str(r["name"])
+                for r in con.execute("PRAGMA table_info(judgments_meta)").fetchall()
+            }
+            if cols:
+                where_parts: list[str] = []
+                has_case_id = "case_id" in cols
+                has_air = "air_citation" in cols
+                has_scc = "scc_citation" in cols
+                if has_case_id:
+                    where_parts.append("case_id = ?")
+                if has_air:
+                    where_parts.append("lower(coalesce(air_citation, '')) = lower(?)")
+                if has_scc:
+                    where_parts.append("lower(coalesce(scc_citation, '')) = lower(?)")
+                select_fields: list[str] = []
+                if "snippet" in cols:
+                    select_fields.append("snippet")
+                for col_name in ("pdf_s3_bucket", "pdf_s3_key", "source_url"):
+                    if col_name in cols:
+                        select_fields.append(col_name)
+                if where_parts and select_fields:
+                    query = (
+                        f"SELECT {', '.join(select_fields)} FROM judgments_meta "
+                        f"WHERE {' OR '.join(where_parts)}"
+                    )
+                    for cite, default_case_id in _LANDMARK_SPECS:
+                        params: list[str] = []
+                        if has_case_id:
+                            params.append(default_case_id)
+                        if has_air:
+                            params.append(cite)
+                        if has_scc:
+                            params.append(cite)
+                        rows = con.execute(query, params).fetchall()
 
-    con = sqlite3.connect(sqlite_path)
-    con.row_factory = sqlite3.Row
-    try:
-        cols = {
-            str(r["name"])
-            for r in con.execute("PRAGMA table_info(judgments_meta)").fetchall()
-        }
-        if not cols:
-            return lengths
+                        if "snippet" in cols:
+                            for row in rows:
+                                snip_len = len(str(row["snippet"] or ""))
+                                if snip_len > lengths[cite]:
+                                    lengths[cite] = snip_len
 
-        where_parts: list[str] = []
-        has_case_id = "case_id" in cols
-        has_air = "air_citation" in cols
-        has_scc = "scc_citation" in cols
-        if has_case_id:
-            where_parts.append("case_id = ?")
-        if has_air:
-            where_parts.append("lower(coalesce(air_citation, '')) = lower(?)")
-        if has_scc:
-            where_parts.append("lower(coalesce(scc_citation, '')) = lower(?)")
-        if not where_parts:
-            return lengths
+                        if lengths[cite] >= _LANDMARK_MIN_CHARS or not fetch_s3_pdfs:
+                            continue
 
-        select_fields: list[str] = []
-        if "snippet" in cols:
-            select_fields.append("snippet")
-        for col_name in ("pdf_s3_bucket", "pdf_s3_key", "source_url"):
-            if col_name in cols:
-                select_fields.append(col_name)
-        if not select_fields:
-            return lengths
+                        for row in rows:
+                            bucket = row["pdf_s3_bucket"] if "pdf_s3_bucket" in cols else None
+                            key = row["pdf_s3_key"] if "pdf_s3_key" in cols else None
+                            src_url = row["source_url"] if "source_url" in cols else None
+                            pdf_url = _resolve_landmark_pdf_url(bucket, key, src_url)
+                            if pdf_url is None:
+                                continue
+                            try:
+                                pdf_bytes = loader(pdf_url)
+                                extracted = extract_pdf_bytes(
+                                    pdf_bytes,
+                                    max_bytes=_LANDMARK_MAX_PDF_BYTES,
+                                    max_pages=_LANDMARK_MAX_PDF_PAGES,
+                                )
+                                lengths[cite] = max(lengths[cite], len(extracted.full_text))
+                            except Exception as exc:
+                                log.warning(
+                                    "Failed to fetch/extract landmark PDF for %s from %s: %s",
+                                    cite,
+                                    pdf_url,
+                                    exc,
+                                )
+                            if lengths[cite] >= _LANDMARK_MIN_CHARS:
+                                break
+        finally:
+            con.close()
 
-        query = f"SELECT {', '.join(select_fields)} FROM judgments_meta WHERE {' OR '.join(where_parts)}"
-        loader = pdf_bytes_loader or _fetch_s3_pdf_bytes
-
-        for cite, default_case_id in _LANDMARK_SPECS:
-            params: list[str] = []
-            if has_case_id:
-                params.append(default_case_id)
-            if has_air:
-                params.append(cite)
-            if has_scc:
-                params.append(cite)
-            rows = con.execute(query, params).fetchall()
-
-            if "snippet" in cols:
-                for row in rows:
-                    snip_len = len(str(row["snippet"] or ""))
-                    if snip_len > lengths[cite]:
-                        lengths[cite] = snip_len
-
-            if lengths[cite] >= _LANDMARK_MIN_CHARS or not fetch_s3_pdfs:
+    if fetch_s3_pdfs:
+        for cite, _ in _LANDMARK_SPECS:
+            if lengths[cite] >= _LANDMARK_MIN_CHARS:
                 continue
-
-            for row in rows:
-                bucket = row["pdf_s3_bucket"] if "pdf_s3_bucket" in cols else None
-                key = row["pdf_s3_key"] if "pdf_s3_key" in cols else None
-                src_url = row["source_url"] if "source_url" in cols else None
-                pdf_url = _resolve_landmark_pdf_url(bucket, key, src_url)
+            for src_url in lance_urls.get(cite, ()):
+                pdf_url = _resolve_landmark_pdf_url(None, None, src_url)
                 if pdf_url is None:
                     continue
                 try:
@@ -726,17 +1066,35 @@ def collect_landmark_char_lengths(
                     lengths[cite] = max(lengths[cite], len(extracted.full_text))
                 except Exception as exc:
                     log.warning(
-                        "Failed to fetch/extract landmark PDF for %s from %s: %s",
+                        "Failed to fetch/extract LanceDB landmark PDF for %s from %s: %s",
                         cite,
                         pdf_url,
                         exc,
                     )
                 if lengths[cite] >= _LANDMARK_MIN_CHARS:
                     break
-    finally:
-        con.close()
 
     return lengths
+
+
+def _iter_sqlite_record_batches(
+    con: sqlite3.Connection,
+    batch_size: int = 2000,
+) -> Any:
+    for sql in (
+        "SELECT p.doc_id, p.text, p.text_sha256, p.source_id, p.source_url, p.commercial_safe, "
+        "s.license_spdx, s.terms_status "
+        "FROM provisions p JOIN sources s ON p.source_id = s.source_id",
+        "SELECT jm.case_id AS doc_id, jm.title AS text, jm.text_sha256, jm.source_id, "
+        "jm.source_url, jm.commercial_safe, s.license_spdx, s.terms_status "
+        "FROM judgments_meta jm JOIN sources s ON jm.source_id = s.source_id",
+    ):
+        cur = con.execute(sql)
+        while True:
+            rows = cur.fetchmany(batch_size)
+            if not rows:
+                break
+            yield [dict(r) for r in rows]
 
 
 def run_quality_gate(
@@ -746,15 +1104,22 @@ def run_quality_gate(
     landmark_char_lengths: Mapping[str, int] | None = None,
     fetch_s3_landmarks: bool = True,
     write_gate_pass: bool = True,
+    baseline_manifest: CorpusManifest | Path | None = None,
+    delta_mode: bool = False,
+    expected_lance_tables: set[str] | None = None,
+    min_retention_ratio: float = 0.90,
+    allow_regression: bool = False,
 ) -> GateReport:
     """Run all Legal Integrity Gate suites against `data_dir` (and checked-in YAML tables).
 
     When `passed` is True and `data_dir` is supplied with `write_gate_pass=True`,
     writes signed `gate-pass.json` binding exact artifact SHA-256 digests.
+    Unlinks any stale `gate-pass.json` whenever the gate fails.
     """
     root = Path(data_dir) if data_dir is not None else None
     sqlite_path = (root / "nyaya-core.sqlite") if root is not None else None
     manifest_path = (root / "manifest.json") if root is not None else None
+    lancedb_dir = (root / "lancedb") if root is not None else None
 
     resolved_landmark_lengths: dict[str, int] | None = (
         dict(landmark_char_lengths) if landmark_char_lengths is not None else None
@@ -765,28 +1130,31 @@ def run_quality_gate(
             fetch_s3_pdfs=fetch_s3_landmarks,
         )
 
-    db_records: list[dict[str, Any]] = []
     db_amendments: list[dict[str, Any]] | None = None
     db_concordance: list[dict[str, Any]] | None = None
     db_invalidations: list[dict[str, Any]] | None = None
+
+    quality_errors: list[str] = []
+    licensing_record_errors: list[str] = []
+    exclusion_errors: list[str] = []
+    owasp_errors: list[str] = []
 
     if sqlite_path is not None and sqlite_path.is_file():
         con = sqlite3.connect(sqlite_path)
         con.row_factory = sqlite3.Row
         try:
-            for r in con.execute(
-                "SELECT p.doc_id, p.text, p.text_sha256, p.source_id, p.source_url, p.commercial_safe, "
-                "s.license_spdx, s.terms_status "
-                "FROM provisions p JOIN sources s ON p.source_id = s.source_id"
-            ).fetchall():
-                db_records.append(dict(r))
-
-            for r in con.execute(
-                "SELECT jm.case_id AS doc_id, jm.title AS text, jm.text_sha256, jm.source_id, "
-                "jm.source_url, jm.commercial_safe, s.license_spdx, s.terms_status "
-                "FROM judgments_meta jm JOIN sources s ON jm.source_id = s.source_id"
-            ).fetchall():
-                db_records.append(dict(r))
+            for batch in _iter_sqlite_record_batches(con, batch_size=2000):
+                q_res = check_extraction_quality(texts=batch)
+                if not q_res.passed:
+                    quality_errors.extend(q_res.errors)
+                for rec in batch:
+                    _check_licensing_record(rec, licensing_record_errors)
+                ex_res = check_statutory_exclusions(records=batch)
+                if not ex_res.passed:
+                    exclusion_errors.extend(ex_res.errors)
+                ow_res = check_owasp_llm01(records=batch)
+                if not ow_res.passed:
+                    owasp_errors.extend(ow_res.errors)
 
             inval_by_amend_no: dict[int, str] = {}
             for r in con.execute("SELECT target_doc_id, effect FROM judicial_invalidations").fetchall():
@@ -800,7 +1168,7 @@ def run_quality_gate(
                 "SELECT amendment_no, enacted_date, articles_affected FROM provision_amendments "
                 "WHERE target_act_id = 'constitution' AND amendment_no IS NOT NULL"
             ).fetchall()
-            if len(amend_rows) >= 106:
+            if not delta_mode or len(amend_rows) >= 106:
                 db_amendments = [
                     {
                         "number": int(ar["amendment_no"]),
@@ -828,8 +1196,8 @@ def run_quality_gate(
                 "LEFT JOIN provisions pn ON c.new_doc_id = pn.doc_id "
                 "LEFT JOIN acts an ON pn.act_id = an.act_id"
             ).fetchall()
-            if conc_rows:
-                parsed_conc = [
+            if not delta_mode or conc_rows:
+                db_concordance = [
                     {
                         "old_act": "IEA" if str(cr["old_act"]) == "EvidenceAct" else str(cr["old_act"]),
                         "old_ref": str(cr["old_ref"]),
@@ -841,39 +1209,30 @@ def run_quality_gate(
                     }
                     for cr in conc_rows
                 ]
-                if len(parsed_conc) >= len(_GOLDEN_CONCORDANCE_PAIRS):
-                    db_concordance = parsed_conc
-                else:
-                    merged_conc = {
-                        (
-                            ("IEA" if str(r.get("old_act")) == "EvidenceAct" else str(r.get("old_act"))).upper(),
-                            str(r.get("old_ref")).upper(),
-                        ): dict(r)
-                        for r in load_concordance_yaml()
-                    }
-                    for pr in parsed_conc:
-                        merged_conc[(pr["old_act"].upper(), pr["old_ref"].upper())] = pr
-                    db_concordance = list(merged_conc.values())
 
             inv_rows = con.execute(
                 "SELECT target_doc_id, effect FROM judicial_invalidations"
             ).fetchall()
-            if inv_rows:
-                parsed_inv = [dict(ir) for ir in inv_rows]
-                if len(parsed_inv) >= len(_GOLDEN_INVALIDATIONS):
-                    db_invalidations = parsed_inv
-                else:
-                    merged_inv = {
-                        str(r.get("target_doc_id")): dict(r)
-                        for r in load_invalidations_yaml()
-                    }
-                    for ir in parsed_inv:
-                        merged_inv[str(ir["target_doc_id"])] = ir
-                    db_invalidations = list(merged_inv.values())
+            if not delta_mode or inv_rows:
+                db_invalidations = [dict(ir) for ir in inv_rows]
         finally:
             con.close()
 
-    suites = [
+    precomputed_shas: dict[str, str] = {}
+    licensing_suite = check_licensing_and_provenance(
+        records=(),
+        manifest_path=manifest_path,
+        require_manifest=(root is not None),
+        precomputed_shas=precomputed_shas,
+    )
+    if licensing_record_errors:
+        licensing_suite = GateSuiteResult(
+            rule_id="GATE_LICENSING",
+            passed=False,
+            errors=[*licensing_record_errors, *licensing_suite.errors],
+        )
+
+    suites: list[GateSuiteResult] = [
         check_amendments(db_amendments),
         check_concordance(db_concordance),
         check_invalidations(db_invalidations),
@@ -881,19 +1240,57 @@ def run_quality_gate(
             sqlite_path=sqlite_path,
             landmark_char_lengths=resolved_landmark_lengths,
             strict_landmarks=strict_landmarks,
+            require_sqlite=(root is not None and not delta_mode),
         ),
-        check_extraction_quality(texts=db_records),
-        check_licensing_and_provenance(
-            records=db_records,
-            manifest_path=manifest_path,
+        GateSuiteResult(
+            rule_id="GATE_EXTRACTION_QUALITY",
+            passed=not quality_errors,
+            errors=quality_errors,
         ),
-        check_statutory_exclusions(records=db_records),
-        check_owasp_llm01(records=db_records),
+        licensing_suite,
+        GateSuiteResult(
+            rule_id="GATE_STATUTORY_EXCLUSIONS",
+            passed=not exclusion_errors,
+            errors=exclusion_errors,
+        ),
+        GateSuiteResult(
+            rule_id="GATE_OWASP_LLM01",
+            passed=not owasp_errors,
+            errors=owasp_errors,
+        ),
     ]
+
+    if root is not None and lancedb_dir is not None:
+        suites.append(
+            check_lance_tables(
+                lancedb_dir,
+                expected_tables=expected_lance_tables,
+                delta_mode=delta_mode,
+                require_all_non_empty=(
+                    strict_landmarks or delta_mode or expected_lance_tables is not None
+                ),
+            )
+        )
+
+    if root is not None and baseline_manifest is not None:
+        suites.append(
+            check_baseline_regression(
+                manifest_path=manifest_path,
+                baseline_manifest=baseline_manifest,
+                lancedb_dir=lancedb_dir,
+                delta_mode=delta_mode,
+                min_retention_ratio=min_retention_ratio,
+                allow_regression=allow_regression,
+            )
+        )
 
     all_passed = all(s.passed for s in suites)
     checked_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    artifact_shas = collect_artifact_sha256s(root) if root is not None else {}
+    artifact_shas = (
+        collect_artifact_sha256s(root, precomputed_shas=precomputed_shas)
+        if root is not None
+        else {}
+    )
 
     report = GateReport(
         passed=all_passed,
@@ -901,13 +1298,19 @@ def run_quality_gate(
         results=suites,
         artifact_sha256s=artifact_shas,
         landmark_char_lengths=resolved_landmark_lengths or {},
+        strict_landmarks=strict_landmarks,
+        delta_mode=delta_mode,
     )
 
-    if all_passed and write_gate_pass and root is not None:
-        root.mkdir(parents=True, exist_ok=True)
-        (root / "gate-pass.json").write_text(
-            json.dumps(report.to_dict(), indent=2),
-            encoding="utf-8",
-        )
+    if root is not None:
+        gate_pass_path = root / "gate-pass.json"
+        if all_passed and write_gate_pass:
+            root.mkdir(parents=True, exist_ok=True)
+            gate_pass_path.write_text(
+                json.dumps(report.to_dict(), indent=2),
+                encoding="utf-8",
+            )
+        elif not all_passed:
+            gate_pass_path.unlink(missing_ok=True)
 
     return report

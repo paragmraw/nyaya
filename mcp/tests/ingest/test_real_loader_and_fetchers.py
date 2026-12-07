@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from nyaya.ingest.builders.lance_fts import build_lance_fts_tables
 from nyaya.ingest.builders.parquet_compact import build_compacted_parquets
@@ -91,7 +92,7 @@ def test_s3_dattam_pagination_and_year_filtering(tmp_path: Path) -> None:
   <Contents>
     <Key>metadata/parquet/year=2024/court=7_26/bench=dhc/metadata.parquet</Key>
     <ETag>"etag-1"</ETag>
-    <Size>10</Size>
+    <Size>4</Size>
   </Contents>
 </ListBucketResult>"""
 
@@ -101,7 +102,7 @@ def test_s3_dattam_pagination_and_year_filtering(tmp_path: Path) -> None:
   <Contents>
     <Key>metadata/parquet/year=2024/court=27_1/bench=bhc/metadata.parquet</Key>
     <ETag>"etag-2"</ETag>
-    <Size>10</Size>
+    <Size>4</Size>
   </Contents>
 </ListBucketResult>"""
 
@@ -528,3 +529,189 @@ def test_p1_series_grouping_vaquill_cleaning_and_sc_cnr_dedup(tmp_path: Path) ->
         assert " .—" not in ibc14.text
     finally:
         store.close()
+
+
+def test_s3_dattam_re_downloads_missing_file_skips_markers_and_verifies_size(tmp_path: Path) -> None:
+    payload = b"PAR1-valid-bytes"
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>metadata/parquet/year=2024/</Key>
+    <ETag>"dir-marker"</ETag>
+    <Size>0</Size>
+  </Contents>
+  <Contents>
+    <Key>metadata/parquet/year=2024/_SUCCESS</Key>
+    <ETag>"success-marker"</ETag>
+    <Size>0</Size>
+  </Contents>
+  <Contents>
+    <Key>metadata/parquet/year=2024/court=7_26/a.parquet</Key>
+    <ETag>"etag-a"</ETag>
+    <Size>{len(payload)}</Size>
+  </Contents>
+  <Contents>
+    <Key>metadata/parquet/year=2024/court=27_1/b.parquet</Key>
+    <ETag>"etag-b"</ETag>
+    <Size>{len(payload)}</Size>
+  </Contents>
+</ListBucketResult>"""
+
+    downloads: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.params.get("list-type") == "2":
+            return httpx.Response(200, text=xml)
+        downloads.append(req.url.path)
+        return httpx.Response(200, content=payload)
+
+    state = IngestState(tmp_path / "state.sqlite")
+    try:
+        fetcher = DattamS3Fetcher(
+            state=state,
+            http_fetcher=SafeHttpFetcher(
+                allowed_domains=["indian-high-court-judgments.s3.ap-south-1.amazonaws.com"],
+                transport=httpx.MockTransport(handler),
+            ),
+        )
+        res1 = fetcher.sync_bucket(
+            "indian-high-court-judgments",
+            tmp_path,
+            prefixes=["metadata/parquet/"],
+            year_from=2024,
+            year_to=2024,
+        )
+        assert sorted(res1.downloaded_keys) == [
+            "metadata/parquet/year=2024/court=27_1/b.parquet",
+            "metadata/parquet/year=2024/court=7_26/a.parquet",
+        ]
+        assert len(downloads) == 2
+
+        # Delete one file and truncate the other to 0 bytes -> both must be re-downloaded!
+        file_a = tmp_path / "raw/indian-high-court-judgments/metadata/parquet/year=2024/court=7_26/a.parquet"
+        file_b = tmp_path / "raw/indian-high-court-judgments/metadata/parquet/year=2024/court=27_1/b.parquet"
+        file_a.unlink()
+        file_b.write_bytes(b"")
+
+        downloads.clear()
+        res2 = fetcher.sync_bucket(
+            "indian-high-court-judgments",
+            tmp_path,
+            prefixes=["metadata/parquet/"],
+            year_from=2024,
+            year_to=2024,
+        )
+        assert sorted(res2.downloaded_keys) == [
+            "metadata/parquet/year=2024/court=27_1/b.parquet",
+            "metadata/parquet/year=2024/court=7_26/a.parquet",
+        ]
+        assert len(downloads) == 2
+
+        # Path traversal key must be rejected
+        bad_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>metadata/parquet/../../evil.parquet</Key>
+    <ETag>"etag-evil"</ETag>
+    <Size>4</Size>
+  </Contents>
+</ListBucketResult>"""
+        with pytest.raises((ValueError, RuntimeError)):
+            fetcher.sync_bucket(
+                "indian-high-court-judgments",
+                tmp_path,
+                fixture_xml=bad_xml,
+            )
+
+        # Size mismatch raises error
+        mismatch_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>metadata/parquet/year=2024/court=7_26/mismatch.parquet</Key>
+    <ETag>"etag-mm"</ETag>
+    <Size>9999</Size>
+  </Contents>
+</ListBucketResult>"""
+
+        def mismatch_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.params.get("list-type") == "2":
+                return httpx.Response(200, text=mismatch_xml)
+            return httpx.Response(200, content=b"short")
+
+        mm_fetcher = DattamS3Fetcher(
+            state=state,
+            http_fetcher=SafeHttpFetcher(
+                allowed_domains=["indian-high-court-judgments.s3.ap-south-1.amazonaws.com"],
+                transport=httpx.MockTransport(mismatch_handler),
+            ),
+        )
+        with pytest.raises((ValueError, OSError)):
+            mm_fetcher.sync_bucket(
+                "indian-high-court-judgments",
+                tmp_path,
+                prefixes=["metadata/parquet/"],
+                year_from=2024,
+                year_to=2024,
+            )
+    finally:
+        state.close()
+
+
+def test_vaquill_re_downloads_missing_or_empty_local_file_and_parallel_sync(tmp_path: Path) -> None:
+    files_data = {
+        "in_central_legislation.parquet": b"central-v1",
+        "in_maharashtra_legislation.parquet": b"mh-v1",
+        "in_karnataka_legislation.parquet": b"ka-v1",
+        "in_sebi_regulations.parquet": b"sebi-v1",
+        "in_rbi_regulations.parquet": b"rbi-v1",
+        "in_nclt_tribunal_matters.parquet": b"nclt-v1",
+    }
+    nested = {
+        "version": "v2026.08.1",
+        "files": {
+            name: {"sha256": hashlib.sha256(data).hexdigest()}
+            for name, data in files_data.items()
+        },
+    }
+    fetched_paths: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        fetched_paths.append(req.url.path)
+        if req.url.path.endswith("SHA256SUMS.json"):
+            return httpx.Response(200, content=json.dumps(nested).encode("utf-8"))
+        name = req.url.path.rsplit("/", 1)[-1]
+        if name in files_data:
+            return httpx.Response(200, content=files_data[name])
+        return httpx.Response(404)
+
+    state = IngestState(tmp_path / "state.sqlite")
+    try:
+        fetcher = VaquillFetcher(
+            state=state,
+            http_fetcher=SafeHttpFetcher(
+                allowed_domains=["oss-data-in.vaquill.ai"],
+                transport=httpx.MockTransport(handler),
+            ),
+        )
+        res1 = fetcher.sync_packs(tmp_path)
+        assert sorted(res1.downloaded_files) == sorted(files_data.keys())
+
+        # Remove one file and zero out another; keep the other 4 intact
+        vq_dir = tmp_path / "raw/vaquill/v2026.08.1"
+        (vq_dir / "in_central_legislation.parquet").unlink()
+        (vq_dir / "in_rbi_regulations.parquet").write_bytes(b"")
+
+        fetched_paths.clear()
+        res2 = fetcher.sync_packs(tmp_path)
+        assert sorted(res2.downloaded_files) == [
+            "in_central_legislation.parquet",
+            "in_rbi_regulations.parquet",
+        ]
+        assert len(res2.skipped_unchanged) == 4
+        assert (vq_dir / "in_central_legislation.parquet").read_bytes() == b"central-v1"
+        assert (vq_dir / "in_rbi_regulations.parquet").read_bytes() == b"rbi-v1"
+    finally:
+        state.close()

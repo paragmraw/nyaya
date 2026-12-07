@@ -367,16 +367,25 @@ def fetch_bucket_cause_lists_text(
     if settings.bucket_access_key_id and settings.bucket_secret_access_key and settings.bucket_endpoint:
         try:
             import boto3  # type: ignore[import-untyped]
+            from botocore.config import Config  # type: ignore[import-untyped]
 
             ep = settings.bucket_endpoint.strip()
             if "://" not in ep:
                 ep = f"https://{ep}"
+            addressing_style = "virtual" if settings.bucket_url_style == "vhost" else "path"
+            boto_cfg = Config(
+                connect_timeout=10,
+                read_timeout=30,
+                retries={"max_attempts": 3, "mode": "adaptive"},
+                s3={"addressing_style": addressing_style},
+            )
             s3 = boto3.client(
                 "s3",
                 endpoint_url=ep,
                 aws_access_key_id=settings.bucket_access_key_id,
                 aws_secret_access_key=settings.bucket_secret_access_key,
                 region_name=settings.bucket_region or "auto",
+                config=boto_cfg,
             )
             obj = s3.get_object(Bucket=settings.bucket_name, Key=_BUCKET_CACHE_KEY_PREFIX)
             body = obj["Body"].read()

@@ -5,6 +5,7 @@ and e-Gazette subordinate legislation records.
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -34,6 +35,7 @@ def _validate_source_url(url: str) -> str:
     return cleaned
 
 
+@functools.lru_cache(maxsize=1)
 def _court_lookup() -> dict[str, dict[str, Any]]:
     lookup: dict[str, dict[str, Any]] = {}
     for entry in load_courts_yaml():

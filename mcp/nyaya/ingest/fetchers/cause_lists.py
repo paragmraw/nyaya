@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
+import socket
 import ssl
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date as Date
@@ -91,6 +94,7 @@ _ALLOWED_PORTAL_HOSTS: frozenset[str] = frozenset(
         "delhihighcourt.nic.in",
         "bombayhighcourt.gov.in",
         "nclat.nic.in",
+        "efiling.nclat.gov.in",
         "nclt.gov.in",
         "www.greentribunal.gov.in",
         "greentribunal.gov.in",
@@ -516,6 +520,22 @@ def _fixture_entries(target_date: Date) -> list[CauseListEntry]:
     ]
 
 
+def _is_permanent_connect_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (socket.gaierror, ssl.SSLCertVerificationError)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _is_legacy_renegotiation_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "renegotiation" in msg or "unsafe_legacy" in msg
+
+
 class CauseListPortalFetcher:
     """Official CAPTCHA-free daily cause-list crawler with ``robots.txt`` audit and fault isolation."""
 
@@ -527,12 +547,24 @@ class CauseListPortalFetcher:
         user_agent: str = DEFAULT_USER_AGENT,
         target_date: Date | None = None,
         max_pdfs_per_portal: int = 15,
+        max_retries: int = 2,
+        retry_backoff_s: float = 1.0,
+        max_bytes: int = MAX_PORTAL_PDF_BYTES,
     ) -> None:
         self._transport = transport
         self.timeout_s = float(timeout_s)
+        self.timeout = httpx.Timeout(
+            connect=min(10.0, self.timeout_s),
+            read=self.timeout_s,
+            write=10.0,
+            pool=10.0,
+        )
         self.user_agent = user_agent
         self.target_date = target_date or Date.today()
         self.max_pdfs_per_portal = max(1, int(max_pdfs_per_portal))
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self.max_bytes = max(1, int(max_bytes))
         self._robots_cache: dict[str, RobotFileParser | _DisallowAllRobots | None] = {}
         self.robots_audited: dict[str, str] = {}
 
@@ -566,27 +598,89 @@ class CauseListPortalFetcher:
             return True
         return bool(policy.can_fetch(self.user_agent, url))
 
+    def _stream_checked_once(
+        self,
+        client: httpx.Client,
+        url: str,
+        *,
+        initial_host: str,
+        max_bytes: int,
+    ) -> httpx.Response:
+        current = _validate_portal_url(url, initial_host=initial_host)
+        for _ in range(4):
+            if not self._audit_robots(client, current):
+                raise PermissionError(f"Disallowed by robots.txt: {current}")
+            with client.stream("GET", current, headers={"User-Agent": self.user_agent}) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("Location")
+                    if not loc:
+                        raise ValueError(f"Redirect missing Location for {current}")
+                    current = _validate_portal_url(urljoin(current, loc), initial_host=initial_host)
+                    continue
+                resp.raise_for_status()
+                cl_raw = (resp.headers.get("Content-Length") or "").strip()
+                if cl_raw.isdigit() and int(cl_raw) > max_bytes:
+                    raise ValueError(f"Response from {current} exceeded max_bytes ({max_bytes})")
+                buf = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise ValueError(f"Response from {current} exceeded max_bytes ({max_bytes})")
+                return httpx.Response(
+                    status_code=resp.status_code,
+                    headers=resp.headers,
+                    content=bytes(buf),
+                    request=resp.request,
+                )
+        raise ValueError(f"Exceeded max redirects for {url}")
+
     def _fetch_checked(
         self,
         client: httpx.Client,
         url: str,
         *,
         initial_host: str,
+        max_bytes: int | None = None,
     ) -> httpx.Response:
-        current = _validate_portal_url(url, initial_host=initial_host)
-        for _ in range(4):
-            if not self._audit_robots(client, current):
-                raise PermissionError(f"Disallowed by robots.txt: {current}")
-            resp = client.get(current, headers={"User-Agent": self.user_agent})
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("Location")
-                if not loc:
-                    raise ValueError(f"Redirect missing Location for {current}")
-                current = _validate_portal_url(urljoin(current, loc), initial_host=initial_host)
-                continue
-            resp.raise_for_status()
-            return resp
-        raise ValueError(f"Exceeded max redirects for {url}")
+        cap = self.max_bytes if max_bytes is None else max_bytes
+        retryable_excs = (
+            httpx.TimeoutException,
+            httpx.RemoteProtocolError,
+            httpx.ReadError,
+            httpx.ConnectError,
+        )
+        for attempt in range(self.max_retries + 1):
+            try:
+                return self._stream_checked_once(
+                    client,
+                    url,
+                    initial_host=initial_host,
+                    max_bytes=cap,
+                )
+            except (PermissionError, ValueError, ssl.SSLError):
+                raise
+            except retryable_excs as exc:
+                if _is_permanent_connect_error(exc) or attempt >= self.max_retries:
+                    raise
+                delay = self.retry_backoff_s * (2**attempt) * (1.0 + random.uniform(0.0, 0.25))
+                if delay > 0:
+                    time.sleep(delay)
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if (status != 429 and not (500 <= status < 600)) or attempt >= self.max_retries:
+                    raise
+                delay = self.retry_backoff_s * (2**attempt) * (1.0 + random.uniform(0.0, 0.25))
+                ra = (exc.response.headers.get("Retry-After") or "").strip()
+                if ra:
+                    try:
+                        delay = max(delay, min(float(ra), 60.0))
+                    except ValueError:
+                        pass
+                if delay > 0:
+                    time.sleep(delay)
+        raise RuntimeError(f"Unreachable retry loop exit for {url!r}")  # pragma: no cover
 
     def _fetch_portal(
         self,
@@ -673,19 +767,41 @@ class CauseListPortalFetcher:
             all_entries = _fixture_entries(self.target_date)
         else:
             target_portals = tuple(portals) if portals is not None else CAUSE_LIST_PORTALS
-            with httpx.Client(
-                transport=self._transport,
-                timeout=self.timeout_s,
-                follow_redirects=False,
-            ) as client:
+            client_kwargs: dict[str, Any] = {
+                "transport": self._transport,
+                "timeout": self.timeout,
+                "follow_redirects": False,
+            }
+            if self._transport is None:
+                ssl_ctx = ssl.create_default_context()
+                legacy_opt = getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0)
+                if legacy_opt:
+                    ssl_ctx.options |= legacy_opt
+                client_kwargs["verify"] = ssl_ctx
+            with httpx.Client(**client_kwargs) as client:
                 for portal in target_portals:
                     try:
                         portal_entries = self._fetch_portal(client, portal)
                         all_entries.extend(portal_entries)
                         by_forum[portal.court] = by_forum.get(portal.court, 0) + len(portal_entries)
+                    except ssl.SSLError as exc:
+                        if _is_legacy_renegotiation_error(exc):
+                            log.warning(
+                                "Legacy TLS renegotiation rejected on cause-list portal %s (%s): %s",
+                                portal.court,
+                                portal.url,
+                                exc,
+                            )
+                        else:
+                            log.warning(
+                                "Cause-list portal %s (%s) TLS failure, continuing: %s",
+                                portal.court,
+                                portal.url,
+                                exc,
+                            )
+                        errors[portal.court] = str(exc)
                     except (
                         httpx.HTTPError,
-                        ssl.SSLError,
                         OSError,
                         ValueError,
                         PermissionError,
@@ -704,12 +820,22 @@ class CauseListPortalFetcher:
                 by_forum[entry.court] = by_forum.get(entry.court, 0) + 1
 
         if not dry_run:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            lines = [json.dumps(e.model_dump(mode="json"), ensure_ascii=False) for e in all_entries]
-            payload = ("\n".join(lines) + "\n") if lines else ""
-            tmp_path = out_path.with_suffix(".jsonl.tmp")
-            tmp_path.write_text(payload, encoding="utf-8")
-            tmp_path.replace(out_path)
+            if not all_entries and out_path.is_file() and out_path.stat().st_size > 0:
+                log.warning(
+                    "Refusing to overwrite non-empty %s with 0 entries after portal failures.",
+                    out_path,
+                )
+            else:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                lines = [json.dumps(e.model_dump(mode="json"), ensure_ascii=False) for e in all_entries]
+                payload = ("\n".join(lines) + "\n") if lines else ""
+                tmp_path = out_path.with_suffix(".jsonl.tmp")
+                try:
+                    tmp_path.write_text(payload, encoding="utf-8")
+                    tmp_path.replace(out_path)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
 
         return CauseListSyncSummary(
             total_entries=len(all_entries),

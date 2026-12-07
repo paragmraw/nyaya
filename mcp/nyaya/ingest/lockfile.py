@@ -131,6 +131,7 @@ class SourceEntry(BaseModel):
     target_store: str
     tier: IngestTier = "static"
     update_cadence: str = "static"
+    enabled: bool = True
     drop_columns: list[str] = Field(default_factory=list)
     pack_counts: dict[str, int] = Field(default_factory=dict)
 
@@ -145,7 +146,7 @@ class SourceEntry(BaseModel):
         if raw_terms:
             # Normalize Vaquill green/amber/unknown or validate canonical TermsStatus;
             # raises ValueError on 'red'.
-            out["terms_status"] = normalize_vaquill_terms_status(raw_terms, license_spdx="")
+            out["terms_status"] = normalize_vaquill_terms_status(raw_terms, license_spdx=lic)
         is_nc = is_non_commercial_license(lic) or out.get("terms_status") == "non_commercial_only"
         if out.get("commercial_safe") is None:
             out["commercial_safe"] = not is_nc
@@ -249,10 +250,13 @@ class Lockfile(BaseModel):
         tier: IngestTier | None = None,
         source_ids: list[str] | None = None,
         commercial_safe_only: bool = False,
+        include_disabled: bool = False,
     ) -> list[SourceEntry]:
         out: list[SourceEntry] = []
         id_filter = {s.strip() for s in source_ids} if source_ids else None
         for src in self.sources:
+            if not include_disabled and id_filter is None and not src.enabled:
+                continue
             if tier is not None and src.tier != tier:
                 continue
             if id_filter is not None and src.id not in id_filter and src.domain not in id_filter:

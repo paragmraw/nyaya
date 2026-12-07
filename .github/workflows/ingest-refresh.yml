@@ -2,7 +2,7 @@ name: Corpus Refresh
 
 on:
   schedule:
-    - cron: "0 2 * * *"  # Daily at 02:00 UTC (Dattam SC/HC + PRS deltas)
+    - cron: "23 21 * * *"  # Off-peak daily at 21:23 UTC (Dattam SC/HC + PRS deltas)
   workflow_dispatch:
     inputs:
       tier:
@@ -39,20 +39,54 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     permissions:
       contents: write
+    env:
+      PYTHONUNBUFFERED: "1"
+      NYAYA_DUCKDB_MEMORY_LIMIT: "6GB"
+      NYAYA_INGEST_WORKERS: "8"
     defaults:
       run:
         working-directory: mcp
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Pre-flight disk cleanup & workspace selection
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          MNT_FREE_KB=0
+          if [ -d /mnt ]; then
+            MNT_FREE_KB=$(df -Pk /mnt 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+          fi
+          TMP_FREE_KB=$(df -Pk "${{ runner.temp }}" | awk 'NR==2 {print $4}' || echo 0)
+          if [ "${MNT_FREE_KB:-0}" -gt "${TMP_FREE_KB:-0}" ]; then
+            BASE_DIR="/mnt/nyaya-ingest"
+            sudo mkdir -p "$BASE_DIR"
+            sudo chown -R "$(id -u):$(id -g)" "$BASE_DIR"
+          else
+            BASE_DIR="${{ runner.temp }}/nyaya-ingest"
+            mkdir -p "$BASE_DIR"
+          fi
+          WORK_DIR="$BASE_DIR/work"
+          BUILD_DIR="$BASE_DIR/build"
+          mkdir -p "$WORK_DIR" "$BUILD_DIR" .ingest-state
+          {
+            echo "NYAYA_WORK_DIR=$WORK_DIR"
+            echo "NYAYA_BUILD_DIR=$BUILD_DIR"
+          } >> "$GITHUB_ENV"
+          df -h
+          free -m
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.11.25"
           enable-cache: true
+          prune-cache: true
 
       - name: Set up Python
         run: uv python install 3.12
@@ -61,76 +95,222 @@ jobs:
         run: uv sync --extra ingest --locked
 
       - name: Restore incremental ingest state
-        uses: actions/cache@v4
+        if: ${{ inputs.dry_run != true }}
+        uses: actions/cache/restore@v6
         with:
           path: mcp/.ingest-state
-          key: ingest-state-${{ inputs.tier || 'daily' }}-${{ github.run_id }}
+          key: ingest-state-${{ inputs.tier || 'daily' }}-hc${{ inputs.hc_year_from || '2020' }}-${{ github.run_id }}
           restore-keys: |
+            ingest-state-${{ inputs.tier || 'daily' }}-hc${{ inputs.hc_year_from || '2020' }}-
             ingest-state-${{ inputs.tier || 'daily' }}-
-            ingest-state-
+
+      - name: Fetch baseline manifest
+        id: fetch_baseline
+        if: ${{ inputs.dry_run != true && (inputs.tier || 'daily') == 'daily' }}
+        timeout-minutes: 5
+        env:
+          NYAYA_BUCKET_ENDPOINT: ${{ secrets.NYAYA_BUCKET_ENDPOINT }}
+          NYAYA_BUCKET_NAME: ${{ secrets.NYAYA_BUCKET_NAME }}
+          NYAYA_BUCKET_ACCESS_KEY_ID: ${{ secrets.NYAYA_BUCKET_ACCESS_KEY_ID }}
+          NYAYA_BUCKET_SECRET_ACCESS_KEY: ${{ secrets.NYAYA_BUCKET_SECRET_ACCESS_KEY }}
+          NYAYA_BUCKET_REGION: auto
+          NYAYA_BUCKET_URL_STYLE: vhost
+        run: |
+          set -euo pipefail
+          if [ -z "${NYAYA_BUCKET_ENDPOINT:-}" ] || [ -z "${NYAYA_BUCKET_NAME:-}" ] || [ -z "${NYAYA_BUCKET_ACCESS_KEY_ID:-}" ] || [ -z "${NYAYA_BUCKET_SECRET_ACCESS_KEY:-}" ]; then
+            echo "::notice::Bucket secrets not fully configured; skipping baseline manifest fetch."
+            exit 0
+          fi
+          fetched=0
+          for attempt in 1 2 3; do
+            if uv run --no-sync nyaya-ingest fetch-baseline --out "$NYAYA_WORK_DIR/baseline-manifest.json"; then
+              if [ -s "$NYAYA_WORK_DIR/baseline-manifest.json" ]; then
+                fetched=1
+                break
+              fi
+            fi
+            echo "fetch-baseline attempt $attempt failed; retrying..." >&2
+            rm -f "$NYAYA_WORK_DIR/baseline-manifest.json"
+            sleep $((attempt * 3))
+          done
+          if [ "$fetched" != "1" ]; then
+            rm -f "$NYAYA_WORK_DIR/baseline-manifest.json"
+            echo "::warning::No baseline manifest fetched after 3 attempts; falling back to full build."
+          fi
 
       - name: Sync corpus delta sources
+        id: sync
+        timeout-minutes: 45
+        env:
+          INPUT_TIER: ${{ inputs.tier || 'daily' }}
+          INPUT_HC_YEAR_FROM: ${{ inputs.hc_year_from }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          mkdir -p "${{ runner.temp }}/nyaya-ingest/work" "${{ runner.temp }}/nyaya-ingest/build" .ingest-state
+          set -euo pipefail
+          df -h
+          free -m
           if [ -f .ingest-state/ingest_state.sqlite ]; then
-            cp .ingest-state/ingest_state.sqlite "${{ runner.temp }}/nyaya-ingest/work/ingest_state.sqlite"
+            cp .ingest-state/ingest_state.sqlite "$NYAYA_WORK_DIR/ingest_state.sqlite"
           fi
           SYNC_ARGS=(
-            --tier "${{ inputs.tier || 'daily' }}"
-            --work-dir "${{ runner.temp }}/nyaya-ingest/work"
+            --tier "$INPUT_TIER"
+            --work-dir "$NYAYA_WORK_DIR"
+            --summary-out "$NYAYA_BUILD_DIR/sync-summary.json"
           )
-          HC_YEAR_FROM="$(printf '%s' "${{ inputs.hc_year_from }}" | xargs)"
-          if [ "${{ github.event_name }}" = "schedule" ] && [ -z "$HC_YEAR_FROM" ]; then
+          HC_YEAR_FROM="$(printf '%s' "$INPUT_HC_YEAR_FROM" | tr -d '[:space:]')"
+          if [ "$EVENT_NAME" = "schedule" ] && [ -z "$HC_YEAR_FROM" ]; then
             HC_YEAR_FROM="2020"
           fi
           case "${HC_YEAR_FROM,,}" in
             ""|all) HC_YEAR_FROM="" ;;
+            *[!0-9]*)
+              echo "::error::Invalid hc_year_from value: $HC_YEAR_FROM (expected integer year or 'all')" >&2
+              exit 1
+              ;;
           esac
+          echo "NYAYA_HC_YEAR_FROM=$HC_YEAR_FROM" >> "$GITHUB_ENV"
           if [ -n "$HC_YEAR_FROM" ]; then
             SYNC_ARGS+=(--hc-year-from "$HC_YEAR_FROM")
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
             SYNC_ARGS+=(--dry-run)
           fi
-          uv run --no-sync nyaya-ingest sync "${SYNC_ARGS[@]}"
-
-      - name: Build SQLite core, LanceDB BM25 FTS & compacted ZSTD Parquet
-        if: ${{ inputs.dry_run != true }}
-        run: |
-          WORK_DIR="${{ runner.temp }}/nyaya-ingest/work"
-          BUILD_DIR="${{ runner.temp }}/nyaya-ingest/build"
-          echo "[$(date -u +%H:%M:%SZ)] Starting build-sqlite..."
-          uv run --no-sync nyaya-ingest build-sqlite --work-dir "$WORK_DIR" --out "$BUILD_DIR/nyaya-core.sqlite"
-          echo "[$(date -u +%H:%M:%SZ)] Starting build-lance..."
-          uv run --no-sync nyaya-ingest build-lance --work-dir "$WORK_DIR" --out "$BUILD_DIR/lancedb"
-          echo "[$(date -u +%H:%M:%SZ)] Starting build-parquet..."
-          uv run --no-sync nyaya-ingest build-parquet --work-dir "$WORK_DIR" --out "$BUILD_DIR/parquet"
-          echo "[$(date -u +%H:%M:%SZ)] Build stages finished."
-          if [ -f "$WORK_DIR/ingest_state.sqlite" ]; then
-            cp "$WORK_DIR/ingest_state.sqlite" .ingest-state/ingest_state.sqlite
+          sync_ok=0
+          for attempt in 1 2; do
+            if uv run --no-sync nyaya-ingest sync "${SYNC_ARGS[@]}"; then
+              sync_ok=1
+              break
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "::warning::Sync attempt $attempt failed; retrying once after backoff."
+              sleep 10
+            fi
+          done
+          if [ "$sync_ok" != "1" ]; then
+            exit 1
+          fi
+          if [ "$INPUT_DRY_RUN" != "true" ] && [ -f "$NYAYA_WORK_DIR/ingest_state.sqlite" ]; then
+            cp "$NYAYA_WORK_DIR/ingest_state.sqlite" .ingest-state/ingest_state.sqlite
           fi
 
-      - name: Run Automated Legal Integrity Gate
+      - name: Build SQLite core
+        id: build_sqlite
         if: ${{ inputs.dry_run != true }}
+        timeout-minutes: 20
+        env:
+          INPUT_TIER: ${{ inputs.tier || 'daily' }}
         run: |
-          BUILD_DIR="${{ runner.temp }}/nyaya-ingest/build"
-          uv run --no-sync nyaya-ingest gate \
-            --build-dir "$BUILD_DIR" \
-            --strict \
-            --report "$BUILD_DIR/gate-report.json"
+          set -euo pipefail
+          df -h
+          free -m
+          if [ "$INPUT_TIER" != "daily" ] || [ ! -f "$NYAYA_WORK_DIR/baseline-manifest.json" ]; then
+            echo "[$(date -u +%H:%M:%SZ)] Starting build-sqlite..."
+            uv run --no-sync nyaya-ingest build-sqlite --work-dir "$NYAYA_WORK_DIR" --out "$NYAYA_BUILD_DIR/nyaya-core.sqlite"
+          else
+            echo "Daily tier with baseline manifest present; skipping SQLite core rebuild."
+          fi
 
-      - name: Upload Legal Integrity Gate report
-        if: always() && inputs.dry_run != true
-        uses: actions/upload-artifact@v4
+      - name: Build LanceDB BM25 FTS
+        id: build_lance
+        if: ${{ inputs.dry_run != true }}
+        timeout-minutes: 45
+        env:
+          INPUT_TIER: ${{ inputs.tier || 'daily' }}
+        run: |
+          set -euo pipefail
+          df -h
+          free -m
+          LANCE_ARGS=(
+            --work-dir "$NYAYA_WORK_DIR"
+            --out "$NYAYA_BUILD_DIR/lancedb"
+            --duckdb-memory-limit "$NYAYA_DUCKDB_MEMORY_LIMIT"
+          )
+          if [ "$INPUT_TIER" = "daily" ] && [ -f "$NYAYA_WORK_DIR/baseline-manifest.json" ]; then
+            LANCE_ARGS+=(--lance-tables sc_chunks,hc_hot_chunks)
+          fi
+          echo "[$(date -u +%H:%M:%SZ)] Starting build-lance..."
+          uv run --no-sync nyaya-ingest build-lance "${LANCE_ARGS[@]}"
+
+      - name: Build compacted ZSTD Parquet
+        id: build_parquet
+        if: ${{ inputs.dry_run != true }}
+        timeout-minutes: 30
+        env:
+          INPUT_TIER: ${{ inputs.tier || 'daily' }}
+        run: |
+          set -euo pipefail
+          df -h
+          free -m
+          echo "[$(date -u +%H:%M:%SZ)] Starting build-parquet..."
+          PARQUET_ARGS=(
+            --work-dir "$NYAYA_WORK_DIR"
+            --out "$NYAYA_BUILD_DIR/parquet"
+            --duckdb-memory-limit "$NYAYA_DUCKDB_MEMORY_LIMIT"
+          )
+          if [ "$INPUT_TIER" = "daily" ] && [ -f "$NYAYA_WORK_DIR/baseline-manifest.json" ]; then
+            PARQUET_ARGS+=(--datasets supreme_court,high_court)
+          fi
+          if [ -n "${NYAYA_HC_YEAR_FROM:-}" ]; then
+            PARQUET_ARGS+=(--hc-year-from "$NYAYA_HC_YEAR_FROM")
+          fi
+          uv run --no-sync nyaya-ingest build-parquet "${PARQUET_ARGS[@]}"
+          echo "[$(date -u +%H:%M:%SZ)] Build stages finished."
+
+      - name: Save incremental ingest state
+        if: ${{ !cancelled() && inputs.dry_run != true && steps.sync.outcome == 'success' }}
+        uses: actions/cache/save@v6
         with:
-          name: ingest-gate-report
-          path: |
-            ${{ runner.temp }}/nyaya-ingest/build/gate-report.json
-            ${{ runner.temp }}/nyaya-ingest/build/gate-pass.json
-          if-no-files-found: ignore
+          path: mcp/.ingest-state
+          key: ingest-state-${{ inputs.tier || 'daily' }}-hc${{ inputs.hc_year_from || '2020' }}-${{ github.run_id }}
+
+      - name: Run Automated Legal Integrity Gate
+        id: gate
+        if: ${{ inputs.dry_run != true }}
+        timeout-minutes: 20
+        env:
+          NYAYA_BUCKET_ENDPOINT: ${{ secrets.NYAYA_BUCKET_ENDPOINT }}
+          NYAYA_BUCKET_NAME: ${{ secrets.NYAYA_BUCKET_NAME }}
+          NYAYA_BUCKET_ACCESS_KEY_ID: ${{ secrets.NYAYA_BUCKET_ACCESS_KEY_ID }}
+          NYAYA_BUCKET_SECRET_ACCESS_KEY: ${{ secrets.NYAYA_BUCKET_SECRET_ACCESS_KEY }}
+          NYAYA_BUCKET_REGION: auto
+          NYAYA_BUCKET_URL_STYLE: vhost
+          INPUT_TIER: ${{ inputs.tier || 'daily' }}
+        run: |
+          set -euo pipefail
+          df -h
+          free -m
+          GATE_ARGS=(
+            --build-dir "$NYAYA_BUILD_DIR"
+            --strict
+            --report "$NYAYA_BUILD_DIR/gate-report.json"
+          )
+          if [ "$INPUT_TIER" = "daily" ] && [ -f "$NYAYA_WORK_DIR/baseline-manifest.json" ]; then
+            GATE_ARGS+=(
+              --delta-mode
+              --baseline-manifest "$NYAYA_WORK_DIR/baseline-manifest.json"
+              --lance-tables sc_chunks,hc_hot_chunks
+            )
+          fi
+          gate_ok=0
+          for attempt in 1 2; do
+            if uv run --no-sync nyaya-ingest gate "${GATE_ARGS[@]}"; then
+              gate_ok=1
+              break
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "::warning::Gate attempt $attempt failed; retrying once in case of transient S3 network blip."
+              sleep 5
+            fi
+          done
+          if [ "$gate_ok" != "1" ]; then
+            exit 1
+          fi
 
       - name: Atomic blue/green publish
+        id: publish
         if: ${{ inputs.dry_run != true && (github.event_name == 'schedule' || inputs.publish_target != 'none') }}
+        timeout-minutes: 30
         env:
           NYAYA_BUCKET_ENDPOINT: ${{ secrets.NYAYA_BUCKET_ENDPOINT }}
           NYAYA_BUCKET_NAME: ${{ secrets.NYAYA_BUCKET_NAME }}
@@ -139,16 +319,103 @@ jobs:
           NYAYA_BUCKET_REGION: auto
           NYAYA_BUCKET_URL_STYLE: vhost
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TIER: ${{ inputs.tier || 'daily' }}
+          INPUT_PUBLISH_TARGET: ${{ inputs.publish_target || 'all' }}
         run: |
-          TARGET="${{ inputs.publish_target || 'all' }}"
+          set -euo pipefail
+          df -h
+          free -m
+          MISSING_SECRETS=()
+          for var in NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME NYAYA_BUCKET_ACCESS_KEY_ID NYAYA_BUCKET_SECRET_ACCESS_KEY; do
+            if [ -z "${!var:-}" ]; then
+              MISSING_SECRETS+=("$var")
+            fi
+          done
+          TARGET="$INPUT_PUBLISH_TARGET"
+          if [ "${#MISSING_SECRETS[@]}" -gt 0 ]; then
+            if [ "$TARGET" = "railway-bucket" ]; then
+              echo "::notice::Missing Railway Bucket secrets (${MISSING_SECRETS[*]}); skipping remote bucket publish."
+              exit 0
+            elif [ "$TARGET" = "all" ]; then
+              echo "::notice::Missing Railway Bucket secrets (${MISSING_SECRETS[*]}); publishing to gh-release only."
+              TARGET="gh-release"
+            fi
+          fi
           # Same `corpus-v<date>-<n>` scheme as the live release (corpus-v2026.11.25-p1);
           # keeps corpus GitHub Releases distinct from application version tags.
           TAG="corpus-v$(date -u +%Y.%m.%d)-${{ github.run_number }}"
-          if [ -z "${NYAYA_BUCKET_ACCESS_KEY_ID:-}" ] && [ "$TARGET" != "gh-release" ]; then
-            echo "::notice::Publish credentials (NYAYA_BUCKET_ACCESS_KEY_ID) not configured; skipping remote upload after verify-gate pass."
-            exit 0
-          fi
-          uv run --no-sync nyaya-ingest publish \
-            --build-dir "${{ runner.temp }}/nyaya-ingest/build" \
-            --target "$TARGET" \
+          PUB_ARGS=(
+            --build-dir "$NYAYA_BUILD_DIR"
+            --target "$TARGET"
             --tag "$TAG"
+          )
+          if [ "$INPUT_TIER" = "daily" ] && [ -f "$NYAYA_WORK_DIR/baseline-manifest.json" ]; then
+            PUB_ARGS+=(
+              --merge-baseline
+              --baseline-manifest "$NYAYA_WORK_DIR/baseline-manifest.json"
+              --delta-mode
+            )
+          fi
+          uv run --no-sync nyaya-ingest publish "${PUB_ARGS[@]}"
+
+      - name: Write workflow summary
+        if: always()
+        env:
+          INPUT_TIER: ${{ inputs.tier || 'daily' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          OUTCOME_SYNC: ${{ steps.sync.outcome }}
+          OUTCOME_SQLITE: ${{ steps.build_sqlite.outcome }}
+          OUTCOME_LANCE: ${{ steps.build_lance.outcome }}
+          OUTCOME_PARQUET: ${{ steps.build_parquet.outcome }}
+          OUTCOME_GATE: ${{ steps.gate.outcome }}
+          OUTCOME_PUBLISH: ${{ steps.publish.outcome }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          import pathlib
+
+          build_dir = pathlib.Path(os.environ.get("NYAYA_BUILD_DIR", ""))
+          work_dir = pathlib.Path(os.environ.get("NYAYA_WORK_DIR", ""))
+          print("## Corpus Refresh Summary")
+          print(
+              f"- **Tier:** `{os.environ.get('INPUT_TIER', 'daily')}` | "
+              f"**Dry run:** `{os.environ.get('INPUT_DRY_RUN', 'false')}`"
+          )
+          print(f"- **Baseline manifest:** `{(work_dir / 'baseline-manifest.json').is_file()}`")
+          print(
+              "- **Outcomes:** "
+              f"sync=`{os.environ.get('OUTCOME_SYNC', '')}`, "
+              f"sqlite=`{os.environ.get('OUTCOME_SQLITE', '')}`, "
+              f"lance=`{os.environ.get('OUTCOME_LANCE', '')}`, "
+              f"parquet=`{os.environ.get('OUTCOME_PARQUET', '')}`, "
+              f"gate=`{os.environ.get('OUTCOME_GATE', '')}`, "
+              f"publish=`{os.environ.get('OUTCOME_PUBLISH', '')}`"
+          )
+          sync_path = build_dir / "sync-summary.json"
+          if sync_path.is_file():
+              print("\n### Sync Summary")
+              print("```json")
+              print(sync_path.read_text(encoding="utf-8").strip())
+              print("```")
+          gate_path = build_dir / "gate-report.json"
+          if gate_path.is_file():
+              data = json.loads(gate_path.read_text(encoding="utf-8"))
+              print(f"\n### Gate Report (`passed={data.get('passed')}`)")
+              errors = data.get("all_errors") or []
+              if errors:
+                  for err in errors[:20]:
+                      print(f"- {err}")
+          PY
+
+      - name: Upload Legal Integrity Gate report
+        if: always() && inputs.dry_run != true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ingest-gate-report
+          path: |
+            ${{ env.NYAYA_BUILD_DIR }}/gate-report.json
+            ${{ env.NYAYA_BUILD_DIR }}/gate-pass.json
+            ${{ env.NYAYA_BUILD_DIR }}/sync-summary.json
+          if-no-files-found: ignore
