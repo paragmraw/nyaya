@@ -28,6 +28,37 @@ from .sqlite_core import IngestInputBundle, create_mini_ingest_input
 log = logging.getLogger("nyaya.ingest.parquet_compact")
 _DEFAULT_DUCKDB_MEMORY_LIMIT = "4GB"
 _MIN_VALID_YEAR = 1950
+_YEAR_PATH_RE = re.compile(r"(?:^|[\\/])year=(\d{4})(?:[\\/]|$)")
+
+
+def _filter_files_by_year_path(
+    paths: list[Path],
+    year_from: int | None,
+    year_to: int | None,
+) -> list[Path]:
+    """Prune Hive-partitioned ``year=YYYY`` paths outside ``[year_from, year_to]``."""
+    if year_from is None and year_to is None:
+        return list(paths)
+    kept: list[Path] = []
+    for p in paths:
+        match = _YEAR_PATH_RE.search(p.as_posix())
+        if match:
+            path_year = int(match.group(1))
+            if year_from is not None and path_year < int(year_from):
+                continue
+            if year_to is not None and path_year > int(year_to):
+                continue
+        kept.append(p)
+    return kept
+
+
+def _describe_columns_lower(
+    con: duckdb.DuckDBPyConnection, sql_source: str
+) -> tuple[list[str], dict[str, str]]:
+    """Return column names and lowercase lookup mapping for a DuckDB query or table."""
+    desc_rows = con.execute(f"DESCRIBE {sql_source}").fetchall()
+    cols = [str(r[0]) for r in desc_rows]
+    return cols, {c.lower(): c for c in cols}
 
 _HC_SCHEMA = pa.schema(
     [
@@ -266,6 +297,7 @@ def compact_ddl_streaming(
     threads: int = 2,
     zstd_level: int = 6,
     tmp_root: Path | None = None,
+    batch_size: int = 8,
 ) -> list[dict[str, Any]]:
     """Single-pass DuckDB streaming compactor for staged DDL 81M `.parquet`/`.csv` files.
 
@@ -287,6 +319,7 @@ def compact_ddl_streaming(
     root_dir = Path(out_dir)
     eff_mem = _resolve_memory_limit(memory_limit)
     eff_threads = max(1, int(threads))
+    eff_batch_size = max(1, int(batch_size))
     max_valid_year = datetime.now(UTC).year + 1
     tmp_parent = Path(tmp_root) if tmp_root is not None else None
     if tmp_parent is not None:
@@ -296,6 +329,12 @@ def compact_ddl_streaming(
     override_lower = {"commercial_safe", "license_spdx", "terms_status", "source_id"}
     partitions: list[dict[str, Any]] = []
 
+    batches: list[tuple[list[Path], list[Path]]] = []
+    for i in range(0, len(parquet_files), eff_batch_size):
+        batches.append((parquet_files[i : i + eff_batch_size], []))
+    for i in range(0, len(csv_files), eff_batch_size):
+        batches.append(([], csv_files[i : i + eff_batch_size]))
+
     with tempfile.TemporaryDirectory(
         prefix="nyaya-ddl-duckdb-",
         dir=str(tmp_parent) if tmp_parent is not None else None,
@@ -304,81 +343,95 @@ def compact_ddl_streaming(
         con = duckdb.connect(str(tmp_path / "ddl_compact.duckdb"))
         try:
             con.execute(f"SET memory_limit={_sql_lit(eff_mem)}")
-            con.execute(f"SET threads={eff_threads}")
+            # Keep staging single-threaded to avoid multiplying open PARTITION_BY row-group buffers.
+            con.execute("SET threads=1")
             con.execute(f"SET temp_directory={_sql_lit(tmp_dir)}")
             con.execute("SET preserve_insertion_order=false")
 
-            rel_sql = _build_staged_relation_sql(parquet_files, csv_files)
-            con.execute(f"CREATE OR REPLACE TEMP VIEW ddl_raw AS {rel_sql}")
-            desc_rows = con.execute("DESCRIBE SELECT * FROM ddl_raw").fetchall()
-            raw_cols = [str(r[0]) for r in desc_rows]
-            raw_cols_lower = {c.lower(): c for c in raw_cols}
-
-            select_exprs: list[str] = []
-            kept_names_lower: set[str] = set()
-            for col in raw_cols:
-                low = col.lower()
-                if low in banned_lower or low in override_lower:
-                    continue
-                select_exprs.append(_sql_ident(col))
-                kept_names_lower.add(low)
-
-            alias_map = (
-                ("ddl_case_id", "case_id"),
-                ("cino", "cnr"),
-                ("type_name", "case_type"),
-                ("disp_name", "disposal_nature"),
-            )
-            for src_low, dst_low in alias_map:
-                if dst_low not in kept_names_lower and src_low in raw_cols_lower:
-                    src_q = _sql_ident(raw_cols_lower[src_low])
-                    select_exprs.append(f"CAST({src_q} AS VARCHAR) AS {dst_low}")
-                    kept_names_lower.add(dst_low)
-
-            if "state_code" in raw_cols_lower:
-                st_col = _sql_ident(raw_cols_lower["state_code"])
-                st_expr = f"coalesce(nullif(trim(CAST({st_col} AS VARCHAR)), ''), 'UNKNOWN')"
-            elif "state" in raw_cols_lower:
-                st_col = _sql_ident(raw_cols_lower["state"])
-                st_expr = f"coalesce(nullif(trim(CAST({st_col} AS VARCHAR)), ''), 'UNKNOWN')"
-            else:
-                st_expr = "'UNKNOWN'"
-
-            if "year" in raw_cols_lower:
-                yr_col = _sql_ident(raw_cols_lower["year"])
-                yr_expr = f"try_cast({yr_col} AS INTEGER)"
-            elif "decision_date" in raw_cols_lower:
-                dd_col = _sql_ident(raw_cols_lower["decision_date"])
-                yr_expr = f"try_cast(substr(CAST({dd_col} AS VARCHAR), 1, 4) AS INTEGER)"
-            else:
-                yr_expr = "CAST(NULL AS INTEGER)"
-
-            year_bucket_expr = (
-                f"CASE WHEN ({yr_expr}) BETWEEN {_MIN_VALID_YEAR} AND {max_valid_year} "
-                f"THEN ({yr_expr}) ELSE 0 END"
-            )
-            # Sanitize raw state for safe filesystem directory names in PARTITION_BY
-            safe_st_raw_expr = f"regexp_replace({st_expr}, '[^A-Za-z0-9_-]', '_', 'g')"
-
-            select_exprs.extend(
-                [
-                    "FALSE AS commercial_safe",
-                    "'CC-BY-NC-SA-4.0' AS license_spdx",
-                    "'non_commercial_only' AS terms_status",
-                    "'ddl_81m' AS source_id",
-                    f"{safe_st_raw_expr} AS _part_state_raw",
-                    f"{year_bucket_expr} AS _part_year_bucket",
-                ]
-            )
-
             stage_out = tmp_path / "stage_parts"
             stage_out.mkdir(parents=True, exist_ok=True)
-            stage_out_lit = _sql_lit(stage_out.as_posix())
-            con.execute(
-                f"COPY (SELECT {', '.join(select_exprs)} FROM ddl_raw) "
-                f"TO {stage_out_lit} (FORMAT PARQUET, PARTITION_BY (_part_state_raw, _part_year_bucket), "
-                f"COMPRESSION SNAPPY, OVERWRITE_OR_IGNORE true)"
-            )
+
+            for batch_idx, (b_pqs, b_csvs) in enumerate(batches):
+                batch_stage = stage_out / f"batch_{batch_idx:04d}"
+                batch_stage.mkdir(parents=True, exist_ok=True)
+                rel_sql = _build_staged_relation_sql(b_pqs, b_csvs)
+                con.execute(f"CREATE OR REPLACE TEMP VIEW ddl_batch AS {rel_sql}")
+                raw_cols, raw_cols_lower = _describe_columns_lower(
+                    con, "SELECT * FROM ddl_batch"
+                )
+
+                select_exprs: list[str] = []
+                kept_names_lower: set[str] = set()
+                for col in raw_cols:
+                    low = col.lower()
+                    if low in banned_lower or low in override_lower:
+                        continue
+                    select_exprs.append(_sql_ident(col))
+                    kept_names_lower.add(low)
+
+                alias_map = (
+                    ("ddl_case_id", "case_id"),
+                    ("cino", "cnr"),
+                    ("type_name", "case_type"),
+                    ("disp_name", "disposal_nature"),
+                )
+                for src_low, dst_low in alias_map:
+                    if dst_low not in kept_names_lower and src_low in raw_cols_lower:
+                        src_q = _sql_ident(raw_cols_lower[src_low])
+                        select_exprs.append(f"CAST({src_q} AS VARCHAR) AS {dst_low}")
+                        kept_names_lower.add(dst_low)
+
+                if "state_code" in raw_cols_lower and "state" in raw_cols_lower:
+                    stc_col = _sql_ident(raw_cols_lower["state_code"])
+                    st_col = _sql_ident(raw_cols_lower["state"])
+                    st_expr = (
+                        f"coalesce(nullif(trim(CAST({stc_col} AS VARCHAR)), ''), "
+                        f"nullif(trim(CAST({st_col} AS VARCHAR)), ''), 'UNKNOWN')"
+                    )
+                elif "state_code" in raw_cols_lower:
+                    st_col = _sql_ident(raw_cols_lower["state_code"])
+                    st_expr = f"coalesce(nullif(trim(CAST({st_col} AS VARCHAR)), ''), 'UNKNOWN')"
+                elif "state" in raw_cols_lower:
+                    st_col = _sql_ident(raw_cols_lower["state"])
+                    st_expr = f"coalesce(nullif(trim(CAST({st_col} AS VARCHAR)), ''), 'UNKNOWN')"
+                else:
+                    st_expr = "'UNKNOWN'"
+
+                if "year" in raw_cols_lower:
+                    yr_col = _sql_ident(raw_cols_lower["year"])
+                    yr_expr = f"try_cast({yr_col} AS INTEGER)"
+                elif "decision_date" in raw_cols_lower:
+                    dd_col = _sql_ident(raw_cols_lower["decision_date"])
+                    yr_expr = f"try_cast(substr(CAST({dd_col} AS VARCHAR), 1, 4) AS INTEGER)"
+                else:
+                    yr_expr = "CAST(NULL AS INTEGER)"
+
+                year_bucket_expr = (
+                    f"CASE WHEN ({yr_expr}) BETWEEN {_MIN_VALID_YEAR} AND {max_valid_year} "
+                    f"THEN ({yr_expr}) ELSE 0 END"
+                )
+                # Sanitize raw state for safe filesystem directory names in PARTITION_BY
+                safe_st_raw_expr = f"regexp_replace({st_expr}, '[^A-Za-z0-9_-]', '_', 'g')"
+
+                select_exprs.extend(
+                    [
+                        "FALSE AS commercial_safe",
+                        "'CC-BY-NC-SA-4.0' AS license_spdx",
+                        "'non_commercial_only' AS terms_status",
+                        "'ddl_81m' AS source_id",
+                        f"{safe_st_raw_expr} AS _part_state_raw",
+                        f"{year_bucket_expr} AS _part_year_bucket",
+                    ]
+                )
+
+                batch_stage_lit = _sql_lit(batch_stage.as_posix())
+                con.execute(
+                    f"COPY (SELECT {', '.join(select_exprs)} FROM ddl_batch) "
+                    f"TO {batch_stage_lit} (FORMAT PARQUET, PARTITION_BY (_part_state_raw, _part_year_bucket), "
+                    f"COMPRESSION SNAPPY, ROW_GROUP_SIZE 32768, OVERWRITE_OR_IGNORE true)"
+                )
+
+            con.execute(f"SET threads={eff_threads}")
 
             # Group emitted partition files by normalized (state_code, year_bucket)
             grouped_files: dict[tuple[str, int], list[Path]] = defaultdict(list)
@@ -394,22 +447,6 @@ def compact_ddl_streaming(
                 safe_st = _sanitize_part_val(norm_st.upper(), "UNKNOWN")
                 grouped_files[(safe_st, yr_bucket)].append(pq_file)
 
-            order_cols = [
-                c
-                for c in ("year", "decision_date", "case_id")
-                if c in kept_names_lower
-            ]
-            order_sql = (
-                " ORDER BY " + ", ".join(f"{_sql_ident(c)} DESC NULLS LAST" for c in order_cols)
-                if order_cols
-                else ""
-            )
-            state_override_sql = (
-                " REPLACE ({st_lit} AS state_code)"
-                if "state_code" in kept_names_lower
-                else ""
-            )
-
             for (st_norm, yr_bucket), staged_files in sorted(grouped_files.items()):
                 if yr_bucket > 0:
                     rel_key = f"parquet/district_court/state={st_norm}/year={yr_bucket}.parquet"
@@ -422,15 +459,28 @@ def compact_ddl_streaming(
                 fpath.parent.mkdir(parents=True, exist_ok=True)
                 staged_list = ", ".join(_sql_lit(p.as_posix()) for p in staged_files)
                 escaped_out = str(fpath).replace("'", "''")
+                _, part_cols_lower = _describe_columns_lower(
+                    con, f"SELECT * FROM read_parquet([{staged_list}], union_by_name=true)"
+                )
+                order_cols = [
+                    part_cols_lower[c]
+                    for c in ("year", "decision_date", "case_id")
+                    if c in part_cols_lower
+                ]
+                order_sql = (
+                    " ORDER BY " + ", ".join(f"{_sql_ident(c)} DESC NULLS LAST" for c in order_cols)
+                    if order_cols
+                    else ""
+                )
                 override_clause = (
-                    state_override_sql.format(st_lit=_sql_lit(st_norm))
-                    if state_override_sql
+                    f" REPLACE ({_sql_lit(st_norm)} AS state_code)"
+                    if "state_code" in part_cols_lower
                     else ""
                 )
                 con.execute(
                     f"COPY (SELECT * EXCLUDE (_part_state_raw, _part_year_bucket){override_clause} "
                     f"FROM read_parquet([{staged_list}], union_by_name=true){order_sql}) "
-                    f"TO '{escaped_out}' (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {int(zstd_level)})"
+                    f"TO '{escaped_out}' (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {int(zstd_level)}, ROW_GROUP_SIZE 65536)"
                 )
                 for sf in staged_files:
                     sf.unlink(missing_ok=True)
@@ -495,6 +545,7 @@ def compact_hc_streaming(
     commercial_safe_only: bool = False,
     year_from: int | None = None,
     year_to: int | None = None,
+    batch_size: int = 8,
 ) -> list[dict[str, Any]]:
     """Single-pass DuckDB streaming compactor for staged High Court Parquet files."""
     staged = Path(staged_dir)
@@ -502,12 +553,14 @@ def compact_hc_streaming(
         return []
     raw_parquet_files = _discover_hc_compaction_parquets(staged)
     parquet_files = _validate_parquet_files(raw_parquet_files)
+    parquet_files = _filter_files_by_year_path(parquet_files, year_from, year_to)
     if not parquet_files:
         return []
 
     root_dir = Path(out_dir)
     eff_mem = _resolve_memory_limit(memory_limit)
     eff_threads = max(1, int(threads))
+    eff_batch_size = max(1, int(batch_size))
     tmp_parent = Path(tmp_root) if tmp_root is not None else None
     if tmp_parent is not None:
         tmp_parent.mkdir(parents=True, exist_ok=True)
@@ -521,89 +574,91 @@ def compact_hc_streaming(
         con = duckdb.connect(str(tmp_path / "hc_compact.duckdb"))
         try:
             con.execute(f"SET memory_limit={_sql_lit(eff_mem)}")
-            con.execute(f"SET threads={eff_threads}")
+            # Keep staging single-threaded to avoid multiplying open PARTITION_BY row-group buffers.
+            con.execute("SET threads=1")
             con.execute(f"SET temp_directory={_sql_lit(tmp_dir)}")
             con.execute("SET preserve_insertion_order=false")
 
-            rel_sql = _build_staged_relation_sql(parquet_files, [])
-            con.execute(f"CREATE OR REPLACE TEMP VIEW hc_raw AS {rel_sql}")
-            desc_rows = con.execute("DESCRIBE SELECT * FROM hc_raw").fetchall()
-            raw_cols = [str(r[0]) for r in desc_rows]
-            raw_cols_lower = {c.lower(): c for c in raw_cols}
-
-            if "court" in raw_cols_lower and "court_code" in raw_cols_lower:
-                court_raw_expr = (
-                    f"coalesce(nullif(trim(CAST({_sql_ident(raw_cols_lower['court'])} AS VARCHAR)), ''), "
-                    f"nullif(trim(CAST({_sql_ident(raw_cols_lower['court_code'])} AS VARCHAR)), ''), 'unknown')"
-                )
-            elif "court" in raw_cols_lower:
-                court_raw_expr = (
-                    f"coalesce(nullif(trim(CAST({_sql_ident(raw_cols_lower['court'])} AS VARCHAR)), ''), 'unknown')"
-                )
-            elif "court_code" in raw_cols_lower:
-                court_raw_expr = (
-                    f"coalesce(nullif(trim(CAST({_sql_ident(raw_cols_lower['court_code'])} AS VARCHAR)), ''), 'unknown')"
-                )
-            else:
-                court_raw_expr = "'unknown'"
-
-            court_norm_expr = (
-                f"regexp_replace(replace({court_raw_expr}, '~', '_'), '[^A-Za-z0-9_-]', '_', 'g')"
-            )
-            max_valid_year = datetime.now(UTC).year + 1
-            raw_yr_expr = (
-                f"try_cast({_sql_ident(raw_cols_lower['year'])} AS INTEGER)"
-                if "year" in raw_cols_lower
-                else "2024"
-            )
-            yr_expr = (
-                f"CASE WHEN {raw_yr_expr} BETWEEN 1947 AND {max_valid_year} "
-                f"THEN {raw_yr_expr} ELSE 0 END"
-            )
-            select_exprs = [
-                _sql_ident(c)
-                for c in raw_cols
-                if c.lower() not in ("commercial_safe", "court_code")
-            ]
-            comm_safe_src = (
-                f"coalesce(try_cast({_sql_ident(raw_cols_lower['commercial_safe'])} AS BOOLEAN), TRUE)"
-                if "commercial_safe" in raw_cols_lower
-                else "TRUE"
-            )
-            where_clauses: list[str] = []
-            if commercial_safe_only and "commercial_safe" in raw_cols_lower:
-                where_clauses.append(f"({comm_safe_src}) = TRUE")
-            if year_from is not None:
-                where_clauses.append(f"({yr_expr}) >= {int(year_from)}")
-            if year_to is not None:
-                where_clauses.append(f"({yr_expr}) <= {int(year_to)}")
-            where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-
-            select_exprs.extend(
-                [
-                    f"{court_norm_expr} AS court_code",
-                    f"{comm_safe_src} AS commercial_safe",
-                    f"{court_norm_expr} AS _hc_court_norm",
-                    f"CASE WHEN {yr_expr} <= 0 THEN 'unknown' ELSE CAST(({yr_expr} // 10) * 10 AS VARCHAR) || 's' END AS _hc_decade",
-                    f"{yr_expr} AS _hc_year_val",
-                ]
-            )
-
             stage_out = tmp_path / "stage_hc_parts"
             stage_out.mkdir(parents=True, exist_ok=True)
-            stage_out_lit = _sql_lit(stage_out.as_posix())
-            con.execute(
-                f"COPY (SELECT {', '.join(select_exprs)} FROM hc_raw{where_sql}) "
-                f"TO {stage_out_lit} (FORMAT PARQUET, PARTITION_BY (_hc_court_norm, _hc_decade), "
-                f"COMPRESSION SNAPPY, OVERWRITE_OR_IGNORE true)"
-            )
+            max_valid_year = datetime.now(UTC).year + 1
 
-            order_cols = [c for c in ("year", "decision_date") if c in raw_cols_lower]
-            order_sql = (
-                " ORDER BY " + ", ".join(f"{_sql_ident(raw_cols_lower[c])} DESC NULLS LAST" for c in order_cols)
-                if order_cols
-                else ""
-            )
+            for batch_idx in range(0, len(parquet_files), eff_batch_size):
+                batch_files = parquet_files[batch_idx : batch_idx + eff_batch_size]
+                batch_stage = stage_out / f"batch_{batch_idx // eff_batch_size:04d}"
+                batch_stage.mkdir(parents=True, exist_ok=True)
+
+                rel_sql = _build_staged_relation_sql(batch_files, [])
+                con.execute(f"CREATE OR REPLACE TEMP VIEW hc_batch AS {rel_sql}")
+                raw_cols, raw_cols_lower = _describe_columns_lower(
+                    con, "SELECT * FROM hc_batch"
+                )
+
+                if "court" in raw_cols_lower and "court_code" in raw_cols_lower:
+                    court_raw_expr = (
+                        f"coalesce(nullif(trim(CAST({_sql_ident(raw_cols_lower['court'])} AS VARCHAR)), ''), "
+                        f"nullif(trim(CAST({_sql_ident(raw_cols_lower['court_code'])} AS VARCHAR)), ''), 'unknown')"
+                    )
+                elif "court" in raw_cols_lower:
+                    court_raw_expr = (
+                        f"coalesce(nullif(trim(CAST({_sql_ident(raw_cols_lower['court'])} AS VARCHAR)), ''), 'unknown')"
+                    )
+                elif "court_code" in raw_cols_lower:
+                    court_raw_expr = (
+                        f"coalesce(nullif(trim(CAST({_sql_ident(raw_cols_lower['court_code'])} AS VARCHAR)), ''), 'unknown')"
+                    )
+                else:
+                    court_raw_expr = "'unknown'"
+
+                court_norm_expr = (
+                    f"regexp_replace(replace({court_raw_expr}, '~', '_'), '[^A-Za-z0-9_-]', '_', 'g')"
+                )
+                raw_yr_expr = (
+                    f"try_cast({_sql_ident(raw_cols_lower['year'])} AS INTEGER)"
+                    if "year" in raw_cols_lower
+                    else "2024"
+                )
+                yr_expr = (
+                    f"CASE WHEN {raw_yr_expr} BETWEEN 1947 AND {max_valid_year} "
+                    f"THEN {raw_yr_expr} ELSE 0 END"
+                )
+                select_exprs = [
+                    _sql_ident(c)
+                    for c in raw_cols
+                    if c.lower() not in ("commercial_safe", "court_code")
+                ]
+                comm_safe_src = (
+                    f"coalesce(try_cast({_sql_ident(raw_cols_lower['commercial_safe'])} AS BOOLEAN), TRUE)"
+                    if "commercial_safe" in raw_cols_lower
+                    else "TRUE"
+                )
+                where_clauses: list[str] = []
+                if commercial_safe_only and "commercial_safe" in raw_cols_lower:
+                    where_clauses.append(f"({comm_safe_src}) = TRUE")
+                if year_from is not None:
+                    where_clauses.append(f"({yr_expr}) >= {int(year_from)}")
+                if year_to is not None:
+                    where_clauses.append(f"({yr_expr}) <= {int(year_to)}")
+                where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+                select_exprs.extend(
+                    [
+                        f"{court_norm_expr} AS court_code",
+                        f"{comm_safe_src} AS commercial_safe",
+                        f"{court_norm_expr} AS _hc_court_norm",
+                        f"CASE WHEN {yr_expr} <= 0 THEN 'unknown' ELSE CAST(({yr_expr} // 10) * 10 AS VARCHAR) || 's' END AS _hc_decade",
+                        f"{yr_expr} AS _hc_year_val",
+                    ]
+                )
+
+                batch_stage_lit = _sql_lit(batch_stage.as_posix())
+                con.execute(
+                    f"COPY (SELECT {', '.join(select_exprs)} FROM hc_batch{where_sql}) "
+                    f"TO {batch_stage_lit} (FORMAT PARQUET, PARTITION_BY (_hc_court_norm, _hc_decade), "
+                    f"COMPRESSION SNAPPY, ROW_GROUP_SIZE 32768, OVERWRITE_OR_IGNORE true)"
+                )
+
+            con.execute(f"SET threads={eff_threads}")
 
             part_groups: dict[tuple[str, str], list[Path]] = defaultdict(list)
             for pq_file in sorted(stage_out.rglob("*.parquet")):
@@ -616,9 +671,6 @@ def compact_hc_streaming(
                         dec_label = _sanitize_part_val(part.split("=", 1)[1], "unknown")
                 part_groups[(c_norm, dec_label)].append(pq_file)
 
-            has_cname = "court_name" in raw_cols_lower
-            cname_col = _sql_ident(raw_cols_lower["court_name"]) if has_cname else None
-
             for (safe_c, dec_label), staged_files in sorted(part_groups.items()):
                 rel_key = f"parquet/high_court/court={safe_c}/decade={dec_label}.parquet"
                 fpath = root_dir / rel_key
@@ -626,15 +678,26 @@ def compact_hc_streaming(
                 staged_list = ", ".join(_sql_lit(p.as_posix()) for p in staged_files)
                 escaped_out = str(fpath).replace("'", "''")
 
+                _, part_cols_lower = _describe_columns_lower(
+                    con, f"SELECT * FROM read_parquet([{staged_list}], union_by_name=true)"
+                )
+                order_cols = [c for c in ("year", "decision_date") if c in part_cols_lower]
+                order_sql = (
+                    " ORDER BY " + ", ".join(f"{_sql_ident(part_cols_lower[c])} DESC NULLS LAST" for c in order_cols)
+                    if order_cols
+                    else ""
+                )
+
                 con.execute(
                     f"COPY (SELECT * EXCLUDE (_hc_court_norm, _hc_decade, _hc_year_val) "
                     f"FROM read_parquet([{staged_list}], union_by_name=true){order_sql}) "
-                    f"TO '{escaped_out}' (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {int(zstd_level)})"
+                    f"TO '{escaped_out}' (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {int(zstd_level)}, ROW_GROUP_SIZE 65536)"
                 )
                 for sf in staged_files:
                     sf.unlink(missing_ok=True)
 
-                yr_col_q = _sql_ident(raw_cols_lower["year"]) if "year" in raw_cols_lower else "2024"
+                yr_col_q = _sql_ident(part_cols_lower["year"]) if "year" in part_cols_lower else "2024"
+                cname_col = _sql_ident(part_cols_lower["court_name"]) if "court_name" in part_cols_lower else None
                 cname_sel = f"max({cname_col})" if cname_col else "''"
                 stats_row = con.execute(
                     f"SELECT count(*), min(try_cast({yr_col_q} AS INTEGER)), "

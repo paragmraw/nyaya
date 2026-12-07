@@ -44,7 +44,7 @@ jobs:
       contents: write
     env:
       PYTHONUNBUFFERED: "1"
-      NYAYA_DUCKDB_MEMORY_LIMIT: "6GB"
+      NYAYA_DUCKDB_MEMORY_LIMIT: "8GB"
       NYAYA_INGEST_WORKERS: "8"
     defaults:
       run:
