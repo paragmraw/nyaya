@@ -160,7 +160,7 @@ def test_ingest_refresh_hardening_structure() -> None:
     assert int(refresh_job["timeout-minutes"]) >= 200
     job_env = refresh_job.get("env") or {}
     assert job_env.get("PYTHONUNBUFFERED") == "1"
-    assert job_env.get("NYAYA_DUCKDB_MEMORY_LIMIT") == "6GB"
+    assert job_env.get("NYAYA_DUCKDB_MEMORY_LIMIT") == "8GB"
     assert job_env.get("NYAYA_INGEST_WORKERS") == "8"
 
     steps = refresh_job["steps"]

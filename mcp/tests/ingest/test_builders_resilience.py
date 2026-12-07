@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pyarrow as pa
@@ -397,3 +398,146 @@ def test_citation_graph_lecnet_bom_dead_letter_and_fast_provision_map(tmp_path: 
     res2 = extract_sc_s3_pdf_citations(db_path, work_dir, pdf_loader=_loader2)
     assert calls2 == []
     assert res2["processed"] == 0
+
+
+def test_compact_hc_streaming_batched_heterogeneous_and_year_pruning(tmp_path: Path) -> None:
+    staged = tmp_path / "hc_staged"
+    # 1) year=2019 path must be pruned before reading (we even put corrupt bytes to prove it isn't opened,
+    #    actually _validate_parquet_files validates headers first so make it a valid parquet that would fail if included)
+    old_dir = staged / "metadata" / "parquet" / "year=2019" / "court=7_26"
+    old_dir.mkdir(parents=True)
+    pq.write_table(
+        pa.table({"case_id": ["hc:old"], "court_code": ["7_26"], "year": [2019]}),
+        old_dir / "old.parquet",
+    )
+
+    # 2) Three valid year=2022 files across courts (including heterogeneous optional court_name & commercial_safe)
+    y22_dir = staged / "metadata" / "parquet" / "year=2022" / "court=7_26"
+    y22_dir.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "case_id": ["hc:22a"],
+                "court_code": ["7_26"],
+                "court_name": ["Bombay HC"],
+                "decision_date": ["2022-03-01"],
+                "year": [2022],
+                "commercial_safe": [True],
+            }
+        ),
+        y22_dir / "part1.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "case_id": ["hc:22b"],
+                "court_code": ["7_26"],
+                "decision_date": ["2022-05-01"],
+                "year": [2022],
+            }
+        ),
+        y22_dir / "part2.parquet",
+    )
+
+    y23_dl = staged / "metadata" / "parquet" / "year=2023" / "court=DL"
+    y23_dl.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "case_id": ["hc:dl23"],
+                "court_code": ["DL"],
+                "court_name": ["Delhi HC"],
+                "decision_date": ["2023-07-10"],
+                "year": [2023],
+                "commercial_safe": [True],
+            }
+        ),
+        y23_dl / "part3.parquet",
+    )
+
+    # 3) Non-hive flat file containing mixed 2018 (filtered by SQL WHERE) + 2021 (kept) rows, without court_name
+    flat_dir = staged / "metadata" / "parquet" / "misc"
+    flat_dir.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "case_id": ["hc:misc18", "hc:misc21"],
+                "court": ["KAR", "DL"],
+                "year": [2018, 2021],
+            }
+        ),
+        flat_dir / "mixed.parquet",
+    )
+
+    out_dir = tmp_path / "hc_out"
+    parts = compact_hc_streaming(
+        staged,
+        out_dir,
+        year_from=2020,
+        batch_size=2,
+        tmp_root=tmp_path / "tmp",
+    )
+    keys = {p["s3_key"]: p for p in parts}
+    assert sorted(keys) == [
+        "parquet/high_court/court=7_26/decade=2020s.parquet",
+        "parquet/high_court/court=DL/decade=2020s.parquet",
+    ]
+    assert keys["parquet/high_court/court=7_26/decade=2020s.parquet"]["rows"] == 2
+    assert keys["parquet/high_court/court=7_26/decade=2020s.parquet"]["court_name"] == "Bombay HC"
+    assert keys["parquet/high_court/court=DL/decade=2020s.parquet"]["rows"] == 2
+    assert keys["parquet/high_court/court=DL/decade=2020s.parquet"]["court_name"] == "Delhi HC"
+
+    con = duckdb.connect(":memory:")
+    try:
+        rows_dl = con.execute(
+            f"SELECT case_id, year FROM read_parquet('{(out_dir / 'parquet/high_court/court=DL/decade=2020s.parquet').as_posix()}')"
+        ).fetchall()
+        assert {(r[0], r[1]) for r in rows_dl} == {("hc:dl23", 2023), ("hc:misc21", 2021)}
+    finally:
+        con.close()
+
+
+def test_compact_ddl_streaming_batched_mixed_parquet_and_csv(tmp_path: Path) -> None:
+    staged = tmp_path / "ddl_staged"
+    staged.mkdir(parents=True)
+    # 3 parquet files + 2 csv files -> forces multiple batches with batch_size=2
+    for idx, (st, yr) in enumerate([("MH", 2016), ("MH", 2016), ("DL", 2017)]):
+        tbl_dict: dict[str, list[Any]] = {
+            "ddl_case_id": [f"ddl:p{idx}"],
+            "state": [st],
+            "year": [yr],
+            "judge_predicted_religion": ["X"],  # banned demographic column
+        }
+        if idx == 0:
+            tbl_dict["state_code"] = [st]
+            tbl_dict["decision_date"] = ["2016-04-01"]
+        pq.write_table(pa.table(tbl_dict), staged / f"p{idx}.parquet")
+
+    (staged / "c0.csv").write_text(
+        "ddl_case_id,state,year,petitioner_religion\nddl:c0,MH,2016,X\n",
+        encoding="utf-8",
+    )
+    (staged / "c1.csv").write_text(
+        "ddl_case_id,state_code,year,predicted_caste\nddl:c1,DL,2017,Y\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "ddl_out"
+    parts = compact_ddl_streaming(staged, out_dir, batch_size=2, tmp_root=tmp_path / "tmp")
+    keys = {p["s3_key"]: p for p in parts}
+    assert sorted(keys) == [
+        "parquet/district_court/state=DL/year=2017.parquet",
+        "parquet/district_court/state=MH/year=2016.parquet",
+    ]
+    assert keys["parquet/district_court/state=MH/year=2016.parquet"]["rows"] == 3
+    assert keys["parquet/district_court/state=DL/year=2017.parquet"]["rows"] == 2
+
+    for rel in keys:
+        pf = pq.ParquetFile(out_dir / rel)
+        col_names = set(pf.schema_arrow.names)
+        assert "judge_predicted_religion" not in col_names
+        assert "petitioner_religion" not in col_names
+        assert "predicted_caste" not in col_names
+        tbl = pf.read()
+        assert tbl["commercial_safe"].to_pylist() == [False] * tbl.num_rows
+
