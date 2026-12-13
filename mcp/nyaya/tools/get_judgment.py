@@ -26,14 +26,28 @@ from ..models import (
     TermsStatus,
 )
 from ..retrieval.paragraph_bm25 import ParagraphBM25
-from ..sanitize import check_publication_ban
 from ..storage import get_analytics, get_backend, get_pdf_fetcher, get_retrieval
 from ..storage.lance_store import TRIBUNAL_CHUNKS_TABLE
 from ..storage.sqlite_store import SqliteStore
 from ._error import structured_errors
-from ._util import effective_commercial_safe, ensure_framed, validate_query_length
+from ._publication_guard import (
+    enforce_document_ban,
+    excerpt_allowed,
+    record_ban,
+)
+from ._util import (
+    effective_commercial_safe,
+    ensure_framed,
+    validate_citation_inputs,
+    validate_query_length,
+)
 
 ViewMode = Literal["overview", "paragraphs", "pages", "search_within", "docket"]
+
+# A single request may read at most 10 pages of a judgment and a PDF above this
+# ceiling is refused rather than silently truncated (windowed reads).
+MAX_PAGE_WINDOW = 10
+MAX_PDF_PAGES = 1200
 AliasMode = Literal[
     "overview",
     "paragraphs",
@@ -437,6 +451,8 @@ async def get_judgment(
     commercial_safe_only: bool = False,
 ) -> JudgmentViewResponse:
     """Fetch windowed judgment excerpts, in-judgment BM25 search, or docket metadata."""
+    validate_citation_inputs(identifier=identifier)
+    validate_citation_inputs(identifier=case_id)
     ident = (identifier or case_id or "").strip()
     if not ident:
         raise InvalidFilter(
@@ -447,6 +463,29 @@ async def get_judgment(
 
     effective_view = _resolve_view(view, mode, paragraphs, within_query, excerpt_query)
     p_start, p_end = _parse_paragraphs_arg(paragraphs, para_start, para_end)
+
+    if page_start is not None or page_end is not None:
+        window_start = page_start if page_start is not None else 1
+        window_end = page_end if page_end is not None else window_start + MAX_PAGE_WINDOW - 1
+        if window_start < 1 or window_end < 1 or window_end < window_start:
+            raise InvalidFilter(
+                "page_start/page_end must be a positive, ordered page range.",
+                kind="page_window",
+                hint="Use 1-based page numbers with page_end >= page_start.",
+            )
+        if window_end - window_start + 1 > MAX_PAGE_WINDOW:
+            raise InvalidFilter(
+                f"Requested page window is {window_end - window_start + 1} pages; "
+                f"maximum is {MAX_PAGE_WINDOW} pages per call.",
+                kind="page_window",
+                hint=f"Request at most {MAX_PAGE_WINDOW} pages per call.",
+            )
+        if window_end > MAX_PDF_PAGES:
+            raise InvalidFilter(
+                f"Requested page {window_end} exceeds the {MAX_PDF_PAGES}-page safety cap.",
+                kind="page_window",
+                hint=f"Page numbers must be at most {MAX_PDF_PAGES}.",
+            )
     q_within = (within_query or excerpt_query or "").strip() or None
     if effective_view == "search_within":
         if not q_within:
@@ -470,10 +509,42 @@ async def get_judgment(
             hint="Use search_judgments to search by party name, citation, court, or topic.",
         )
     if len(metas) > 1:
-        candidates = [
-            SqliteStore._meta_to_card(m).model_dump(mode="json")
-            for m in metas[:5]
-        ]
+        candidates: list[dict[str, Any]] = []
+        for m in metas[:5]:
+            candidate_card = SqliteStore._meta_to_card(m)
+            ban = record_ban(
+                (
+                    candidate_card.snippet,
+                    candidate_card.title,
+                    candidate_card.cnr,
+                    candidate_card.court,
+                    candidate_card.bench,
+                    candidate_card.author_judge,
+                    candidate_card.disposal_nature,
+                ),
+                m.docket_extra,
+            )
+            if ban.blocked:
+                continue
+            snippet = candidate_card.snippet
+            if snippet:
+                # Candidate cards are never the document of record: cap the
+                # snippet and re-frame it before it leaves the tool.
+                snippet = ensure_framed(
+                    snippet[:400],
+                    doc_id=candidate_card.case_id,
+                    provenance=candidate_card.provenance,
+                )
+                candidate_card = candidate_card.model_copy(update={"snippet": snippet})
+            candidates.append(candidate_card.model_dump(mode="json"))
+        if not candidates:
+            raise TextUnavailableMetadataOnly(
+                "All candidate judgments for this identifier are subject to a "
+                "statutory/judicial publication ban.",
+                kind="judgment",
+                metadata={"identifier": ident},
+                hint="Operative sealed-cover, in-camera, and s.228A/BNS s.72 suppression orders are excluded.",
+            )
         raise AmbiguousReference(
             f"Identifier {ident!r} matched {len(metas)} distinct judgments; please specify a unique CNR, neutral_citation, or case_id.",
             kind="judgment",
@@ -483,7 +554,18 @@ async def get_judgment(
 
     meta = metas[0]
     card = SqliteStore._meta_to_card(meta)
-    ban_meta = check_publication_ban(meta.snippet or meta.title, meta.docket_extra)
+    ban_meta = record_ban(
+        (
+            meta.snippet,
+            meta.title,
+            meta.cnr,
+            meta.court_name,
+            meta.bench,
+            meta.author_judge,
+            meta.disposal_nature,
+        ),
+        meta.docket_extra,
+    )
     if ban_meta.blocked:
         raise TextUnavailableMetadataOnly(
             f"Judgment {meta.case_id} is subject to a statutory/judicial publication ban ({ban_meta.statute}: {ban_meta.reason}).",
@@ -527,6 +609,18 @@ async def get_judgment(
 
     if meta.pdf_s3_bucket and meta.pdf_s3_key:
         try:
+            # Scan the FULL document (bounded by the 1200-page cap) before any
+            # caller-selected window is built, so pagination cannot step around
+            # a suppression directive. If the scan is impossible, fail closed:
+            # overview degrades to the already-scanned indexed snippet, other
+            # views refuse rather than return unscanned PDF text.
+            scannable = await enforce_document_ban(meta, doc_id=meta.case_id)
+            if not scannable:
+                raise PdfFetchError(
+                    "Full-document publication-ban scan is unavailable for this judgment.",
+                    reason="ban_scan_unavailable",
+                    hint="Only verified metadata can be returned for this record.",
+                )
             content = await get_pdf_fetcher().fetch_and_read(
                 meta,
                 mode=effective_view,
@@ -645,12 +739,15 @@ async def get_judgment(
 
     framed_excerpts: list[JudgmentExcerpt] = []
     for ex in raw_excerpts:
-        ban = check_publication_ban(ex.text, meta.docket_extra)
-        if ban.blocked:
+        if not excerpt_allowed(ex.text, meta.docket_extra):
             raise TextUnavailableMetadataOnly(
-                f"Judgment {meta.case_id} text is restricted by publication ban ({ban.statute}: {ban.reason}).",
+                f"Judgment {meta.case_id} text is restricted by publication ban.",
                 kind="judgment",
-                metadata={"case_id": meta.case_id, "statute": ban.statute, "reason": ban.reason},
+                metadata={"case_id": meta.case_id},
+                hint=(
+                    "Operative sealed-cover, in-camera, and s.228A/BNS s.72 "
+                    "victim-identity suppression orders are excluded."
+                ),
             )
         framed_excerpts.append(
             ex.model_copy(

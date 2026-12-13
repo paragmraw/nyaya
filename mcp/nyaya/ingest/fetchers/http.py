@@ -227,7 +227,14 @@ class SafeHttpFetcher:
                 )
 
     def _validate_url(self, url: str, *, redirect_from_host: str | None = None) -> str:
-        parsed = urlsplit(url)
+        clean = (url or "").strip()
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean):
+            raise SecurityError(f"Disallowed non-printable characters in URL {url!r}")
+        try:
+            parsed = urlsplit(clean)
+            parsed.port  # validate non-numeric / out-of-range ports
+        except ValueError as exc:
+            raise SecurityError(f"Disallowed malformed URL {url!r}: {exc}") from exc
         if parsed.scheme != "https":
             raise SecurityError(f"Disallowed non-HTTPS URL scheme in {url!r}")
         host = (parsed.hostname or "").lower()

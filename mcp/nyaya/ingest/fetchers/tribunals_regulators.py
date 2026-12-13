@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 
+from ...sanitize import normalize_metadata_text
 from ..extract.normalize import normalize_legal_record
 from ..lockfile import _BANNED_URI_SUBSTRINGS, DATA_DIR
 from .official_statutes import load_courts_yaml
@@ -133,22 +134,26 @@ def normalize_tribunal_order_record(
         "case_id": case_id,
         "forum_code": canonical_code,
         "court_code": str(raw.get("court_code") or canonical_code),
-        "court_name": court_name,
+        "court_name": normalize_metadata_text(court_name, max_chars=256),
         "tier": tier,
-        "bench": str(raw.get("bench") or "").strip() or None,
+        "bench": normalize_metadata_text(raw.get("bench"), max_chars=512) or None,
         "title": title_norm.cleaned_text,
-        "petitioner": str(raw.get("petitioner") or "").strip() or None,
-        "respondent": str(raw.get("respondent") or "").strip() or None,
-        "judge": str(raw.get("judge") or raw.get("coram") or "").strip() or None,
+        "petitioner": normalize_metadata_text(raw.get("petitioner"), max_chars=512) or None,
+        "respondent": normalize_metadata_text(raw.get("respondent"), max_chars=512) or None,
+        "judge": normalize_metadata_text(
+            raw.get("judge") or raw.get("coram"), max_chars=512
+        )
+        or None,
         "decision_date": decision_date,
         "year": year,
-        "disposal_nature": str(raw.get("disposal_nature") or "").strip() or None,
-        "case_type": str(raw.get("case_type") or "").strip() or None,
-        "act": str(raw.get("act") or "").strip() or None,
+        "disposal_nature": normalize_metadata_text(raw.get("disposal_nature"), max_chars=256)
+        or None,
+        "case_type": normalize_metadata_text(raw.get("case_type"), max_chars=128) or None,
+        "act": normalize_metadata_text(raw.get("act"), max_chars=512) or None,
         "text": text_norm.cleaned_text,
         "text_sha256": text_norm.text_sha256,
         "source_id": str(raw.get("source_id") or default_source_id),
-        "source_url": source_url,
+        "source_url": normalize_metadata_text(source_url, max_chars=2048),
         "license_spdx": str(raw.get("license_spdx") or "IN-S52-1-q"),
         "terms_status": terms_status,
         "commercial_safe": bool(raw.get("commercial_safe", True)),
@@ -192,20 +197,20 @@ def parse_egazette_rule_record(raw: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "doc_id": doc_id,
         "act_id": act_id,
-        "act_short": act_short,
+        "act_short": normalize_metadata_text(act_short, max_chars=128),
         "kind": kind,
-        "ref": notif_no,
+        "ref": normalize_metadata_text(notif_no, max_chars=128),
         "ref_norm": ref_norm,
         "title": title_norm.cleaned_text,
         "text": text_norm.cleaned_text,
         "text_sha256": text_norm.text_sha256,
-        "ministry": str(raw.get("ministry") or "").strip() or None,
-        "gazette_part": str(raw.get("gazette_part") or "").strip() or None,
-        "notification_number": notif_no,
+        "ministry": normalize_metadata_text(raw.get("ministry"), max_chars=256) or None,
+        "gazette_part": normalize_metadata_text(raw.get("gazette_part"), max_chars=128) or None,
+        "notification_number": normalize_metadata_text(notif_no, max_chars=128),
         "commencement_date": published_date,
         "status": str(raw.get("status") or "in_force").strip(),
         "source_id": str(raw.get("source_id") or "egazette_rules"),
-        "source_url": source_url,
+        "source_url": normalize_metadata_text(source_url, max_chars=2048),
         "license_spdx": str(raw.get("license_spdx") or "IN-S52-1-q"),
         "terms_status": terms_status,
         "commercial_safe": bool(raw.get("commercial_safe", True)),

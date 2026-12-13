@@ -35,15 +35,21 @@ from datetime import date as Date
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import duckdb
 import httpx
 
+from ...limits import MAX_URL_LENGTH
 from ..extract.normalize import normalize_legal_record
 from ..extract.pdf import PdfExtractionError, extract_pdf_bytes
-from ..lockfile import _BANNED_URI_SUBSTRINGS
+from ..lockfile import (
+    _BANNED_URI_SUBSTRINGS,
+    DEFAULT_LOCKFILE_PATH,
+    Lockfile,
+    load_and_validate_lockfile,
+)
 from .official_statutes import load_courts_yaml
 from .tribunals_regulators import normalize_tribunal_order_record
 
@@ -52,6 +58,47 @@ log = logging.getLogger("nyaya.ingest.tribunal_backfill")
 DEFAULT_USER_AGENT = "NyayaMCP-TribunalBackfill/2.1 (+https://github.com/paragmraw/nyaya)"
 MAX_DOWNLOAD_BYTES = 250 * 1024 * 1024
 MAX_PDF_BYTES = 50 * 1024 * 1024
+MAX_ROBOTS_BYTES = 512 * 1024
+MAX_RETRY_SLEEP_S = 10.0
+# Caps for decompressing nested .zip datasets (e.g. NyayaAnumana) in memory.
+MAX_ARCHIVE_MEMBERS = 500
+MAX_ARCHIVE_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_ARCHIVE_RATIO = 250.0
+
+
+def safe_int(value: Any) -> int | None:
+    """Coerce an untrusted scalar to ``int`` without raising.
+
+    ``int()`` raises ``TypeError`` for lists/dicts and ``ValueError`` for
+    non-numeric strings; a single bad upstream row must never abort a sync.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        value = text
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _scrub_surrogates(value: Any) -> Any:
+    """Replace lone UTF-16 surrogates so UTF-8 JSONL encoding cannot fail."""
+    if isinstance(value, str):
+        if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            return value
+        return "".join(
+            "�" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in value
+        )
+    if isinstance(value, list):
+        return [_scrub_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _scrub_surrogates(item) for key, item in value.items()}
+    return value
 
 NCLAT_DAILY_ORDER_URL = "https://nclat.nic.in/daily-order"
 NCLAT_JUDGEMENT_DATA_URL = "https://nclat.nic.in/judgement-data"
@@ -204,15 +251,33 @@ class _HtmlTableAndLinkParser(HTMLParser):
 
 
 def _validate_url(url: str, *, allowed_hosts: frozenset[str] = _ALLOWED_HOSTS) -> str:
-    clean = url.strip()
+    clean = (url or "").strip()
+    if not clean:
+        raise ValueError("URL is empty.")
+    if len(clean) > MAX_URL_LENGTH:
+        raise ValueError(f"URL too long ({len(clean)} chars; max {MAX_URL_LENGTH}).")
+    if any(
+        ord(ch) < 0x21 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF
+        for ch in clean
+    ):
+        raise ValueError(f"URL {clean!r} contains non-printable characters.")
     lower = clean.lower()
     for banned in _BANNED_URI_SUBSTRINGS:
         if banned in lower:
             raise ValueError(f"URL {clean!r} contains banned upstream {banned!r}.")
-    parsed = urlsplit(clean)
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
+    try:
+        parsed = urlsplit(clean)
+        parsed.port  # validate non-numeric / out-of-range ports
+        host = parsed.hostname
+    except ValueError as exc:
+        raise ValueError(f"URL {clean!r} has an invalid host/port: {exc}") from exc
+    if parsed.scheme.lower() != "https" or not host:
         raise ValueError(f"URL {clean!r} must use HTTPS with a valid host.")
-    host = parsed.hostname.lower()
+    if parsed.username or parsed.password:
+        raise ValueError(f"URL {clean!r} must not contain userinfo.")
+    host = host.lower()
+    if len(host) > 253 or any(len(label) > 63 for label in host.split(".")):
+        raise ValueError(f"URL {clean!r} has an invalid host name.")
     if host not in allowed_hosts:
         raise ValueError(f"Host {host!r} is not in TribunalBackfillFetcher allowlist.")
     return clean
@@ -418,7 +483,16 @@ def _write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> Path:
     try:
         with tmp_path.open("w", encoding="utf-8") as fh:
             for row in rows:
-                fh.write(json.dumps(dict(row), ensure_ascii=False, default=str) + "\n")
+                try:
+                    clean = _scrub_surrogates(dict(row))
+                    line = json.dumps(clean, ensure_ascii=False, default=str)
+                    # Final guard: replace any unencodable code point rather than
+                    # aborting the whole file.
+                    line = line.encode("utf-8", errors="replace").decode("utf-8")
+                except (TypeError, ValueError, UnicodeError) as exc:
+                    log.warning("Skipping unserializable row for %s: %s", path.name, exc)
+                    continue
+                fh.write(line + "\n")
         tmp_path.replace(path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -469,17 +543,58 @@ def _decode_structured_payload(filename: str, payload: bytes) -> list[dict[str, 
         reader = csv.DictReader(io.StringIO(payload.decode("utf-8", errors="replace")))
         return [dict(r) for r in reader]
     if lower.endswith(".zip"):
-        out = []
+        zip_out: list[dict[str, Any]] = []
+        total_bytes = 0
+        member_count = 0
         with zipfile.ZipFile(io.BytesIO(payload), "r") as zf:
             for member in zf.infolist():
                 if member.is_dir():
                     continue
+                member_count += 1
+                if member_count > MAX_ARCHIVE_MEMBERS:
+                    raise ValueError(
+                        f"Nested zip has too many members (> {MAX_ARCHIVE_MEMBERS})"
+                    )
                 rel = Path(member.filename)
                 if rel.is_absolute() or ".." in rel.parts:
                     raise ValueError(f"Unsafe zip member path {member.filename!r}")
-                if rel.suffix.lower() in {".parquet", ".json", ".jsonl", ".csv"}:
-                    out.extend(_decode_structured_payload(rel.name, zf.read(member)))
-        return out
+                if rel.suffix.lower() not in {".parquet", ".json", ".jsonl", ".csv"}:
+                    continue
+                declared = int(member.file_size)
+                if declared > MAX_ARCHIVE_MEMBER_BYTES:
+                    raise ValueError(
+                        f"Nested zip member {member.filename!r} declares {declared} "
+                        f"uncompressed bytes (> {MAX_ARCHIVE_MEMBER_BYTES})"
+                    )
+                if declared > 0:
+                    compress_size = int(member.compress_size)
+                    if compress_size <= 0 or declared / compress_size > MAX_ARCHIVE_RATIO:
+                        raise ValueError(
+                            f"Nested zip member {member.filename!r} exceeds compression "
+                            f"ratio cap ({MAX_ARCHIVE_RATIO})"
+                        )
+                if total_bytes + declared > MAX_ARCHIVE_TOTAL_BYTES:
+                    raise ValueError(
+                        "Nested zip exceeds total uncompressed byte cap "
+                        f"({MAX_ARCHIVE_TOTAL_BYTES})"
+                    )
+                buf = bytearray()
+                with zf.open(member, "r") as src:
+                    while chunk := src.read(65536):
+                        buf.extend(chunk)
+                        if len(buf) > MAX_ARCHIVE_MEMBER_BYTES:
+                            raise ValueError(
+                                f"Nested zip member {member.filename!r} exceeded "
+                                f"per-member uncompressed cap ({MAX_ARCHIVE_MEMBER_BYTES})"
+                            )
+                        if total_bytes + len(buf) > MAX_ARCHIVE_TOTAL_BYTES:
+                            raise ValueError(
+                                "Nested zip exceeded total uncompressed byte cap "
+                                f"({MAX_ARCHIVE_TOTAL_BYTES})"
+                            )
+                total_bytes += len(buf)
+                zip_out.extend(_decode_structured_payload(rel.name, bytes(buf)))
+        return zip_out
     return []
 
 
@@ -529,7 +644,7 @@ def _extract_ner_and_roles(raw_rows: Sequence[Mapping[str, Any]], *, kind: str, 
                 "match_key": match_key,
                 "normalized_title": normalize_case_match_key(title=title).removeprefix("title:"),
                 "title": title,
-                "year": int(year) if year is not None and str(year).strip() else None,
+                "year": safe_int(year),
                 "citation": citation,
                 "ner_entities": defaultdict(list),
                 "rhetorical_roles": defaultdict(list),
@@ -601,6 +716,27 @@ def _is_permanent_connect_error(exc: BaseException) -> bool:
     return False
 
 
+def _hf_dataset_id_from_uri(uri: str) -> str | None:
+    """Extract ``owner/name`` from a ``huggingface.co/datasets/...`` URI."""
+    marker = "/datasets/"
+    path = urlsplit(uri).path
+    idx = path.find(marker)
+    if idx < 0:
+        return None
+    parts = [part for part in path[idx + len(marker) :].split("/") if part]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    return None
+
+
+def _github_repo_key(url: str) -> str:
+    """Return ``github:owner/repo`` for a raw.githubusercontent.com URL."""
+    segments = [seg for seg in urlsplit(url).path.split("/") if seg]
+    if len(segments) < 2:
+        return "github:unknown"
+    return f"github:{segments[0]}/{segments[1]}"
+
+
 class TribunalBackfillFetcher:
     """Fault-isolated fetcher for NCLAT orders, overthelex, IL-TUR/NyayaAnumana, and OpenNyAI."""
 
@@ -614,6 +750,7 @@ class TribunalBackfillFetcher:
         max_pdfs: int = 25,
         max_retries: int = 2,
         retry_backoff_s: float = 1.0,
+        lockfile: Lockfile | Path | str | None = None,
     ) -> None:
         self._transport = transport
         self.timeout_s = float(timeout_s)
@@ -630,6 +767,110 @@ class TribunalBackfillFetcher:
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self._robots_cache: dict[str, RobotFileParser | _DisallowAllRobots | None] = {}
         self.robots_audited: dict[str, str] = {}
+        # The lockfile is the trust root for immutable revisions and per-file
+        # digests. An explicit lockfile always enforces; otherwise enforce for
+        # real network transports and skip for test doubles (MockTransport).
+        self._pins_enforced = lockfile is not None or not isinstance(
+            transport, httpx.MockTransport
+        )
+        self._lockfile: Lockfile | None = None
+        if self._pins_enforced:
+            if isinstance(lockfile, Lockfile):
+                self._lockfile = lockfile
+            else:
+                self._lockfile = load_and_validate_lockfile(
+                    lockfile if lockfile is not None else DEFAULT_LOCKFILE_PATH
+                )
+        self._dataset_revisions_cache: dict[str, str] | None = None
+        self._file_pins_cache: dict[str, str] | None = None
+
+    def _revision_map(self) -> dict[str, str]:
+        if self._dataset_revisions_cache is None:
+            revisions: dict[str, str] = {}
+            if self._lockfile is not None:
+                for src in self._lockfile.sources:
+                    if src.revision:
+                        dataset = _hf_dataset_id_from_uri(src.uri)
+                        if dataset:
+                            revisions.setdefault(dataset, src.revision)
+                    for key, value in src.dataset_revisions.items():
+                        if key and value:
+                            revisions[key] = value
+            self._dataset_revisions_cache = revisions
+        return self._dataset_revisions_cache
+
+    def _file_pin_map(self) -> dict[str, str]:
+        if self._file_pins_cache is None:
+            pins: dict[str, str] = {}
+            if self._lockfile is not None:
+                for src in self._lockfile.sources:
+                    for key, value in src.file_sha256.items():
+                        if key and value:
+                            pins[key] = value
+            self._file_pins_cache = pins
+        return self._file_pins_cache
+
+    def _revision_for(self, dataset_id: str) -> str | None:
+        """Return the pinned immutable revision, or ``None`` when not enforcing."""
+        if not self._pins_enforced:
+            return None
+        revision = self._revision_map().get(dataset_id)
+        if not revision:
+            raise ValueError(
+                f"No immutable revision pinned for {dataset_id!r} in sources.lock.yaml; "
+                "refusing to fetch the mutable 'main' branch."
+            )
+        return revision
+
+    def _hf_url(self, dataset_id: str, rel_path: str) -> str:
+        revision = self._revision_for(dataset_id)
+        ref = revision or "main"
+        return f"https://huggingface.co/datasets/{dataset_id}/resolve/{ref}/{rel_path}"
+
+    def _pinned_github_url(self, url: str) -> str:
+        if not self._pins_enforced:
+            return url
+        parsed = urlsplit(url)
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        if len(segments) < 3:
+            raise ValueError(f"Malformed GitHub raw URL {url!r}")
+        repo_key = f"github:{segments[0]}/{segments[1]}"
+        revision = self._revision_map().get(repo_key)
+        if not revision:
+            raise ValueError(
+                f"No immutable commit pinned for {repo_key!r} in sources.lock.yaml; "
+                "refusing to fetch the mutable 'main' branch."
+            )
+        new_path = "/" + "/".join([segments[0], segments[1], revision, *segments[3:]])
+        return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment))
+
+    def _pinned_sha_for(self, dataset_id: str, rel_path: str) -> str | None:
+        if not self._pins_enforced:
+            return None
+        pins = self._file_pin_map()
+        candidates = (
+            f"{dataset_id}/{rel_path}",
+            rel_path,
+            Path(rel_path).name,
+        )
+        for key in candidates:
+            value = pins.get(key)
+            if value:
+                return value
+        return None
+
+    def _verify_content_pin(
+        self, dataset_id: str, rel_path: str, content: bytes
+    ) -> None:
+        expected = self._pinned_sha_for(dataset_id, rel_path)
+        if not expected:
+            return
+        actual = hashlib.sha256(content).hexdigest()
+        if actual.lower() != expected.strip().lower():
+            raise ValueError(
+                f"SHA-256 mismatch for {dataset_id}/{rel_path}: "
+                f"expected {expected}, got {actual}"
+            )
 
     def _client(self) -> httpx.Client:
         return httpx.Client(
@@ -646,25 +887,52 @@ class TribunalBackfillFetcher:
         if host not in self._robots_cache:
             robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
             try:
-                resp = client.get(robots_url, headers={"User-Agent": self.user_agent})
-                if resp.status_code == 200:
+                status, body = self._fetch_robots_body(client, robots_url)
+                if status == 200:
                     rp = RobotFileParser()
                     rp.set_url(robots_url)
-                    rp.parse(resp.text.splitlines())
+                    rp.parse(body.decode("utf-8", errors="replace").splitlines())
                     self._robots_cache[host] = rp
                     self.robots_audited[host] = "200"
-                elif resp.status_code in (401, 403):
+                elif status in (401, 403):
                     self._robots_cache[host] = _DisallowAllRobots()
-                    self.robots_audited[host] = str(resp.status_code)
-                else:
+                    self.robots_audited[host] = str(status)
+                elif status in (404, 410):
+                    # No robots.txt is the standard "no restrictions" case.
                     self._robots_cache[host] = None
-                    self.robots_audited[host] = str(resp.status_code)
-            except (httpx.HTTPError, ssl.SSLError, OSError) as exc:
-                self._robots_cache[host] = None
+                    self.robots_audited[host] = str(status)
+                else:
+                    self._robots_cache[host] = _DisallowAllRobots()
+                    self.robots_audited[host] = str(status)
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError) as exc:
+                self._robots_cache[host] = _DisallowAllRobots()
                 self.robots_audited[host] = f"error:{type(exc).__name__}"
 
         policy = self._robots_cache[host]
         return True if policy is None else bool(policy.can_fetch(self.user_agent, url))
+
+    def _fetch_robots_body(
+        self,
+        client: httpx.Client,
+        robots_url: str,
+        *,
+        max_bytes: int = MAX_ROBOTS_BYTES,
+    ) -> tuple[int, bytes]:
+        """Stream ``robots.txt`` with a hard cap on decoded body bytes."""
+        with client.stream("GET", robots_url, headers={"User-Agent": self.user_agent}) as resp:
+            if resp.status_code != 200:
+                return resp.status_code, b""
+            cl_raw = (resp.headers.get("Content-Length") or "").strip()
+            if cl_raw.isdigit() and int(cl_raw) > max_bytes:
+                raise ValueError(f"robots.txt from {robots_url} exceeded {max_bytes} bytes")
+            buf = bytearray()
+            for chunk in resp.iter_bytes(chunk_size=65536):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise ValueError(f"robots.txt from {robots_url} exceeded {max_bytes} bytes")
+            return resp.status_code, bytes(buf)
 
     def _stream_checked_once(
         self,
@@ -733,7 +1001,7 @@ class TribunalBackfillFetcher:
                     check_robots=check_robots,
                     max_bytes=max_bytes,
                 )
-            except (PermissionError, ValueError, ssl.SSLError):
+            except (PermissionError, ValueError, ssl.SSLError, httpx.InvalidURL):
                 raise
             except retryable_excs as exc:
                 if _is_permanent_connect_error(exc) or attempt >= self.max_retries:
@@ -749,7 +1017,9 @@ class TribunalBackfillFetcher:
                 ra = (exc.response.headers.get("Retry-After") or "").strip()
                 if ra:
                     try:
-                        delay = max(delay, min(float(ra), 60.0))
+                        # Untrusted Retry-After is capped so a hostile upstream
+                        # cannot stall the whole sync.
+                        delay = max(delay, min(float(ra), MAX_RETRY_SLEEP_S))
                     except ValueError:
                         pass
                 if delay > 0:
@@ -833,7 +1103,7 @@ class TribunalBackfillFetcher:
                     parsed_rows.extend(
                         parse_nclat_orders_html(resp.text, base_url=listing_url, listing_kind=kind)
                     )
-                except (httpx.HTTPError, PermissionError, ValueError, OSError) as exc:
+                except (httpx.HTTPError, httpx.InvalidURL, PermissionError, ValueError, TypeError, OSError) as exc:
                     log.warning("NCLAT listing %s skipped: %s", listing_url, exc)
                     errors[listing_url] = str(exc)
 
@@ -855,7 +1125,15 @@ class TribunalBackfillFetcher:
                         if pdf_resp.content.startswith(b"%PDF-"):
                             pdf_res = extract_pdf_bytes(pdf_resp.content)
                             extracted_text = pdf_res.full_text.strip()
-                    except (httpx.HTTPError, PermissionError, PdfExtractionError, ValueError, OSError) as exc:
+                    except (
+                        httpx.HTTPError,
+                        httpx.InvalidURL,
+                        PermissionError,
+                        PdfExtractionError,
+                        ValueError,
+                        TypeError,
+                        OSError,
+                    ) as exc:
                         log.warning("NCLAT PDF %s failed: %s", pdf_url, exc)
                         errors[pdf_url] = str(exc)
 
@@ -950,7 +1228,7 @@ class TribunalBackfillFetcher:
                         for f in self._list_hf_files(client, OVERTHELEX_DATASET_ID)
                         if f.lower().endswith((".parquet", ".json", ".jsonl"))
                     ]
-                except (httpx.HTTPError, ValueError, OSError) as exc:
+                except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, OSError) as exc:
                     errors[OVERTHELEX_DATASET_ID] = str(exc)
                     return BackfillSyncResult(
                         stage="overthelex_decisions",
@@ -958,9 +1236,10 @@ class TribunalBackfillFetcher:
                     )
 
             for rel_path in files:
-                url = f"https://huggingface.co/datasets/{OVERTHELEX_DATASET_ID}/resolve/main/{rel_path}"
+                url = self._hf_url(OVERTHELEX_DATASET_ID, rel_path)
                 try:
                     resp = self._get_checked(client, url)
+                    self._verify_content_pin(OVERTHELEX_DATASET_ID, rel_path, resp.content)
                     rows = _decode_structured_payload(rel_path, resp.content)
                     if max_rows_per_split is not None:
                         rows = rows[: max(0, int(max_rows_per_split))]
@@ -971,7 +1250,14 @@ class TribunalBackfillFetcher:
                         if not norm.get("blocked_by_publication_ban"):
                             normalized_all.append(norm)
                             counts[str(norm["tier"])] += 1
-                except (httpx.HTTPError, ValueError, OSError, duckdb.Error) as exc:
+                except (
+                    httpx.HTTPError,
+                    httpx.InvalidURL,
+                    ValueError,
+                    TypeError,
+                    OSError,
+                    duckdb.Error,
+                ) as exc:
                     log.warning("overthelex split %s failed: %s", rel_path, exc)
                     errors[rel_path] = str(exc)
 
@@ -1034,7 +1320,7 @@ class TribunalBackfillFetcher:
             "respondent": row.get("respondent"),
             "judge": row.get("judge"),
             "decision_date": row.get("decision_date"),
-            "year": int(row["year"]) if row.get("year") is not None else None,
+            "year": safe_int(row.get("year")),
             "disposal_nature": row.get("disposal_nature_normalized") or row.get("disposal_nature"),
             "case_type": row.get("case_type"),
             "text": norm_text.cleaned_text,
@@ -1119,9 +1405,10 @@ class TribunalBackfillFetcher:
                     and f.lower().startswith(wanted_prefixes)
                 ]
                 for rel_path in target_files:
-                    url = f"https://huggingface.co/datasets/{ILTUR_DATASET_ID}/resolve/main/{rel_path}"
+                    url = self._hf_url(ILTUR_DATASET_ID, rel_path)
                     try:
                         resp = self._get_checked(client, url)
+                        self._verify_content_pin(ILTUR_DATASET_ID, rel_path, resp.content)
                         raw = _decode_structured_payload(rel_path, resp.content)
                         if max_rows_per_split is not None:
                             raw = raw[: max(0, int(max_rows_per_split))]
@@ -1129,10 +1416,23 @@ class TribunalBackfillFetcher:
                             norm = self._normalize_iltur_row(row, split_path=rel_path, idx=idx, source_url=url)
                             if not norm["blocked_by_publication_ban"]:
                                 iltur_rows.append(norm)
-                    except (httpx.HTTPError, ValueError, OSError, duckdb.Error) as exc:
+                    except (
+                        httpx.HTTPError,
+                        httpx.InvalidURL,
+                        ValueError,
+                        TypeError,
+                        OSError,
+                        duckdb.Error,
+                    ) as exc:
                         log.warning("IL-TUR split %s skipped (HF gated/unavailable): %s", rel_path, exc)
                         errors[f"{ILTUR_DATASET_ID}/{rel_path}"] = str(exc)
-            except (httpx.HTTPError, ValueError, OSError) as exc:
+            except (
+                httpx.HTTPError,
+                httpx.InvalidURL,
+                ValueError,
+                TypeError,
+                OSError,
+            ) as exc:
                 log.warning("IL-TUR listing failed: %s", exc)
                 errors[ILTUR_DATASET_ID] = str(exc)
 
@@ -1145,9 +1445,10 @@ class TribunalBackfillFetcher:
                         if f.lower().endswith((".parquet", ".json", ".jsonl", ".csv", ".zip"))
                     ]
                     for rel_path in files:
-                        url = f"https://huggingface.co/datasets/{ds_id}/resolve/main/{rel_path}"
+                        url = self._hf_url(ds_id, rel_path)
                         try:
                             resp = self._get_checked(client, url)
+                            self._verify_content_pin(ds_id, rel_path, resp.content)
                             raw = _decode_structured_payload(rel_path, resp.content)
                             if max_rows_per_split is not None:
                                 raw = raw[: max(0, int(max_rows_per_split))]
@@ -1157,10 +1458,24 @@ class TribunalBackfillFetcher:
                                 )
                                 if not norm["blocked_by_publication_ban"]:
                                     nyaya_rows.append(norm)
-                        except (httpx.HTTPError, ValueError, OSError, duckdb.Error, zipfile.BadZipFile) as exc:
+                        except (
+                            httpx.HTTPError,
+                            httpx.InvalidURL,
+                            ValueError,
+                            TypeError,
+                            OSError,
+                            duckdb.Error,
+                            zipfile.BadZipFile,
+                        ) as exc:
                             log.warning("NyayaAnumana split %s/%s skipped: %s", ds_id, rel_path, exc)
                             errors[f"{ds_id}/{rel_path}"] = str(exc)
-                except (httpx.HTTPError, ValueError, OSError) as exc:
+                except (
+                    httpx.HTTPError,
+                    httpx.InvalidURL,
+                    ValueError,
+                    TypeError,
+                    OSError,
+                ) as exc:
                     log.warning("NyayaAnumana %s skipped (HF gated/unavailable): %s", ds_id, exc)
                     errors[ds_id] = str(exc)
 
@@ -1200,7 +1515,7 @@ class TribunalBackfillFetcher:
             "court_code": "SC",
             "court_name": "Supreme Court of India",
             "title": nt.cleaned_text,
-            "year": int(row["year"]) if row.get("year") is not None and str(row["year"]).strip() else None,
+            "year": safe_int(row.get("year")),
             "text": nx.cleaned_text,
             "text_sha256": nx.text_sha256,
             "source_id": "ildc",
@@ -1230,7 +1545,7 @@ class TribunalBackfillFetcher:
             "court_code": "SC",
             "court_name": "Supreme Court of India",
             "title": nt.cleaned_text,
-            "year": int(row["year"]) if row.get("year") is not None and str(row["year"]).strip() else None,
+            "year": safe_int(row.get("year")),
             "outcome": str(row.get("label") or row.get("outcome") or "").strip() or None,
             "text": nx.cleaned_text,
             "text_sha256": nx.text_sha256,
@@ -1318,8 +1633,9 @@ class TribunalBackfillFetcher:
                         if f.lower().endswith((".parquet", ".json", ".jsonl"))
                     ]
                     for rel_path in files[:3]:
-                        url = f"https://huggingface.co/datasets/{ds_id}/resolve/main/{rel_path}"
+                        url = self._hf_url(ds_id, rel_path)
                         resp = self._get_checked(client, url)
+                        self._verify_content_pin(ds_id, rel_path, resp.content)
                         raw = _decode_structured_payload(rel_path, resp.content)
                         if max_rows_per_source is not None:
                             raw = raw[: max(0, int(max_rows_per_source))]
@@ -1328,7 +1644,7 @@ class TribunalBackfillFetcher:
                                 raw, kind=kind, source_dataset=ds_id, license_spdx=lic, source_url=url
                             )
                         )
-                except (httpx.HTTPError, ValueError, OSError, duckdb.Error) as exc:
+                except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, OSError, duckdb.Error) as exc:
                     hf_failed = True
                     log.warning("OpenNyAI HF dataset %s unavailable (%s); using GitHub mirror fallback if needed", ds_id, exc)
                     errors[ds_id] = str(exc)
@@ -1336,7 +1652,11 @@ class TribunalBackfillFetcher:
             if hf_failed or not merged:
                 for gh_url, lic, kind in OPENNYAI_GITHUB_MIRRORS:
                     try:
-                        resp = self._get_checked(client, gh_url)
+                        pinned_url = self._pinned_github_url(gh_url)
+                        resp = self._get_checked(client, pinned_url)
+                        repo_key = _github_repo_key(gh_url)
+                        rel_name = Path(urlsplit(gh_url).path).name
+                        self._verify_content_pin(repo_key, rel_name, resp.content)
                         raw = _decode_structured_payload(Path(urlsplit(gh_url).path).name, resp.content)
                         if max_rows_per_source is not None:
                             raw = raw[: max(0, int(max_rows_per_source))]
@@ -1346,10 +1666,16 @@ class TribunalBackfillFetcher:
                                 kind=kind,
                                 source_dataset=f"github:{Path(urlsplit(gh_url).path).name}",
                                 license_spdx=lic,
-                                source_url=gh_url,
+                                source_url=pinned_url,
                             )
                         )
-                    except (httpx.HTTPError, ValueError, OSError) as exc:
+                    except (
+                        httpx.HTTPError,
+                        httpx.InvalidURL,
+                        ValueError,
+                        TypeError,
+                        OSError,
+                    ) as exc:
                         log.warning("OpenNyAI GitHub mirror %s failed: %s", gh_url, exc)
                         errors[gh_url] = str(exc)
 

@@ -15,6 +15,7 @@ from typing import Any
 
 import duckdb
 
+from ..sanitize import normalize_identifier, normalize_metadata_text
 from ..storage.cause_list_store import CauseListStore
 from .builders.citation_graph import load_lecnet_edges
 from .builders.sqlite_core import (
@@ -679,7 +680,7 @@ def _clean_title_str(raw: str) -> str:
     s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
     s = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"\1", s)
     s = s.replace("**", "").replace("*", "")
-    return s.strip(" .—-*")
+    return normalize_metadata_text(s.strip(" .—-*"), max_chars=512)
 
 
 def _clean_vaquill_provision_text(raw_text: str) -> tuple[str, str | None]:
@@ -793,6 +794,125 @@ def _match_landmark(
         if lm["match_title"] in title_low and str(lm["year"]) in (nc_up or cnr_up or title_low):
             return lm
     return None
+
+
+_JUDGMENT_METADATA_CAPS: dict[str, int] = {
+    "title": 512,
+    "court_name": 256,
+    "bench": 512,
+    "cnr": 64,
+    "neutral_citation": 128,
+    "air_citation": 128,
+    "scc_citation": 128,
+    "scr_citation": 128,
+    "petitioner": 512,
+    "respondent": 512,
+    "judge_coram": 512,
+    "author_judge": 512,
+    "judge": 512,
+    "disposal_nature": 256,
+    "case_type": 128,
+    "source_url": 2048,
+    "pdf_s3_bucket": 128,
+    "pdf_s3_key": 1024,
+    "first_party_name": 512,
+    "second_party_name": 512,
+    "state": 128,
+    "district": 128,
+}
+_ACT_METADATA_CAPS: dict[str, int] = {
+    "short_name": 128,
+    "full_name": 512,
+    "act_number": 128,
+}
+_PROVISION_METADATA_CAPS: dict[str, int] = {
+    "act_short": 128,
+    "title": 512,
+    "chapter_title": 512,
+    "part": 256,
+    "source_url": 2048,
+}
+_CAUSE_LIST_METADATA_CAPS: dict[str, int] = {
+    "court": 64,
+    "bench": 512,
+    "judge": 512,
+    "item_number": 64,
+    "case_number": 128,
+    "cnr": 64,
+    "parties": 2000,
+    "purpose": 512,
+    "source_url": 2048,
+}
+_CAD_METADATA_CAPS: dict[str, int] = {
+    "title": 512,
+    "speaker": 256,
+    "volume": 32,
+    "article_ref": 256,
+    "source_url": 2048,
+}
+
+
+def _sanitize_meta_row(row: dict[str, Any], caps: dict[str, int]) -> None:
+    for key, cap in caps.items():
+        if key not in row:
+            continue
+        value = row[key]
+        if isinstance(value, list):
+            row[key] = [
+                normalize_metadata_text(item, max_chars=cap)
+                for item in value
+                if item is not None
+            ]
+        elif value is not None:
+            row[key] = normalize_metadata_text(value, max_chars=cap)
+
+
+def _sanitize_bundle_metadata(bundle: IngestInputBundle) -> IngestInputBundle:
+    """Normalize every free-text metadata field in an assembled ingest bundle.
+
+    This is the single ingest-side choke point: whatever upstream pack supplied
+    the text, titles/courts/parties/benches cannot carry control, BiDi, Tag or
+    ``<corpus_text>`` delimiter characters into SQLite, Parquet, LanceDB or JSONL.
+    """
+    for act in bundle.acts:
+        _sanitize_meta_row(act, _ACT_METADATA_CAPS)
+    for prov in bundle.provisions:
+        _sanitize_meta_row(prov, _PROVISION_METADATA_CAPS)
+    for prov in bundle.state_regulator_provisions:
+        _sanitize_meta_row(prov, _PROVISION_METADATA_CAPS)
+    for collection in (
+        bundle.sc_judgments,
+        bundle.hc_web_rows,
+        bundle.hc_mobile_rows,
+        bundle.ildc_rows,
+        bundle.tribunal_rows,
+        bundle.regulator_order_rows,
+        bundle.ddl_district_rows,
+    ):
+        for row in collection:
+            _sanitize_meta_row(row, _JUDGMENT_METADATA_CAPS)
+    for cad in bundle.cad_debates:
+        _sanitize_meta_row(cad, _CAD_METADATA_CAPS)
+    for cl in bundle.cause_lists:
+        _sanitize_meta_row(cl, _CAUSE_LIST_METADATA_CAPS)
+        if isinstance(cl.get("advocates"), list):
+            cl["advocates"] = [
+                normalize_metadata_text(item, max_chars=256)
+                for item in cl["advocates"]
+                if item is not None
+            ]
+        if cl.get("cnr"):
+            cl["cnr"] = normalize_identifier(cl["cnr"], max_chars=64)
+        if cl.get("case_number"):
+            cl["case_number"] = normalize_identifier(cl["case_number"], max_chars=128)
+    for edge in bundle.citation_edges:
+        if edge.get("para_ref") is not None:
+            edge["para_ref"] = normalize_metadata_text(edge["para_ref"], max_chars=128)
+        if edge.get("quoting_excerpt") is not None:
+            edge["quoting_excerpt"] = normalize_metadata_text(
+                edge["quoting_excerpt"], max_chars=2000
+            )
+    return bundle
 
 
 def load_staged_ingest_bundle(
@@ -2664,7 +2784,7 @@ def load_staged_ingest_bundle(
             seen_edge_keys.add(ekey)
             edges.append(lrow)
 
-    return IngestInputBundle(
+    bundle = IngestInputBundle(
         acts=list(acts_by_id.values()),
         aliases=sorted(aliases.items()),
         provisions=list(provisions_by_key.values()),
@@ -2681,3 +2801,4 @@ def load_staged_ingest_bundle(
         cad_debates=cad_debates_rows,
         cause_lists=cause_list_rows,
     )
+    return _sanitize_bundle_metadata(bundle)

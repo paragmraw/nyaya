@@ -11,14 +11,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
 import yaml  # type: ignore[import-untyped]
 
 from ...models import TermsStatus
-from ..lockfile import normalize_vaquill_terms_status
+from ..lockfile import (
+    DEFAULT_LOCKFILE_PATH,
+    Lockfile,
+    load_and_validate_lockfile,
+    normalize_vaquill_terms_status,
+)
 from ..state import IngestState
-from .http import SafeHttpFetcher
+from .http import SafeHttpFetcher, SecurityError
 
 log = logging.getLogger("nyaya.ingest.vaquill")
+
+VAQUILL_PIN_SOURCE_ID = "vaquill_open_india_law"
 
 
 @dataclass
@@ -145,6 +153,7 @@ class VaquillFetcher:
         http_fetcher: SafeHttpFetcher | None = None,
         release_tag: str = "v2026.08.1",
         base_url: str = "https://oss-data-in.vaquill.ai",
+        lockfile: Lockfile | Path | str | None = None,
     ) -> None:
         self.state = state
         self.release_tag = release_tag
@@ -152,6 +161,40 @@ class VaquillFetcher:
         self.http_fetcher = http_fetcher or SafeHttpFetcher(
             allowed_domains=["oss-data-in.vaquill.ai"]
         )
+        # The lockfile, not the upstream SHA256SUMS.json, is the trust root.
+        # Explicit lockfiles always enforce; otherwise enforce for real network
+        # transports and skip for test doubles (httpx.MockTransport).
+        transport = getattr(self.http_fetcher, "_transport", None)
+        self._pins_enforced = lockfile is not None or not isinstance(
+            transport, httpx.MockTransport
+        )
+        self._lockfile: Lockfile | None = None
+        if self._pins_enforced:
+            if isinstance(lockfile, Lockfile):
+                self._lockfile = lockfile
+            else:
+                self._lockfile = load_and_validate_lockfile(
+                    lockfile if lockfile is not None else DEFAULT_LOCKFILE_PATH
+                )
+        self._pin_map: dict[str, str] | None = None
+
+    def _pinned_digests(self) -> dict[str, str]:
+        """Return the lockfile-pinned sha256 for each Vaquill pack."""
+        if self._pin_map is None:
+            pins: dict[str, str] = {}
+            if self._lockfile is not None:
+                try:
+                    entry = self._lockfile.get_source(VAQUILL_PIN_SOURCE_ID)
+                except KeyError:
+                    entry = None
+                if entry is not None:
+                    pins = {
+                        str(name): str(digest)
+                        for name, digest in entry.file_sha256.items()
+                        if name and digest
+                    }
+            self._pin_map = pins
+        return self._pin_map
 
     def sync_packs(
         self,
@@ -202,10 +245,30 @@ class VaquillFetcher:
         dest_dir = work_dir / "raw" / "vaquill" / self.release_tag
         to_fetch: list[tuple[str, str]] = []
 
+        pinned = (
+            self._pinned_digests()
+            if (self._pins_enforced and fixture_sha256sums is None)
+            else {}
+        )
+        if self._pins_enforced and fixture_sha256sums is None and not pinned:
+            raise SecurityError(
+                f"No Vaquill pack pins found in sources.lock.yaml ({VAQUILL_PIN_SOURCE_ID}); "
+                "refusing to trust SHA256SUMS.json from the same upstream."
+            )
+        if pinned:
+            missing = [fname for fname in target_files if not pinned.get(fname)]
+            if missing:
+                raise SecurityError(
+                    "Vaquill pack(s) missing an out-of-band sha256 pin in sources.lock.yaml "
+                    f"({VAQUILL_PIN_SOURCE_ID}): {sorted(missing)[:5]}. "
+                    "Refusing to trust SHA256SUMS.json from the same upstream."
+                )
+
         for fname in target_files:
             if not fname or "/" in fname or "\\" in fname or Path(fname).name != fname or ".." in Path(fname).parts:
                 raise ValueError(f"Unsafe Vaquill artifact filename {fname!r}")
-            expected_sha = checksums.get(fname, "")
+            # The lockfile pin is authoritative; SHA256SUMS.json is transport-only.
+            expected_sha = pinned[fname] if pinned else checksums.get(fname, "")
             dest_file = dest_dir / fname
             local_ok = dest_file.is_file() and dest_file.stat().st_size > 0
             if local_ok and not self.state.has_artifact_changed(

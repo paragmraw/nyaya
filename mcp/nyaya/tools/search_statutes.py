@@ -5,12 +5,20 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from ..exceptions import InvalidFilter
+from ..limits import (
+    MAX_FILTER_LENGTH,
+    validate_cursor,
+    validate_limit,
+    validate_offset,
+    validate_text_length,
+)
 from ..models import ProvisionKind, StatuteHit, StatuteSearchQuery, StatuteSearchResponse
 from ..storage import get_retrieval
 from ._error import structured_errors
 from ._util import (
     effective_commercial_safe,
     ensure_framed,
+    frame_metadata,
     run_sync,
     validate_query_length,
 )
@@ -39,8 +47,12 @@ def search_statutes(
         )
     validate_query_length(query)
     cs_only = effective_commercial_safe(commercial_safe_only)
-    clamped_limit = max(1, min(int(limit), 25))
-    clamped_offset = max(0, int(offset))
+    clamped_limit = min(validate_limit(limit, default=10), 25)
+    clamped_offset = validate_offset(offset)
+    validate_cursor(cursor)
+    validate_text_length(act, MAX_FILTER_LENGTH, field="act")
+    validate_text_length(jurisdiction, MAX_FILTER_LENGTH, field="jurisdiction")
+    validate_text_length(category, MAX_FILTER_LENGTH, field="category")
 
     q = StatuteSearchQuery(
         query=query.strip(),
@@ -60,6 +72,11 @@ def search_statutes(
     framed_results: list[StatuteHit] = []
     for hit in resp.results:
         raw_snippet = hit.snippet[:400] if hit.snippet else ""
+        framed_title = (
+            frame_metadata(hit.title, doc_id=hit.doc_id, provenance=hit.provenance)
+            if hit.title
+            else hit.title
+        )
         framed_results.append(
             hit.model_copy(
                 update={
@@ -67,7 +84,8 @@ def search_statutes(
                         raw_snippet,
                         doc_id=hit.doc_id,
                         provenance=hit.provenance,
-                    )
+                    ),
+                    "title": framed_title,
                 }
             )
         )

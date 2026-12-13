@@ -14,8 +14,14 @@ import httpx
 from pydantic import BaseModel, Field
 
 from ..citations import canonicalize_court, normalize_jurisdiction
-from ..exceptions import CommercialLicenseBlocked, StorageUnavailable
+from ..exceptions import CommercialLicenseBlocked, InvalidFilter, StorageUnavailable
+from ..limits import MAX_COURT_FILTERS, MAX_COURT_ITEM_LENGTH
 from ..models import TermsStatus
+
+# Hard ceiling on partitions returned for one request. Storage callers may ask
+# for fewer, never more: this bounds attacker-supplied court lists that would
+# otherwise force a scan of every High Court / district partition.
+MAX_RESOLVED_PARTITIONS = 25
 
 _TRUSTED_REDIRECT_SUFFIXES: tuple[str, ...] = (
     "github.com",
@@ -173,20 +179,92 @@ def load_manifest(
     return CorpusManifest.model_validate(data)
 
 
-def _match_court(part_court: str | None, requested: str | list[str] | None) -> bool:
+def _court_filter_keys(requested: str | list[str] | None) -> set[tuple[str, str]] | None:
+    """Canonicalize every requested court exactly once into a lookup set.
+
+    Returns ``None`` when no court filter was supplied, otherwise a set of
+    ``(kind, value)`` pairs where kind is either ``"norm"`` (whitespace/lower
+    normal form) or ``"canon"`` (canonical court code). Validation happens at
+    the storage boundary so direct callers cannot bypass the model-layer caps.
+    """
     if requested is None:
+        return None
+    items = [requested] if isinstance(requested, str) else list(requested)
+    if len(items) > MAX_COURT_FILTERS:
+        raise InvalidFilter(
+            f"court accepts at most {MAX_COURT_FILTERS} values; got {len(items)}.",
+            kind="court",
+            hint=f"Use at most {MAX_COURT_FILTERS} court values.",
+        )
+    keys: set[tuple[str, str]] = set()
+    for item in items:
+        text = str(item).strip()
+        if not text:
+            continue
+        if len(text) > MAX_COURT_ITEM_LENGTH:
+            raise InvalidFilter(
+                f"court value too long ({len(text)} chars); maximum is {MAX_COURT_ITEM_LENGTH}.",
+                kind="court",
+                hint=f"Shorten each court value to at most {MAX_COURT_ITEM_LENGTH} characters.",
+            )
+        keys.add(("norm", text.lower()))
+        canon = (canonicalize_court(text) or "").lower()
+        if canon:
+            keys.add(("canon", canon))
+    return keys
+
+
+def _match_court(part_court: str | None, court_keys: set[tuple[str, str]] | None) -> bool:
+    """O(1) partition match against pre-canonicalized requested courts."""
+    if court_keys is None:
         return True
     if not part_court:
         return False
-    req_list = [requested] if isinstance(requested, str) else list(requested)
     p_norm = part_court.strip().lower()
+    if ("norm", p_norm) in court_keys:
+        return True
     p_canon = (canonicalize_court(part_court) or "").lower()
-    for r in req_list:
-        r_norm = r.strip().lower()
-        r_canon = (canonicalize_court(r) or "").lower()
-        if r_norm == p_norm or (r_canon and r_canon == p_canon):
-            return True
-    return False
+    return bool(p_canon) and ("canon", p_canon) in court_keys
+
+
+def _limit_resolved_partitions(
+    matched: list[tuple[PartitionEntry, str]],
+    max_partitions: int,
+) -> list[str]:
+    """Return at most ``max_partitions`` URIs, round-robin across court/state groups."""
+    if len(matched) <= max_partitions:
+        return [uri for _, uri in matched]
+    grouped: dict[str, list[tuple[int, str]]] = {}
+    order: list[str] = []
+    for part, uri in matched:
+        key = (
+            part.court_code
+            or part.state_code
+            or part.forum_code
+            or part.regulator_code
+            or ""
+        ).strip().lower() or uri
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append((int(part.year_max or part.year_min or 0), uri))
+    for items in grouped.values():
+        items.sort(key=lambda pair: pair[0], reverse=True)
+    selected: list[str] = []
+    idx = 0
+    while len(selected) < max_partitions:
+        progressed = False
+        for key in order:
+            items = grouped[key]
+            if idx < len(items):
+                selected.append(items[idx][1])
+                progressed = True
+                if len(selected) >= max_partitions:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return selected
 
 
 def resolve_partitions(
@@ -203,8 +281,14 @@ def resolve_partitions(
     base_dir: Path | None = None,
     s3_bucket: str | None = None,
     offline_only: bool = False,
+    max_partitions: int = MAX_RESOLVED_PARTITIONS,
 ) -> list[str]:
-    """Prune partitions in Python and return concrete local/S3/HTTPS URIs."""
+    """Prune partitions in Python and return concrete local/S3/HTTPS URIs.
+
+    The result is capped at ``max_partitions`` (never above
+    ``MAX_RESOLVED_PARTITIONS``). A huge attacker-supplied ``court`` list is
+    rejected up front rather than expanded once per partition.
+    """
     ds = manifest.datasets.get(dataset)
     if ds is None:
         return []
@@ -215,10 +299,12 @@ def resolve_partitions(
             hint="Disable commercial_safe_only for academic/non-commercial research.",
         )
 
+    cap = max(1, min(int(max_partitions), MAX_RESOLVED_PARTITIONS))
+    court_keys = _court_filter_keys(court)
     norm_state = normalize_jurisdiction(state)
-    uris: list[str] = []
+    matched: list[tuple[PartitionEntry, str]] = []
     for part in ds.partitions:
-        if court is not None and not _match_court(part.court_code or part.court_name, court):
+        if court_keys is not None and not _match_court(part.court_code or part.court_name, court_keys):
             continue
         if norm_state is not None and (part.state_code or "").lower() != norm_state.lower():
             continue
@@ -236,17 +322,17 @@ def resolve_partitions(
             if "\\" not in clean_key and not Path(clean_key).is_absolute() and ".." not in Path(clean_key).parts:
                 local_path = base_dir / clean_key
                 if local_path.is_file():
-                    uris.append(str(local_path))
+                    matched.append((part, str(local_path)))
                     continue
                 stripped_key = _RELEASE_PREFIX_RE.sub("", clean_key)
                 if stripped_key != clean_key and "\\" not in stripped_key and ".." not in Path(stripped_key).parts:
                     stripped_path = base_dir / stripped_key
                     if stripped_path.is_file():
-                        uris.append(str(stripped_path))
+                        matched.append((part, str(stripped_path)))
                         continue
         if s3_bucket and not offline_only:
-            uris.append(f"s3://{s3_bucket}/{part.s3_key}")
+            matched.append((part, f"s3://{s3_bucket}/{part.s3_key}"))
         elif part.public_url and not offline_only:
-            uris.append(part.public_url)
+            matched.append((part, part.public_url))
 
-    return uris
+    return _limit_resolved_partitions(matched, cap)

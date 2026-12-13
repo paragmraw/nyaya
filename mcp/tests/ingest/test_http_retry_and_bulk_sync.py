@@ -720,7 +720,8 @@ def test_other_fetchers_hardening_regressions(
         retry_backoff_s=0.0,
     )
     with tb_fetcher._client() as client:
-        assert tb_fetcher._audit_robots(client, "https://nclat.nic.in/daily-order") is True
+        # A robots.txt fetch error fails closed for that host.
+        assert tb_fetcher._audit_robots(client, "https://nclat.nic.in/daily-order") is False
         assert "error:SSLError" in tb_fetcher.robots_audited.get("nclat.nic.in", "")
         with pytest.raises(ValueError, match="max_bytes"):
             tb_fetcher._get_checked(client, "https://nclat.nic.in/daily-order", max_bytes=50)

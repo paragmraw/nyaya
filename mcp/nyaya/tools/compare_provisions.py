@@ -20,11 +20,25 @@ from ._error import structured_errors
 from ._util import (
     effective_commercial_safe,
     ensure_framed,
+    frame_metadata,
     resolve_act_and_ref,
     run_sync,
+    validate_citation_inputs,
 )
 
 _CLAUSE_SPLIT_RE = re.compile(r"(?<=[.;:])\s+|\n+")
+
+
+def _frame_optional(
+    value: str | None,
+    *,
+    doc_id: str,
+    provenance,
+    max_chars: int = 512,
+) -> str | None:
+    if not value:
+        return value
+    return frame_metadata(value, doc_id=doc_id, provenance=provenance, max_chars=max_chars)
 
 
 def _record_to_response(rec: ProvisionRecord, *, include_text: bool) -> ProvisionResponse:
@@ -33,19 +47,35 @@ def _record_to_response(rec: ProvisionRecord, *, include_text: bool) -> Provisio
         if include_text and rec.text
         else ""
     )
+    framed_links = []
+    for link in rec.top_links[:15]:
+        note = link.context_note
+        if note:
+            note = frame_metadata(
+                note,
+                doc_id=f"{link.from_ref.act}:{link.from_ref.ref}->{link.to_ref.act}:{link.to_ref.ref}",
+                provenance=link.provenance or rec.provenance,
+            )
+        framed_links.append(link.model_copy(update={"context_note": note}))
     return ProvisionResponse(
         act=rec.act,
-        act_full_name=rec.act_full_name,
+        act_full_name=frame_metadata(
+            rec.act_full_name, doc_id=rec.doc_id, provenance=rec.provenance
+        ),
         jurisdiction=rec.jurisdiction,
         kind=rec.kind,
         ref=rec.ref,
-        title=rec.title,
+        title=_frame_optional(rec.title, doc_id=rec.doc_id, provenance=rec.provenance),
         chapter_num=rec.chapter_num,
-        chapter_title=rec.chapter_title,
-        part=rec.part,
+        chapter_title=_frame_optional(
+            rec.chapter_title, doc_id=rec.doc_id, provenance=rec.provenance
+        ),
+        part=_frame_optional(
+            rec.part, doc_id=rec.doc_id, provenance=rec.provenance, max_chars=256
+        ),
         text=framed_text,
         validity=rec.validity,
-        top_links=rec.top_links[:15],
+        top_links=framed_links,
         provenance=rec.provenance,
     )
 
@@ -83,6 +113,8 @@ def compare_provisions(
     commercial_safe_only: bool = False,
 ) -> ProvisionComparisonResponse:
     """Compare old/new criminal (IPC<->BNS, CrPC<->BNSS, IEA<->BSA) or tax (ITAct1961<->ITAct2025) provisions."""
+    validate_citation_inputs(act=old_act, ref=old_section, citation=source)
+    validate_citation_inputs(act=new_act, ref=new_section, citation=target)
     backend = get_backend()
     cs_only = effective_commercial_safe(commercial_safe_only)
     alias_map = backend.get_alias_map()
@@ -219,6 +251,32 @@ def compare_provisions(
     clause_diffs: list[ClauseDiff] = []
     if include_text and target_records:
         clause_diffs = _compute_clause_diffs(src_rec.text, target_records[0].text)
+        clause_diffs = [
+            ClauseDiff(
+                op=d.op,
+                source_excerpt=(
+                    frame_metadata(
+                        d.source_excerpt,
+                        doc_id=f"{src_rec.doc_id}:diff",
+                        provenance=src_rec.provenance,
+                        max_chars=400,
+                    )
+                    if d.source_excerpt
+                    else None
+                ),
+                target_excerpt=(
+                    frame_metadata(
+                        d.target_excerpt,
+                        doc_id=f"{target_records[0].doc_id}:diff",
+                        provenance=target_records[0].provenance,
+                        max_chars=400,
+                    )
+                    if d.target_excerpt
+                    else None
+                ),
+            )
+            for d in clause_diffs
+        ]
 
     if not transitional_rule and src_rec.act in {"IPC", "CrPC", "EvidenceAct", "BNS", "BNSS", "BSA"}:
         transitional_rule = (
@@ -233,15 +291,25 @@ def compare_provisions(
             "after 2026-04-01 are governed by the Income-tax Act, 2025."
         )
 
+    def _frame_prose(value: str | None, label: str, *, max_chars: int = 2000) -> str | None:
+        if not value:
+            return value
+        return frame_metadata(
+            value,
+            doc_id=f"{src_rec.doc_id}:{label}",
+            provenance=provenance,
+            max_chars=max_chars,
+        )
+
     return ProvisionComparisonResponse(
         mapping_type=mapping_type,
         source_provision=_record_to_response(src_rec, include_text=include_text),
         target_provisions=[_record_to_response(r, include_text=include_text) for r in target_records],
-        diff_summary=diff_summary,
+        diff_summary=_frame_prose(diff_summary, "diff_summary"),
         clause_diffs=clause_diffs,
-        punishment_delta=punishment_delta,
-        procedural_delta=procedural_delta,
-        transitional_rule=transitional_rule,
+        punishment_delta=_frame_prose(punishment_delta, "punishment_delta"),
+        procedural_delta=_frame_prose(procedural_delta, "procedural_delta"),
+        transitional_rule=_frame_prose(transitional_rule, "transitional_rule"),
         provenance=provenance,
         offence_classification=offence_classification,
     )

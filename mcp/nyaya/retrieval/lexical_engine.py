@@ -16,6 +16,7 @@ from ..citations import court_code_variants, court_display_name, normalize_juris
 from ..config import Settings
 from ..exceptions import CommercialLicenseBlocked, QueryTooBroad, StorageUnavailable
 from ..ingest.fetchers.cad_official import expand_cad_article_query
+from ..limits import MAX_CURSOR_CHARS, MAX_LIMIT, MAX_OFFSET, MAX_SCORING_TOKENS
 from ..models import (
     CourtTier,
     JudgmentCard,
@@ -57,6 +58,25 @@ from .ranking import (
 )
 
 _STATUTE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
+# Fixed upper bounds on the number of candidates pulled from SQLite/LanceDB for
+# a single page. Fetch sizes are deliberately independent of the client offset
+# so a deep-pagination request cannot force whole-table materialization.
+_CANDIDATE_WINDOW = MAX_LIMIT * 5
+_LANCE_CANDIDATE_WINDOW = MAX_LIMIT * 2
+
+
+def _bounded_fetch_window(page_size: int) -> int:
+    return max(50, min(_CANDIDATE_WINDOW, max(int(page_size) * 4, 100)))
+
+
+def _cap_query_tokens(query: str | None, max_tokens: int = MAX_SCORING_TOKENS) -> str:
+    """Cap token cardinality before a query reaches SQLite/LanceDB scoring."""
+    if not query:
+        return ""
+    tokens = query.split()
+    if len(tokens) <= max_tokens:
+        return query
+    return " ".join(tokens[:max_tokens])
 _DIGITS_COURT_CODE_RE = re.compile(r"^\d+[_~]\d+$")
 # Python-`re` signal over a JudgmentCard's title/case-type/acts/snippet. The DuckDB title filter
 # uses its own RE2 pattern (duckdb_store._ANTICIPATORY_BAIL_REGEX); the dialects differ.
@@ -131,14 +151,18 @@ def encode_cursor(offset: int) -> str:
 
 
 def decode_cursor(cursor: str | None, default_offset: int = 0) -> int:
+    fallback = max(0, min(int(default_offset), MAX_OFFSET))
     if not cursor:
-        return max(0, int(default_offset))
+        return fallback
+    if len(cursor) > MAX_CURSOR_CHARS:
+        return fallback
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-        return max(0, int(data.get("offset", 0)))
+        offset = int(data.get("offset", 0))
     except Exception:
-        return max(0, int(default_offset))
+        return fallback
+    return max(0, min(offset, MAX_OFFSET))
 
 
 def _lance_row_to_statute_hit(row: dict[str, Any]) -> StatuteHit:
@@ -459,6 +483,9 @@ class LexicalRetrievalEngine:
             alias_map=alias_map,
             backend=self.backend,
         )
+        scoring_query = _cap_query_tokens(q.query)
+        fetch_window = _bounded_fetch_window(limit)
+        lance_window = min(fetch_window, _LANCE_CANDIDATE_WINDOW)
 
         cad_only = (q.kind == "cad_debate") or (
             q.act is not None and q.act.strip().upper() == "CAD"
@@ -521,30 +548,30 @@ class LexicalRetrievalEngine:
             and (not cad_only or (include_cad and hasattr(self.lance, "search_cad_debates")))
         ):
             try:
-                q_vec = hybrid_provider.embed_query(q.query.strip())
+                q_vec = hybrid_provider.embed_query(scoring_query.strip())
             except Exception:
                 q_vec = None
 
         def _run_sqlite() -> list[StatuteHit]:
             if isinstance(self.backend, SqliteStore):
                 return self.backend.search_statutes_fts(
-                    q.query,
+                    scoring_query,
                     act=q.act,
                     jurisdiction=q.jurisdiction,
                     kind=q.kind,
                     category=q.category,
                     status=q.status,
                     exact_phrase=(q.query_mode == "exact_phrase"),
-                    limit=max(50, offset + limit),
+                    limit=fetch_window,
                     offset=0,
                     commercial_safe_only=cs_only,
                 )
             if isinstance(self.backend, InMemoryCorpusBackend):
                 return self.backend.search_statutes_simple(
-                    q.query,
+                    scoring_query,
                     act=q.act,
                     commercial_safe_only=cs_only,
-                    limit=max(50, offset + limit),
+                    limit=fetch_window,
                 )
             return []
 
@@ -567,22 +594,22 @@ class LexicalRetrievalEngine:
                     rows = _call_hybrid_search(
                         self.lance,
                         STATE_ACTS_REGULATORS_TABLE,
-                        q.query,
+                        scoring_query,
                         filters=sr_clauses,
                         embedding_provider=hybrid_provider,
                         query_vector=q_vec,
                         commercial_safe_only=cs_only,
-                        limit=max(25, offset + limit),
+                        limit=lance_window,
                     )
                 else:
                     rows = self.lance.search_state_regulators(
-                        q.query,
+                        scoring_query,
                         act=q.act,
                         jurisdiction=q.jurisdiction,
                         category=q.category,
                         status=q.status,
                         commercial_safe_only=cs_only,
-                        limit=max(25, offset + limit),
+                        limit=lance_window,
                     )
                 return rows, False
             except StorageUnavailable:
@@ -603,12 +630,12 @@ class LexicalRetrievalEngine:
                 rows = _call_hybrid_search(
                     self.lance,
                     CORE_PROVISIONS_TABLE,
-                    q.query,
+                    scoring_query,
                     filters=core_clauses,
                     embedding_provider=hybrid_provider,
                     query_vector=q_vec,
                     commercial_safe_only=cs_only,
-                    limit=max(25, offset + limit),
+                    limit=lance_window,
                 )
                 return rows, False
             except StorageUnavailable as exc:
@@ -616,8 +643,8 @@ class LexicalRetrievalEngine:
 
         def _run_cad() -> tuple[list[dict[str, Any]], bool]:
             assert self.lance is not None
-            cad_query = expand_cad_article_query(q.query)
-            cad_limit = max(25, offset + limit) if cad_only else min(10, max(5, limit))
+            cad_query = expand_cad_article_query(scoring_query)
+            cad_limit = lance_window if cad_only else min(10, max(5, limit))
             cad_q_vec = q_vec if cad_query.strip() == q.query.strip() else None
             try:
                 if use_lance_hybrid:
@@ -897,6 +924,8 @@ class LexicalRetrievalEngine:
             alias_map=alias_map,
             backend=self.backend,
         )
+        scoring_query = _cap_query_tokens(q.query)
+        fetch_window = _bounded_fetch_window(limit)
         expanded_strs = [f"{a} s.{r}" for a, r in analyzed.equivalent_statute_refs]
 
         # 1. Exact judgment citation hits
@@ -919,6 +948,7 @@ class LexicalRetrievalEngine:
         base_q = (q.query or "").strip() if has_lance_query else ""
         if has_lance_query and not base_q and analyzed.exact_statute_refs:
             base_q = " ".join(f"{a} {r}" for a, r in analyzed.exact_statute_refs)
+        base_q = _cap_query_tokens(base_q)
 
         c_code: str | None = None
         if isinstance(q.court, str):
@@ -945,7 +975,7 @@ class LexicalRetrievalEngine:
         def _run_sqlite_j() -> list[JudgmentCard]:
             assert isinstance(self.backend, SqliteStore)
             return self.backend.search_judgments_fts(
-                q.query,
+                scoring_query,
                 court=q.court if isinstance(q.court, (str, list)) else None,
                 tier=tier,
                 judge=q.judge,
@@ -956,7 +986,7 @@ class LexicalRetrievalEngine:
                 year_to=year_to,
                 disposal_nature=q.disposal_nature,
                 case_type=q.case_type,
-                limit=max(25, offset + limit),
+                limit=fetch_window,
                 commercial_safe_only=cs_only,
             )
 

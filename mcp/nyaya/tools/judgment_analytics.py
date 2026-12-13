@@ -6,6 +6,13 @@ from datetime import date as Date
 from typing import Any, Literal
 
 from ..exceptions import CommercialLicenseBlocked
+from ..limits import (
+    MAX_COURT_FILTERS,
+    MAX_COURT_ITEM_LENGTH,
+    MAX_FILTER_LENGTH,
+    validate_string_list,
+    validate_text_length,
+)
 from ..models import (
     AnalyticsBucket,
     AnalyticsTier,
@@ -14,6 +21,7 @@ from ..models import (
 )
 from ..storage import get_analytics
 from ._error import structured_errors
+from ._publication_guard import record_ban
 from ._util import (
     effective_commercial_safe,
     ensure_framed,
@@ -66,13 +74,33 @@ def judgment_analytics(
 
     parsed_from = parse_optional_date(date_from, field="date_from")
     parsed_to = parse_optional_date(date_to, field="date_to")
+    for field_name, field_value in (
+        ("bench", bench),
+        ("state", state),
+        ("district", district),
+        ("judge", judge),
+        ("act", act),
+        ("section", section),
+        ("disposal_nature", disposal_nature),
+    ):
+        validate_text_length(field_value, MAX_FILTER_LENGTH, field=field_name)
+    court_values = validate_string_list(
+        court,
+        field="court",
+        max_items=MAX_COURT_FILTERS,
+        max_item_length=MAX_COURT_ITEM_LENGTH,
+    )
+    if isinstance(court, str):
+        court_filter: str | list[str] | None = court_values[0] if court_values else None
+    else:
+        court_filter = court_values or None
     eff_year_from = year_from or (parsed_from.year if parsed_from else None)
     eff_year_to = year_to or (parsed_to.year if parsed_to else None)
     clamped_top_k = max(1, min(int(top_k), 100))
     clamped_samples = max(0, min(int(sample_cases), 5))
 
     filters: dict[str, Any] = {
-        "court": court,
+        "court": court_filter,
         "bench": bench.strip() if bench and bench.strip() else None,
         "state": state.strip() if state and state.strip() else None,
         "district": district.strip() if district and district.strip() else None,
@@ -97,8 +125,27 @@ def judgment_analytics(
     for b in res.buckets:
         samples: list[JudgmentCard] = []
         for s in b.samples:
+            # Parquet sample cards are metadata-only (no snippet); scan the
+            # returned metadata so sealed/in-camera matters never surface here.
+            ban = record_ban(
+                (
+                    s.snippet,
+                    s.title,
+                    s.cnr,
+                    s.case_id,
+                    s.court,
+                    s.court_code,
+                    s.bench,
+                    s.author_judge,
+                    s.disposal_nature,
+                    s.case_type,
+                    *s.coram,
+                )
+            )
+            if ban.blocked:
+                continue
             snip = (
-                ensure_framed(s.snippet, doc_id=s.case_id, provenance=s.provenance)
+                ensure_framed(s.snippet[:500], doc_id=s.case_id, provenance=s.provenance)
                 if s.snippet
                 else None
             )

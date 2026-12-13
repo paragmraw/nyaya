@@ -141,6 +141,7 @@ class McpCallApiResponse(BaseModel):
     result: Any = None
     jsonrpc_request: dict[str, Any] = Field(default_factory=dict)
     jsonrpc_response: dict[str, Any] = Field(default_factory=dict)
+    truncated: bool = False
 
 
 class BriefAuditApiResponse(CitationAuditResponse):
@@ -149,6 +150,7 @@ class BriefAuditApiResponse(CitationAuditResponse):
     duration_ms: float
     jsonrpc_request: dict[str, Any] = Field(default_factory=dict)
     jsonrpc_response: dict[str, Any] = Field(default_factory=dict)
+    truncated: bool = False
 
 
 API_RESPONSE_MODELS: dict[str, type[BaseModel]] = {

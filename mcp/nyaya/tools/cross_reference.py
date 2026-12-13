@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from ..exceptions import NotFound
+from ..limits import validate_cursor, validate_limit, validate_offset
 from ..models import (
     CitationEdgeRecord,
     CrossRefDirection,
@@ -15,11 +16,13 @@ from ..models import (
 from ..retrieval import decode_cursor, encode_cursor
 from ..storage import get_backend
 from ._error import structured_errors
+from ._publication_guard import excerpt_allowed, record_ban
 from ._util import (
     effective_commercial_safe,
     ensure_framed,
     resolve_act_and_ref,
     run_sync,
+    validate_citation_inputs,
 )
 
 RelationKind = Literal[
@@ -47,6 +50,8 @@ def cross_reference(
     cursor: str | None = None,
 ) -> CrossRefResponse:
     """Look up bidirectional statutory cross-references for a section, article, schedule, or rule."""
+    validate_citation_inputs(act=act, ref=ref, section=section)
+    validate_cursor(cursor)
     backend = get_backend()
     cs_only = effective_commercial_safe(commercial_safe_only)
     raw_ref = ref or (section or "")
@@ -69,8 +74,8 @@ def cross_reference(
             hint="Use browse_statute or search_statutes to find valid provision references.",
         )
 
-    clamped_limit = max(1, min(int(limit), 100))
-    resolved_offset = decode_cursor(cursor, offset)
+    clamped_limit = min(validate_limit(limit, default=25), 100)
+    resolved_offset = decode_cursor(cursor, validate_offset(offset))
 
     source_ref = ProvisionRef(
         act=prov.act,
@@ -98,11 +103,16 @@ def cross_reference(
         from_r, to_r = _edge_refs(e)
         note = e.quoting_excerpt
         if note:
-            note = ensure_framed(
-                note,
-                doc_id=f"{e.from_id}->{e.to_id}",
-                provenance=e.provenance or prov.provenance,
-            )
+            if not excerpt_allowed(note):
+                # Suppression order inside the citing paragraph: omit the text
+                # but keep the citation edge itself.
+                note = None
+            else:
+                note = ensure_framed(
+                    note[:600],
+                    doc_id=f"{e.from_id}->{e.to_id}",
+                    provenance=e.provenance or prov.provenance,
+                )
         return StatutoryLink(
             from_ref=from_r,
             to_ref=to_r,
@@ -157,6 +167,8 @@ def cross_reference(
 
                 note_parts = [p for p in (ce.substantive_delta, ce.savings_note) if p]
                 raw_note = " ".join(note_parts).strip()
+                if raw_note and record_ban((raw_note,)).blocked:
+                    raw_note = ""
                 framed_note = (
                     ensure_framed(
                         raw_note,

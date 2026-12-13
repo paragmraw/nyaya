@@ -654,7 +654,10 @@ async def test_chunked_over_1mb_posts_return_413_on_json_endpoints():
             "method": "POST",
             "path": path,
             "raw_path": path.encode(),
-            "headers": [(b"content-type", b"application/json")],
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"host", b"testserver"),
+            ],
             "query_string": b"",
             "root_path": "",
             "client": ("127.0.0.1", 5000),

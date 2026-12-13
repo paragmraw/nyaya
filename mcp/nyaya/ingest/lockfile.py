@@ -121,6 +121,18 @@ class SourceEntry(BaseModel):
     checksum_manifest: str | None = None
     release_tag: str | None = None
     sha256: str | None = None
+    # Immutable upstream revision (e.g. a HuggingFace commit SHA) so fetches
+    # never resolve the mutable ``main`` branch.
+    revision: str | None = None
+    # Per-artifact sha256 pins (artifact filename -> digest). Used by Vaquill
+    # packs and single-file research downloads.
+    file_sha256: dict[str, str] = Field(default_factory=dict)
+    # ``dataset_id`` / ``github:owner/repo`` -> immutable commit SHA for
+    # multi-dataset sources (IL-TUR, NyayaAnumana, OpenNyAI).
+    dataset_revisions: dict[str, str] = Field(default_factory=dict)
+    # Id of another source whose pins cover this source (e.g. category-specific
+    # Vaquill entries covered by the aggregate pack manifest).
+    pin_source: str | None = None
     region: str | None = None
     etag_watermark_prefixes: list[str] = Field(default_factory=list)
     license_spdx: str
@@ -243,6 +255,21 @@ class Lockfile(BaseModel):
             if src.id == source_id:
                 return src
         raise KeyError(f"Source {source_id!r} not found in lockfile.")
+
+    def is_pinned(self, source_id: str, _seen: frozenset[str] | None = None) -> bool:
+        """Return True when ``source_id`` resolves to an out-of-band pin."""
+        seen = _seen or frozenset()
+        if source_id in seen:
+            return False
+        src = self.get_source(source_id)
+        if src.sha256 or src.file_sha256 or src.revision or src.dataset_revisions:
+            return True
+        if src.pin_source:
+            try:
+                return self.is_pinned(src.pin_source, seen | {source_id})
+            except KeyError:
+                return False
+        return False
 
     def filter_sources(
         self,

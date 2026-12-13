@@ -60,6 +60,20 @@ def scrub_url_secrets(text: str) -> str:
     return _URL_RE.sub(_clean, text)
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    h = host.strip().lower().strip("[]")
+    if h in {"localhost", "::1", "0.0.0.0", "host.docker.internal"}:
+        return True
+    try:
+        import ipaddress
+
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def is_nvidia_provider(base_url: str) -> bool:
     """Return True when the configured OpenAI-compatible endpoint targets NVIDIA NIM."""
     parsed = urlparse(base_url)
@@ -118,6 +132,11 @@ def get_preview_settings() -> PreviewSettings:
     if parsed_base.scheme.lower() not in {"http", "https"} or not parsed_base.hostname:
         raise ConfigurationError(
             f"NYAYA_PREVIEW_BASE_URL must be an http(s) URL with a valid host, got {base_url!r}"
+        )
+    if parsed_base.scheme.lower() != "https" and not _is_loopback_host(parsed_base.hostname):
+        raise ConfigurationError(
+            "NYAYA_PREVIEW_BASE_URL must use https for non-loopback hosts; "
+            f"got {base_url!r}"
         )
     model = (os.environ.get("NYAYA_PREVIEW_MODEL") or DEFAULT_MODEL).strip()
     return PreviewSettings(

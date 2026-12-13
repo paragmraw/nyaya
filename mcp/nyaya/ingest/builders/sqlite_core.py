@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ...sanitize import check_publication_ban, normalize_identifier, normalize_metadata_text
 from ...storage.sqlite_store import SCHEMA_DDL
 from ..extract.normalize import normalize_legal_record
 from ..fetchers.official_statutes import (
@@ -70,7 +71,13 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
 
 def _normalize_advocates_json(adv_raw: Any) -> str:
     if isinstance(adv_raw, list):
-        return json.dumps([str(x) for x in adv_raw if str(x).strip()])
+        return json.dumps(
+            [
+                normalize_metadata_text(x, max_chars=256)
+                for x in adv_raw
+                if str(x).strip()
+            ]
+        )
     if isinstance(adv_raw, str):
         stripped = adv_raw.strip()
         if not stripped:
@@ -79,12 +86,18 @@ def _normalize_advocates_json(adv_raw: Any) -> str:
             try:
                 parsed = json.loads(stripped)
                 if isinstance(parsed, list):
-                    return json.dumps([str(x) for x in parsed if str(x).strip()])
+                    return json.dumps(
+                        [
+                            normalize_metadata_text(x, max_chars=256)
+                            for x in parsed
+                            if str(x).strip()
+                        ]
+                    )
             except json.JSONDecodeError:
                 pass
-        return json.dumps([stripped])
+        return json.dumps([normalize_metadata_text(stripped, max_chars=256)])
     if adv_raw:
-        return json.dumps([str(adv_raw).strip()])
+        return json.dumps([normalize_metadata_text(adv_raw, max_chars=256)])
     return "[]"
 
 
@@ -1253,7 +1266,7 @@ def build_sqlite_core(
             act_id = str(act.get("act_id") or "").strip()
             if not act_id or act_id in act_short_by_id:
                 continue
-            short_name = str(act.get("short_name") or act_id)
+            short_name = normalize_metadata_text(act.get("short_name") or act_id, max_chars=128)
             if short_name.lower() in seen_short_names:
                 short_name = f"{short_name[:72]} [{act_id}]"
             seen_short_names.add(short_name.lower())
@@ -1265,9 +1278,13 @@ def build_sqlite_core(
                 (
                     act_id,
                     short_name,
-                    str(act.get("full_name") or short_name),
+                    normalize_metadata_text(
+                        act.get("full_name") or short_name, max_chars=512
+                    ),
                     _safe_int(act.get("year")),
-                    act.get("act_number"),
+                    normalize_metadata_text(act.get("act_number"), max_chars=128)
+                    if act.get("act_number") is not None
+                    else None,
                     str(act.get("jurisdiction") or "Central"),
                     str(act.get("category") or "central_act"),
                     str(act.get("status") or "in_force"),
@@ -1343,7 +1360,9 @@ def build_sqlite_core(
             if norm.blocked_by_publication_ban or not _is_gate_clean(norm.cleaned_text):
                 return
 
-            act_short = str(p.get("act_short") or act_short_by_id.get(act_id, act_id))
+            act_short = normalize_metadata_text(
+                p.get("act_short") or act_short_by_id.get(act_id, act_id), max_chars=128
+            )
             default_status = (
                 "repealed"
                 if act_id in ("ipc-1860", "crpc-1973", "iea-1872", "it-act-1961")
@@ -1354,9 +1373,24 @@ def build_sqlite_core(
             parsed_ref_num = _safe_int(raw_ref_num)
             ref_num_val = parsed_ref_num if parsed_ref_num is not None else _ref_num(ref)
             source_id_val = _resolve_source_id(p.get("source_id"), "vaquill_central_legislation")
-            source_url_val = str(
-                p.get("source_url")
-                or VAQUILL_CENTRAL_LEGISLATION_URL
+            source_url_val = normalize_metadata_text(
+                p.get("source_url") or VAQUILL_CENTRAL_LEGISLATION_URL, max_chars=2048
+            )
+            chapter_num = normalize_identifier(p.get("chapter_num"), max_chars=64)
+            chapter_title = (
+                normalize_metadata_text(p.get("chapter_title"), max_chars=512)
+                if p.get("chapter_title") is not None
+                else None
+            )
+            part = (
+                normalize_metadata_text(p.get("part"), max_chars=256)
+                if p.get("part") is not None
+                else None
+            )
+            title = (
+                normalize_metadata_text(p.get("title"), max_chars=512)
+                if p.get("title") is not None
+                else None
             )
             prov_rows.append(
                 (
@@ -1367,10 +1401,10 @@ def build_sqlite_core(
                     ref,
                     ref_norm,
                     ref_num_val,
-                    p.get("chapter_num"),
-                    p.get("chapter_title"),
-                    p.get("part"),
-                    p.get("title"),
+                    chapter_num,
+                    chapter_title,
+                    part,
+                    title,
                     norm.cleaned_text,
                     status,
                     p.get("commencement_date"),
@@ -1389,14 +1423,16 @@ def build_sqlite_core(
                 "kind": kind,
                 "ref": ref,
                 "ref_norm": ref_norm,
-                "chapter_num": p.get("chapter_num"),
-                "chapter_title": p.get("chapter_title"),
-                "part": p.get("part"),
-                "title": p.get("title"),
+                "chapter_num": chapter_num,
+                "chapter_title": chapter_title,
+                "part": part,
+                "title": title,
                 "text": norm.cleaned_text,
                 "commencement_date": p.get("commencement_date"),
                 "source_id": source_id_val,
                 "source_url": source_url_val,
+                "commercial_safe": bool(p.get("commercial_safe", True)),
+                "license_spdx": p.get("license_spdx"),
             }
             inserted_provisions.add(doc_id)
             inserted_act_kind_ref.add(akr)
@@ -1675,20 +1711,20 @@ def build_sqlite_core(
             cid = str(j.get("case_id") or "").strip()
             if not cid:
                 continue
-            comm_safe = bool(j.get("commercial_safe", True))
+            comm_safe = bool(j.get("commercial_safe", False))
             if commercial_safe_only and not comm_safe:
                 continue
             existing = dedup_judgments.get(cid)
             if existing is None:
                 dedup_judgments[cid] = (tier_code, j)
             else:
-                prev_comm = bool(existing[1].get("commercial_safe", True))
+                prev_comm = bool(existing[1].get("commercial_safe", False))
                 if not prev_comm and comm_safe:
                     dedup_judgments[cid] = (tier_code, j)
 
         jmeta_rows: list[tuple[Any, ...]] = []
         for case_id, (tier_code, j) in dedup_judgments.items():
-            comm_safe = bool(j.get("commercial_safe", True))
+            comm_safe = bool(j.get("commercial_safe", False))
             title_norm = normalize_legal_record(str(j.get("title") or ""), doc_id=case_id, metadata=j)
             if title_norm.blocked_by_publication_ban or not _is_gate_clean(title_norm.cleaned_text):
                 continue
@@ -1702,34 +1738,47 @@ def build_sqlite_core(
                 content_sha = title_norm.text_sha256
 
             acts_cited = j.get("acts_cited") or ([j["act"]] if j.get("act") else [])
+            acts_cited = [
+                normalize_metadata_text(a, max_chars=128) for a in acts_cited if a is not None
+            ]
             default_j_src = "dattam_sc_judgments" if tier_code == "sc" else "dattam_hc_judgments"
+
+            def _m(value: Any, cap: int) -> Any:
+                if value is None:
+                    return None
+                return normalize_metadata_text(value, max_chars=cap)
+
             jmeta_rows.append(
                 (
                     case_id,
                     tier_code,
-                    str(j.get("court_code") or ("SCI" if tier_code == "sc" else "7_26")),
-                    str(j.get("court_name") or "Supreme Court of India"),
-                    j.get("bench"),
-                    j.get("cnr"),
-                    j.get("neutral_citation"),
-                    j.get("air_citation"),
-                    j.get("scc_citation"),
-                    j.get("scr_citation"),
+                    _m(j.get("court_code") or ("SCI" if tier_code == "sc" else "7_26"), 64),
+                    _m(j.get("court_name") or "Supreme Court of India", 256),
+                    _m(j.get("bench"), 512),
+                    _m(j.get("cnr"), 64),
+                    _m(j.get("neutral_citation"), 128),
+                    _m(j.get("air_citation"), 128),
+                    _m(j.get("scc_citation"), 128),
+                    _m(j.get("scr_citation"), 128),
                     title_norm.cleaned_text,
-                    j.get("petitioner"),
-                    j.get("respondent"),
+                    _m(j.get("petitioner"), 512),
+                    _m(j.get("respondent"), 512),
                     j.get("decision_date"),
                     _safe_int(j.get("year")),
-                    str(j.get("judge_coram") or j.get("judge") or ""),
-                    j.get("author_judge") or j.get("judge"),
+                    _m(j.get("judge_coram") or j.get("judge") or "", 512),
+                    _m(j.get("author_judge") or j.get("judge"), 512),
                     _safe_int(j.get("bench_strength")),
-                    j.get("disposal_nature"),
-                    j.get("case_type"),
+                    _m(j.get("disposal_nature"), 256),
+                    _m(j.get("case_type"), 128),
                     json.dumps(acts_cited),
                     1 if j.get("is_reportable") else 0,
-                    j.get("pdf_s3_bucket"),
-                    j.get("pdf_s3_key"),
-                    str(j.get("source_url") or "https://indian-supreme-court-judgments.s3.ap-south-1.amazonaws.com"),
+                    _m(j.get("pdf_s3_bucket"), 128),
+                    _m(j.get("pdf_s3_key"), 1024),
+                    _m(
+                        j.get("source_url")
+                        or "https://indian-supreme-court-judgments.s3.ap-south-1.amazonaws.com",
+                        2048,
+                    ),
                     content_sha,
                     1 if len(raw_text) >= 120 else 0,
                     _safe_int(j.get("cited_by_count"), 0) or 0,
@@ -1759,30 +1808,78 @@ def build_sqlite_core(
         )
         edge_rows.extend(corpus_edges)
 
-        edge_tuples = [
-            (
-                str(e["from_id"]).strip(),
-                str(e["from_kind"]),
-                str(e["to_id"]).strip(),
-                str(e["to_kind"]),
-                str(e["relation"]),
-                e.get("para_ref"),
-                e.get("quoting_excerpt"),
-                _safe_int(e.get("from_year")),
-                _safe_int(e.get("from_bench_str")),
-                str(e.get("precedent_status") or "unverified_automated"),
-                str(e.get("treatment") or "referred"),
+        # Per-edge provenance: each edge carries its own citing source's
+        # commercial-safety/license so non-commercial (e.g. ILDC) excerpts are
+        # never relabeled as commercial-safe at serve time.
+        edge_doc_prov: dict[str, dict[str, Any]] = {}
+        for _j in (*bundle.sc_judgments, *merged_hc, *bundle.ildc_rows):
+            _cid = str(_j.get("case_id") or "").strip()
+            if _cid and _cid not in edge_doc_prov:
+                edge_doc_prov[_cid] = _j
+        source_license = {str(src.id): src.license_spdx for src in lock.sources}
+        source_commercial = {str(src.id): bool(src.commercial_safe) for src in lock.sources}
+
+        def _resolve_edge_provenance(e: dict[str, Any]) -> tuple[int, str | None, str | None]:
+            from_id = str(e.get("from_id") or "").strip()
+            doc = (
+                prov_by_doc_id.get(from_id, {})
+                if str(e.get("from_kind")) == "provision"
+                else edge_doc_prov.get(from_id, {})
             )
-            for e in edge_rows
-            if str(e.get("from_id") or "").strip()
-            and str(e.get("to_id") or "").strip()
-            and str(e.get("from_id")).strip() != str(e.get("to_id")).strip()
-        ]
+            source_id = str(e.get("source_id") or doc.get("source_id") or "").strip()
+            commercial_safe = e.get("commercial_safe")
+            if commercial_safe is None:
+                commercial_safe = doc.get("commercial_safe")
+            if commercial_safe is None:
+                commercial_safe = source_commercial.get(source_id, False)
+            license_spdx = (
+                e.get("license_spdx")
+                or doc.get("license_spdx")
+                or source_license.get(source_id)
+            )
+            return (1 if commercial_safe else 0, source_id or None, license_spdx)
+
+        edge_tuples: list[tuple[Any, ...]] = []
+        for e in edge_rows:
+            from_id = str(e.get("from_id") or "").strip()
+            to_id = str(e.get("to_id") or "").strip()
+            if not from_id or not to_id or from_id == to_id:
+                continue
+            edge_cs, edge_source_id, edge_license = _resolve_edge_provenance(e)
+            para_ref = e.get("para_ref")
+            quoting_excerpt = e.get("quoting_excerpt")
+            cleaned_excerpt = (
+                normalize_metadata_text(quoting_excerpt, max_chars=2000)
+                if quoting_excerpt is not None
+                else None
+            )
+            # Never publish an excerpt that carries an operative suppression
+            # directive; the edge itself is still indexed.
+            if cleaned_excerpt and check_publication_ban(cleaned_excerpt).blocked:
+                cleaned_excerpt = None
+            edge_tuples.append(
+                (
+                    from_id,
+                    str(e["from_kind"]),
+                    to_id,
+                    str(e["to_kind"]),
+                    str(e["relation"]),
+                    normalize_metadata_text(para_ref, max_chars=128) if para_ref is not None else None,
+                    cleaned_excerpt,
+                    _safe_int(e.get("from_year")),
+                    _safe_int(e.get("from_bench_str")),
+                    str(e.get("precedent_status") or "unverified_automated"),
+                    str(e.get("treatment") or "referred"),
+                    edge_cs,
+                    edge_source_id,
+                    edge_license,
+                )
+            )
         _flush_batches(
             con,
             "INSERT OR IGNORE INTO citation_edges "
-            "(from_id, from_kind, to_id, to_kind, relation, para_ref, quoting_excerpt, from_year, from_bench_str, precedent_status, treatment) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "(from_id, from_kind, to_id, to_kind, relation, para_ref, quoting_excerpt, from_year, from_bench_str, precedent_status, treatment, commercial_safe, source_id, license_spdx) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             edge_tuples,
         )
 
@@ -1832,21 +1929,42 @@ def build_sqlite_core(
         # 9b. Populate cause_lists (official SC/HC feeds)
         cl_tuples: list[tuple[Any, ...]] = []
         for idx, cl in enumerate(bundle.cause_lists, start=1):
-            adv_json = _normalize_advocates_json(cl.get("advocates"))
+            raw_advocates = cl.get("advocates")
+            if isinstance(raw_advocates, list):
+                raw_advocates = [
+                    normalize_metadata_text(a, max_chars=256)
+                    for a in raw_advocates
+                    if a is not None
+                ]
+            adv_json = _normalize_advocates_json(raw_advocates)
             cl_tuples.append(
                 (
                     idx,
-                    str(cl.get("court") or ""),
-                    str(cl.get("cause_list_date") or ""),
-                    cl.get("bench"),
-                    cl.get("judge"),
-                    cl.get("item_number"),
-                    cl.get("case_number"),
-                    cl.get("cnr"),
-                    cl.get("parties"),
+                    normalize_metadata_text(cl.get("court") or "", max_chars=64),
+                    normalize_identifier(cl.get("cause_list_date"), max_chars=32),
+                    normalize_metadata_text(cl.get("bench"), max_chars=512)
+                    if cl.get("bench") is not None
+                    else None,
+                    normalize_metadata_text(cl.get("judge"), max_chars=512)
+                    if cl.get("judge") is not None
+                    else None,
+                    normalize_identifier(cl.get("item_number"), max_chars=64)
+                    if cl.get("item_number") is not None
+                    else None,
+                    normalize_identifier(cl.get("case_number"), max_chars=128)
+                    if cl.get("case_number") is not None
+                    else None,
+                    normalize_identifier(cl.get("cnr"), max_chars=64)
+                    if cl.get("cnr") is not None
+                    else None,
+                    normalize_metadata_text(cl.get("parties"), max_chars=2000)
+                    if cl.get("parties") is not None
+                    else None,
                     adv_json,
-                    cl.get("purpose"),
-                    str(cl.get("source_url") or ""),
+                    normalize_metadata_text(cl.get("purpose"), max_chars=512)
+                    if cl.get("purpose") is not None
+                    else None,
+                    normalize_metadata_text(cl.get("source_url") or "", max_chars=2048),
                 )
             )
         _flush_batches(

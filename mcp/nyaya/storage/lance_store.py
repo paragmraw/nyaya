@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,6 +12,31 @@ import lancedb
 
 from ..citations import normalize_jurisdiction
 from ..exceptions import StorageUnavailable
+from ..limits import MAX_IDENTIFIER_LENGTH
+
+# Per-query hard ceilings. The lexical engine normally requests far fewer rows;
+# these caps are defence in depth against forged cursors/offsets that would
+# otherwise materialize whole LanceDB tables.
+MAX_LANCE_FTS_LIMIT = 200
+MAX_LANCE_CANDIDATE_LIMIT = 600
+
+_CNR_16_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{2}\d{12}$")
+
+
+def _clamp_limit(value: int, maximum: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 1
+    return max(1, min(parsed, maximum))
+
+
+def _cnr_year_is_plausible(identifier: str) -> bool:
+    try:
+        year = int(identifier[-4:])
+    except (TypeError, ValueError):
+        return False
+    return 1950 <= year <= 2030
 
 if TYPE_CHECKING:
     from ..retrieval.hybrid import EmbeddingProvider
@@ -194,7 +220,9 @@ class LanceStore:
             search = tbl.search(query.strip(), query_type="fts")
             if filters:
                 search = search.where(" AND ".join(filters))
-            rows: list[dict[str, Any]] = search.limit(max(1, int(limit))).to_list()
+            rows: list[dict[str, Any]] = search.limit(
+                _clamp_limit(limit, MAX_LANCE_FTS_LIMIT)
+            ).to_list()
             return rows
         except StorageUnavailable:
             raise
@@ -374,7 +402,9 @@ class LanceStore:
         search = tbl.search(query_vector, vector_column_name="vector", query_type="vector")
         if filters:
             search = search.where(" AND ".join(filters))
-        rows: list[dict[str, Any]] = search.limit(max(1, int(limit))).to_list()
+        rows: list[dict[str, Any]] = search.limit(
+            _clamp_limit(limit, MAX_LANCE_FTS_LIMIT)
+        ).to_list()
         return rows
 
     def hybrid_search(
@@ -393,12 +423,12 @@ class LanceStore:
         """Run lexical FTS + vector RRF hybrid search, degrading cleanly to pure FTS."""
         if not query or not query.strip():
             return []
-        eff_limit = max(1, int(limit))
+        eff_limit = _clamp_limit(limit, MAX_LANCE_FTS_LIMIT)
         eff_filters = list(filters or [])
         if self._effective_cs(commercial_safe_only) and "commercial_safe = true" not in eff_filters:
             eff_filters.append("commercial_safe = true")
 
-        candidate_limit = max(eff_limit * 3, 20)
+        candidate_limit = min(max(eff_limit * 3, 20), MAX_LANCE_CANDIDATE_LIMIT)
         provider = embedding_provider if embedding_provider is not None else self.embedding_provider
         if query_vector is None and provider is None:
             return self._fts_query(
@@ -483,7 +513,12 @@ class LanceStore:
     ) -> tuple[str | None, list[dict[str, Any]]]:
         """Look up HC or Tribunal judgment chunks by case_id, CNR, or neutral citation."""
         ident = (identifier or "").strip()
-        if not ident:
+        if not ident or len(ident) > MAX_IDENTIFIER_LENGTH:
+            return None, []
+        cnr_ident = ident.upper()
+        if _CNR_16_RE.match(cnr_ident) and not _cnr_year_is_plausible(cnr_ident):
+            # Synthetic CNR (e.g. trailing year 9999): fail fast instead of
+            # scanning every HC / tribunal fragment for a value that cannot exist.
             return None, []
         cs = self._effective_cs(commercial_safe_only)
         lit = _sql_str(ident)
@@ -492,20 +527,23 @@ class LanceStore:
             case_match = f"(case_id = {lit} OR case_id = {norm_lit})"
         else:
             case_match = f"case_id = {lit}"
-        targets: tuple[tuple[str, str], ...] = (
-            (
-                HC_HOT_CHUNKS_TABLE,
-                f"({case_match} OR upper(cnr) = upper({lit}) OR lower(neutral_citation) = lower({lit}))",
-            ),
-            (
-                TRIBUNAL_CHUNKS_TABLE,
-                f"({case_match} OR lower(neutral_citation) = lower({lit}))",
-            ),
-        )
-        for table_name, id_clause in targets:
-            where_sql = f"{id_clause} AND commercial_safe = true" if cs else id_clause
+        for table_name in (HC_HOT_CHUNKS_TABLE, TRIBUNAL_CHUNKS_TABLE):
             try:
                 tbl = self._open_table(table_name)
+                cols = set(getattr(tbl.schema, "names", []) or [])
+                clauses = [case_match]
+                if "cnr_upper" in cols:
+                    clauses.append(f"cnr_upper = {_sql_str(cnr_ident)}")
+                elif "cnr" in cols:
+                    # No normalized column in this artifact: equality is still
+                    # bounded by identifier shape/length validation above.
+                    clauses.append(f"upper(cnr) = upper({lit})")
+                if "neutral_citation_lower" in cols:
+                    clauses.append(f"neutral_citation_lower = {_sql_str(ident.lower())}")
+                elif "neutral_citation" in cols:
+                    clauses.append(f"lower(neutral_citation) = lower({lit})")
+                id_clause = "(" + " OR ".join(clauses) + ")"
+                where_sql = f"{id_clause} AND commercial_safe = true" if cs else id_clause
                 rows: list[dict[str, Any]] = tbl.search().where(where_sql).limit(500).to_list()
                 if rows:
                     rows.sort(key=lambda r: int(r.get("para_start") or 0))

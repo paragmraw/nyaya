@@ -15,6 +15,7 @@ PdfErrorReason = Literal[
     "corrupt_pdf",
     "disallowed_key",
     "http_error",
+    "ban_scan_unavailable",
 ]
 
 
@@ -43,6 +44,12 @@ class NyayaError(Exception):
         if self.hint:
             payload["hint"] = self.hint
         return payload
+
+
+class PermissionDenied(NyayaError):
+    """The caller is not authorized for this capability."""
+
+    code = "permission_denied"
 
 
 class NotFound(NyayaError):

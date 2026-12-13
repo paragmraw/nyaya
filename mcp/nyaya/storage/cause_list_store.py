@@ -19,8 +19,9 @@ import httpx
 
 from ..citations import canonicalize_court
 from ..config import Settings
-from ..exceptions import StorageUnavailable
+from ..exceptions import InvalidFilter, StorageUnavailable
 from ..ingest.lockfile import _BANNED_URI_SUBSTRINGS
+from ..limits import MAX_FILTER_LENGTH
 from ..models import CauseListEntry
 
 log = logging.getLogger("nyaya.storage.cause_list_store")
@@ -485,6 +486,11 @@ class CauseListStore:
         self._bucket_fetcher = bucket_fetcher
         self._bucket_transport = bucket_transport
         self._instance_bucket_cache: tuple[float, list[CauseListEntry]] | None = None
+        # Short-lived snapshot cache: a single request calls search/latest_date/
+        # covered_forums on the same store, which previously re-read every source
+        # three or four times.
+        self._entries_cache: tuple[float, list[CauseListEntry]] | None = None
+        self._entries_cache_ttl_s = 5.0
 
         if db_path is not None:
             self._db_paths.append(Path(db_path))
@@ -518,28 +524,114 @@ class CauseListStore:
             if tbl is None:
                 return []
             rows = con.execute("SELECT * FROM cause_lists").fetchall()
-            out: list[CauseListEntry] = []
-            for r in rows:
-                keys = set(r.keys())
-                adv_raw = r["advocates"] if "advocates" in keys else (r["advocates_json"] if "advocates_json" in keys else None)
-                out.append(
-                    _normalize_entry(
-                        {
-                            "court": r["court"] if "court" in keys else "",
-                            "cause_list_date": r["cause_list_date"] if "cause_list_date" in keys else "",
-                            "bench": r["bench"] if "bench" in keys else None,
-                            "judge": r["judge"] if "judge" in keys else None,
-                            "item_number": r["item_number"] if "item_number" in keys else None,
-                            "case_number": r["case_number"] if "case_number" in keys else None,
-                            "cnr": r["cnr"] if "cnr" in keys else None,
-                            "parties": r["parties"] if "parties" in keys else None,
-                            "advocates": adv_raw,
-                            "purpose": r["purpose"] if "purpose" in keys else None,
-                            "source_url": r["source_url"] if "source_url" in keys else "",
-                        }
-                    )
+            return self._rows_to_entries(rows)
+        finally:
+            if con is not None:
+                con.close()
+
+    @staticmethod
+    def _rows_to_entries(rows: Sequence[sqlite3.Row]) -> list[CauseListEntry]:
+        out: list[CauseListEntry] = []
+        for r in rows:
+            keys = set(r.keys())
+            adv_raw = (
+                r["advocates"]
+                if "advocates" in keys
+                else (r["advocates_json"] if "advocates_json" in keys else None)
+            )
+            out.append(
+                _normalize_entry(
+                    {
+                        "court": r["court"] if "court" in keys else "",
+                        "cause_list_date": r["cause_list_date"] if "cause_list_date" in keys else "",
+                        "bench": r["bench"] if "bench" in keys else None,
+                        "judge": r["judge"] if "judge" in keys else None,
+                        "item_number": r["item_number"] if "item_number" in keys else None,
+                        "case_number": r["case_number"] if "case_number" in keys else None,
+                        "cnr": r["cnr"] if "cnr" in keys else None,
+                        "parties": r["parties"] if "parties" in keys else None,
+                        "advocates": adv_raw,
+                        "purpose": r["purpose"] if "purpose" in keys else None,
+                        "source_url": r["source_url"] if "source_url" in keys else "",
+                    }
                 )
-            return out
+            )
+        return out
+
+    def _search_sqlite_entries(
+        self,
+        db_path: Path,
+        *,
+        court: str | None,
+        target_date: str | None,
+        bench: str | None,
+        judge: str | None,
+        party: str | None,
+        advocate: str | None,
+        case_number: str | None,
+        cnr: str | None,
+        fetch_limit: int,
+    ) -> list[CauseListEntry]:
+        """Filter a SQLite cause-list table in SQL with a bounded LIMIT."""
+        if not db_path.is_file() or fetch_limit <= 0:
+            return []
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(uri, uri=True)
+            con.row_factory = sqlite3.Row
+            cols = {
+                str(r[1])
+                for r in con.execute("PRAGMA table_info(cause_lists)").fetchall()
+            }
+            if not cols:
+                return []
+            clauses: list[str] = []
+            params: list[Any] = []
+
+            def _like(column: str, value: str) -> None:
+                if column in cols:
+                    clauses.append(f"lower({column}) LIKE ?")
+                    params.append(f"%{value.lower()}%")
+
+            if target_date and "cause_list_date" in cols:
+                clauses.append("substr(cause_list_date, 1, 10) = ?")
+                params.append(target_date)
+            if court and "court" in cols:
+                terms = [court.strip().lower()]
+                canon = (canonicalize_court(court) or "").lower()
+                if canon and canon not in terms:
+                    terms.append(canon)
+                ors: list[str] = []
+                for term in terms:
+                    ors.append("lower(court) LIKE ?")
+                    params.append(f"%{term}%")
+                for term in terms:
+                    ors.append("? LIKE '%' || lower(court) || '%'")
+                    params.append(term)
+                clauses.append("(" + " OR ".join(ors) + ")")
+            if bench:
+                _like("bench", bench)
+            if judge:
+                _like("judge", judge)
+            if party:
+                _like("parties", party)
+            if advocate:
+                adv_col = "advocates" if "advocates" in cols else "advocates_json"
+                if adv_col in cols:
+                    _like(adv_col, advocate)
+            if case_number:
+                _like("case_number", case_number)
+            if cnr and "cnr" in cols:
+                clauses.append("upper(trim(cnr)) = ?")
+                params.append(cnr.strip().upper())
+
+            where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = f"SELECT * FROM cause_lists{where} LIMIT ?"
+            params.append(max(1, int(fetch_limit)))
+            return self._rows_to_entries(con.execute(sql, params).fetchall())
+        except sqlite3.Error:
+            return self._load_sqlite_entries(db_path)
         finally:
             if con is not None:
                 con.close()
@@ -657,13 +749,20 @@ class CauseListStore:
         return list(parsed)
 
     def _all_entries(self) -> list[CauseListEntry]:
+        now = time.monotonic()
+        if (
+            self._entries_cache is not None
+            and (now - self._entries_cache[0]) < self._entries_cache_ttl_s
+        ):
+            return list(self._entries_cache[1])
         all_items: list[CauseListEntry] = list(self._load_bucket_entries())
         all_items.extend(self._in_memory)
         for dbp in self._db_paths:
             all_items.extend(self._load_sqlite_entries(dbp))
         for jp in self._jsonl_paths:
             all_items.extend(self._load_jsonl_entries(jp))
-        return all_items
+        self._entries_cache = (now, all_items)
+        return list(all_items)
 
     def covered_forums(self) -> list[str]:
         """Return sorted unique canonical court/forum codes present in this store."""
@@ -723,6 +822,7 @@ class CauseListStore:
             source_url=url,
         )
         self._in_memory.extend(parsed)
+        self._entries_cache = None
         return parsed
 
     def search_cause_lists(
@@ -737,32 +837,100 @@ class CauseListStore:
         cnr: str | None = None,
         limit: int = 25,
     ) -> list[CauseListEntry]:
-        """Filter cause-list entries across local SQLite, JSONL, bucket sync, and in-memory feeds."""
+        """Filter cause-list entries across local SQLite, JSONL, bucket sync, and in-memory feeds.
+
+        Filters are normalized once and pushed into the SQLite query with a
+        bounded ``LIMIT``; the short-lived entry snapshot cache keeps the
+        per-request ``search``/``latest_date``/``covered_forums`` calls from
+        re-reading every source three or four times.
+        """
         clamped_limit = max(1, min(int(limit), 100))
+        for field_name, value in (
+            ("court", court),
+            ("bench", bench),
+            ("judge", judge),
+            ("party", party),
+            ("advocate", advocate),
+            ("case_number", case_number),
+            ("cnr", cnr),
+        ):
+            if value is not None and len(str(value)) > MAX_FILTER_LENGTH:
+                raise InvalidFilter(
+                    f"{field_name} too long ({len(str(value))} chars); "
+                    f"maximum is {MAX_FILTER_LENGTH}.",
+                    kind=field_name,
+                )
         target_date = date.isoformat() if isinstance(date, Date) else (str(date).strip()[:10] if date else None)
+        court_q = court.strip() if court else None
+        bench_q = bench.strip().lower() if bench and bench.strip() else None
+        judge_q = judge.strip().lower() if judge and judge.strip() else None
+        party_q = party.strip().lower() if party and party.strip() else None
+        adv_q = advocate.strip().lower() if advocate and advocate.strip() else None
+        case_q = case_number.strip().lower() if case_number and case_number.strip() else None
+        cnr_q = cnr.strip().upper() if cnr and cnr.strip() else None
+
+        def _matches(entry: CauseListEntry) -> bool:
+            if court_q and not _court_matches(entry.court, court_q):
+                return False
+            if target_date and entry.cause_list_date != target_date:
+                return False
+            if bench_q and bench_q not in (entry.bench or "").lower():
+                return False
+            if judge_q and judge_q not in (entry.judge or "").lower():
+                return False
+            if party_q and party_q not in (entry.parties or "").lower():
+                return False
+            if adv_q and not any(adv_q in a.lower() for a in entry.advocates):
+                return False
+            if case_q and case_q not in (entry.case_number or "").lower():
+                return False
+            if cnr_q and cnr_q != (entry.cnr or "").strip().upper():
+                return False
+            return True
 
         results: list[CauseListEntry] = []
-        for entry in self._all_entries():
-            if court and not _court_matches(entry.court, court):
-                continue
-            if target_date and entry.cause_list_date != target_date:
-                continue
-            if bench and bench.strip().lower() not in (entry.bench or "").lower():
-                continue
-            if judge and judge.strip().lower() not in (entry.judge or "").lower():
-                continue
-            if party and party.strip().lower() not in (entry.parties or "").lower():
-                continue
-            if advocate:
-                adv_q = advocate.strip().lower()
-                if not any(adv_q in a.lower() for a in entry.advocates):
-                    continue
-            if case_number and case_number.strip().lower() not in (entry.case_number or "").lower():
-                continue
-            if cnr and cnr.strip().upper() != (entry.cnr or "").strip().upper():
-                continue
-            results.append(entry)
+
+        def _collect(entries: Sequence[CauseListEntry]) -> None:
+            for entry in entries:
+                if len(results) >= clamped_limit:
+                    return
+                if _matches(entry):
+                    results.append(entry)
+
+        if not self._db_paths:
+            # No SQL source: serve bucket/in-memory/JSONL through the shared
+            # snapshot cache so coverage/date helpers do not reload them.
+            _collect(self._all_entries())
+            return results[:clamped_limit]
+
+        # Bucket snapshot and in-memory feeds first (both already cached), then
+        # SQLite with WHERE/LIMIT, then JSONL fallbacks.
+        _collect(self._load_bucket_entries())
+        if len(results) < clamped_limit:
+            _collect(self._in_memory)
+
+        for dbp in self._db_paths:
+            remaining = clamped_limit - len(results)
+            if remaining <= 0:
+                break
+            _collect(
+                self._search_sqlite_entries(
+                    dbp,
+                    court=court_q,
+                    target_date=target_date,
+                    bench=bench,
+                    judge=judge,
+                    party=party,
+                    advocate=advocate,
+                    case_number=case_number,
+                    cnr=cnr,
+                    fetch_limit=min(remaining * 5, 500),
+                )
+            )
+
+        for jp in self._jsonl_paths:
             if len(results) >= clamped_limit:
                 break
+            _collect(self._load_jsonl_entries(jp))
 
-        return results
+        return results[:clamped_limit]

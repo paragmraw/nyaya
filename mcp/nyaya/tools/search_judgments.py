@@ -5,15 +5,26 @@ from __future__ import annotations
 from datetime import date as Date
 from typing import Any, Literal
 
+from ..exceptions import InvalidFilter
+from ..limits import (
+    MAX_COURT_FILTERS,
+    MAX_COURT_ITEM_LENGTH,
+    MAX_FILTER_LENGTH,
+    validate_cursor,
+    validate_limit,
+    validate_offset,
+    validate_string_list,
+    validate_text_length,
+)
 from ..models import (
     CourtTier,
     JudgmentCard,
     JudgmentSearchQuery,
     JudgmentSearchResponse,
 )
-from ..sanitize import check_publication_ban
 from ..storage import get_retrieval
 from ._error import structured_errors
+from ._publication_guard import record_ban
 from ._util import (
     effective_commercial_safe,
     ensure_framed,
@@ -67,8 +78,38 @@ def search_judgments(
         clean_query = None
 
     cs_only = effective_commercial_safe(commercial_safe_only)
-    clamped_limit = max(1, min(int(limit), 25))
-    clamped_offset = max(0, int(offset))
+    clamped_limit = min(validate_limit(limit, default=10), 25)
+    clamped_offset = validate_offset(offset)
+    validate_cursor(cursor)
+    for field_name, field_value in (
+        ("bench", bench),
+        ("binding_for_court", binding_for_court),
+        ("judge", judge),
+        ("author_judge", author_judge),
+        ("party", party),
+        ("act", act),
+        ("section", section),
+        ("disposal_nature", disposal_nature),
+        ("case_type", case_type),
+    ):
+        validate_text_length(field_value, MAX_FILTER_LENGTH, field=field_name)
+    court_filter = validate_string_list(
+        court,
+        field="court",
+        max_items=MAX_COURT_FILTERS,
+        max_item_length=MAX_COURT_ITEM_LENGTH,
+    )
+    if isinstance(court, str):
+        court_value: str | list[str] | None = court_filter[0] if court_filter else None
+    else:
+        court_value = court_filter or None
+    for year_field, year_value in (("year_from", year_from), ("year_to", year_to)):
+        if year_value is not None and not 1900 <= int(year_value) <= 2100:
+            raise InvalidFilter(
+                f"{year_field} must be between 1900 and 2100; got {year_value}.",
+                kind=year_field,
+                hint="Use a four-digit year between 1900 and 2100.",
+            )
     parsed_date_from = parse_optional_date(date_from, field="date_from")
     parsed_date_to = parse_optional_date(date_to, field="date_to")
 
@@ -76,7 +117,7 @@ def search_judgments(
         query=clean_query,
         query_mode=query_mode,
         court_tier=court_tier,
-        court=court,
+        court=court_value,
         bench=bench.strip() if bench and bench.strip() else None,
         binding_for_court=binding_for_court.strip() if binding_for_court and binding_for_court.strip() else None,
         min_bench_strength=min_bench_strength,
@@ -103,18 +144,36 @@ def search_judgments(
 
     framed_cards: list[JudgmentCard] = []
     for card in resp.results:
+        # DuckDB/Parquet cards carry no snippet, so a snippet-only check would
+        # let sealed/in-camera metadata through. Scan the whole card metadata
+        # (including title/cnr/court/bench/judge) for every record.
+        ban = record_ban(
+            (
+                card.snippet,
+                card.title,
+                card.cnr,
+                card.case_id,
+                card.court,
+                card.court_code,
+                card.bench,
+                card.author_judge,
+                card.disposal_nature,
+                card.case_type,
+                *card.coram,
+            )
+        )
+        if ban.blocked:
+            continue
         raw_snip = (card.snippet or "")[:450]
-        if raw_snip:
-            ban = check_publication_ban(raw_snip)
-            if ban.blocked:
-                continue
-            framed_snip: str | None = ensure_framed(
+        framed_snip: str | None = (
+            ensure_framed(
                 raw_snip,
                 doc_id=card.case_id,
                 provenance=card.provenance,
             )
-        else:
-            framed_snip = None
+            if raw_snip
+            else None
+        )
         framed_cards.append(card.model_copy(update={"snippet": framed_snip}))
 
     return resp.model_copy(

@@ -7,6 +7,7 @@ from datetime import date as Date
 from typing import Any
 
 from ..exceptions import InvalidFilter, NyayaError
+from ..limits import MAX_FILTER_LENGTH, validate_text_length
 from ..models import BatchProvisionsResponse, ProvisionResponse, StatutoryLink
 from ..storage import get_backend
 from ._error import structured_errors
@@ -14,12 +15,26 @@ from ._util import (
     apply_point_in_time,
     effective_commercial_safe,
     ensure_framed,
+    frame_metadata,
     parse_optional_date,
     resolve_act_and_ref,
     run_sync,
+    validate_citation_inputs,
 )
 
 MAX_BATCH_PROVISIONS = 50
+
+
+def _frame_optional(
+    value: str | None,
+    *,
+    doc_id: str,
+    provenance,
+    max_chars: int = 512,
+) -> str | None:
+    if not value:
+        return value
+    return frame_metadata(value, doc_id=doc_id, provenance=provenance, max_chars=max_chars)
 
 
 def _normalize_batch_items(
@@ -78,6 +93,13 @@ def get_provisions_batch(
         raw_ref = str(item.get("ref") or item.get("section") or "")
         cit = item.get("citation")
         jurisdiction = item.get("jurisdiction")
+
+        validate_citation_inputs(
+            act=act,
+            ref=raw_ref,
+            citation=str(cit) if cit is not None else None,
+        )
+        validate_text_length(jurisdiction, MAX_FILTER_LENGTH, field="jurisdiction")
 
         resolved_act, resolved_ref, sub_ref = resolve_act_and_ref(
             act=act,
@@ -146,16 +168,24 @@ def get_provisions_batch(
 
         prov_resp = ProvisionResponse(
             act=rec.act,
-            act_full_name=rec.act_full_name,
+            act_full_name=frame_metadata(
+                rec.act_full_name,
+                doc_id=rec.doc_id,
+                provenance=rec.provenance,
+            ),
             jurisdiction=rec.jurisdiction,
             kind=rec.kind,
             ref=rec.ref,
             requested_sub_ref=req_sub,
             sub_ref_found=sub_found,
-            title=rec.title,
+            title=_frame_optional(rec.title, doc_id=rec.doc_id, provenance=rec.provenance),
             chapter_num=rec.chapter_num,
-            chapter_title=rec.chapter_title,
-            part=rec.part,
+            chapter_title=_frame_optional(
+                rec.chapter_title, doc_id=rec.doc_id, provenance=rec.provenance
+            ),
+            part=_frame_optional(
+                rec.part, doc_id=rec.doc_id, provenance=rec.provenance, max_chars=256
+            ),
             text=ensure_framed(raw_text, doc_id=rec.doc_id, provenance=rec.provenance),
             validity=validity,
             top_links=framed_links,

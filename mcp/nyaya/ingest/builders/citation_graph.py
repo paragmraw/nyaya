@@ -342,6 +342,11 @@ def build_citation_edges_for_corpus(
                 edge["from_year"] = from_year
                 edge["from_bench_str"] = from_bench_str
                 edge["precedent_status"] = "unverified_automated"
+                # Provenance travels with the edge so a non-commercial source's
+                # excerpt is never relabeled as commercial-safe at serve time.
+                edge["source_id"] = j.get("source_id")
+                edge["commercial_safe"] = bool(j.get("commercial_safe", False))
+                edge["license_spdx"] = j.get("license_spdx")
                 all_edges.append(edge)
                 doc_count += 1
                 if doc_count >= max_edges_per_doc:
@@ -730,63 +735,64 @@ def _merge_edges_into_sqlite(
         ]
 
         batch_size = 5000
+        has_edge_provenance = {"commercial_safe", "source_id", "license_spdx"} <= cols
+        insert_cols = [
+            "from_id",
+            "from_kind",
+            "to_id",
+            "to_kind",
+            "relation",
+            "para_ref",
+            "quoting_excerpt",
+        ]
         if has_treatment:
-            sql = (
-                "INSERT OR IGNORE INTO citation_edges "
-                "(from_id, from_kind, to_id, to_kind, relation, para_ref, quoting_excerpt, "
-                "treatment, from_year, from_bench_str, precedent_status) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)"
-            )
-            for i in range(0, len(valid_edges), batch_size):
-                con.executemany(
-                    sql,
-                    [
-                        (
-                            str(e["from_id"]).strip(),
-                            str(e["from_kind"]),
-                            str(e["to_id"]).strip(),
-                            str(e["to_kind"]),
-                            str(e["relation"]),
-                            e.get("para_ref"),
-                            e.get("quoting_excerpt"),
-                            (
-                                str(e.get("treatment"))
-                                if str(e.get("treatment") or "") in _VALID_TREATMENTS
-                                else "referred"
-                            ),
-                            _safe_int(e.get("from_year")),
-                            _safe_int(e.get("from_bench_str")),
-                            str(e.get("precedent_status") or "unverified_automated"),
-                        )
-                        for e in valid_edges[i : i + batch_size]
-                    ],
+            insert_cols.append("treatment")
+        insert_cols.extend(["from_year", "from_bench_str", "precedent_status"])
+        if has_edge_provenance:
+            insert_cols.extend(["commercial_safe", "source_id", "license_spdx"])
+        sql = (
+            f"INSERT OR IGNORE INTO citation_edges ({', '.join(insert_cols)}) "
+            f"VALUES ({','.join('?' for _ in insert_cols)})"
+        )
+
+        def _edge_values(e: dict[str, Any]) -> tuple[Any, ...]:
+            values: list[Any] = [
+                str(e["from_id"]).strip(),
+                str(e["from_kind"]),
+                str(e["to_id"]).strip(),
+                str(e["to_kind"]),
+                str(e["relation"]),
+                e.get("para_ref"),
+                e.get("quoting_excerpt"),
+            ]
+            if has_treatment:
+                values.append(
+                    str(e.get("treatment"))
+                    if str(e.get("treatment") or "") in _VALID_TREATMENTS
+                    else "referred"
                 )
-        else:
-            sql = (
-                "INSERT OR IGNORE INTO citation_edges "
-                "(from_id, from_kind, to_id, to_kind, relation, para_ref, quoting_excerpt, "
-                "from_year, from_bench_str, precedent_status) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)"
+            values.extend(
+                [
+                    _safe_int(e.get("from_year")),
+                    _safe_int(e.get("from_bench_str")),
+                    str(e.get("precedent_status") or "unverified_automated"),
+                ]
             )
-            for i in range(0, len(valid_edges), batch_size):
-                con.executemany(
-                    sql,
+            if has_edge_provenance:
+                values.extend(
                     [
-                        (
-                            str(e["from_id"]).strip(),
-                            str(e["from_kind"]),
-                            str(e["to_id"]).strip(),
-                            str(e["to_kind"]),
-                            str(e["relation"]),
-                            e.get("para_ref"),
-                            e.get("quoting_excerpt"),
-                            _safe_int(e.get("from_year")),
-                            _safe_int(e.get("from_bench_str")),
-                            str(e.get("precedent_status") or "unverified_automated"),
-                        )
-                        for e in valid_edges[i : i + batch_size]
-                    ],
+                        1 if e.get("commercial_safe", True) else 0,
+                        e.get("source_id"),
+                        e.get("license_spdx"),
+                    ]
                 )
+            return tuple(values)
+
+        for i in range(0, len(valid_edges), batch_size):
+            con.executemany(
+                sql,
+                [_edge_values(e) for e in valid_edges[i : i + batch_size]],
+            )
 
         after_cnt = int(con.execute("SELECT count(*) FROM citation_edges").fetchone()[0])
         inserted_edges = after_cnt - before_cnt
@@ -939,6 +945,9 @@ def extract_sc_s3_pdf_citations(
                 ekey = (str(edge["from_id"]), str(edge["to_id"]), str(edge["relation"]))
                 if ekey not in doc_seen:
                     doc_seen.add(ekey)
+                    edge["source_id"] = row.get("source_id")
+                    edge["commercial_safe"] = bool(row.get("commercial_safe", True))
+                    edge["license_spdx"] = row.get("license_spdx")
                     doc_edges.append(edge)
                     if len(doc_edges) >= cap:
                         break

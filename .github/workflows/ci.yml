@@ -39,6 +39,9 @@ jobs:
       - name: Check API schema contract sync
         run: uv run python scripts/export_schemas.py --check
 
+      - name: Verify ingest source pins
+        run: uv run python scripts/verify_source_pins.py
+
       - name: Test MCP with coverage
         # Coverage floor (>= 78%) is enforced across the v2 test suite.
         run: uv run pytest -n auto --cov=nyaya --cov-report=term-missing --cov-report=xml --cov-fail-under=78

@@ -6,6 +6,13 @@ from datetime import date as Date
 from typing import Any
 
 from ..exceptions import AmbiguousReference, NotFound
+from ..limits import (
+    MAX_FILTER_LENGTH,
+    validate_cursor,
+    validate_limit,
+    validate_offset,
+    validate_text_length,
+)
 from ..models import (
     PrecedentEdge,
     PrecedentTraceResponse,
@@ -15,11 +22,13 @@ from ..retrieval import decode_cursor, encode_cursor
 from ..storage import get_backend
 from ..storage.sqlite_store import SqliteStore
 from ._error import structured_errors
+from ._publication_guard import excerpt_allowed, record_ban
 from ._util import (
     effective_commercial_safe,
     ensure_framed,
     parse_optional_date,
     run_sync,
+    validate_citation_inputs,
 )
 
 
@@ -36,10 +45,13 @@ def trace_precedent(
     cursor: str | None = None,
 ) -> PrecedentTraceResponse:
     """Trace incoming ('cited_by'), outgoing ('cites'), or bidirectional citation edges for a judgment."""
+    validate_citation_inputs(identifier=identifier)
+    validate_text_length(court, MAX_FILTER_LENGTH, field="court")
+    validate_cursor(cursor)
     backend = get_backend()
     cs_only = effective_commercial_safe(commercial_safe_only)
-    clamped_limit = max(1, min(int(limit), 25))
-    resolved_offset = decode_cursor(cursor, offset)
+    clamped_limit = min(validate_limit(limit, default=15), 25)
+    resolved_offset = decode_cursor(cursor, validate_offset(offset))
     parsed_date_from = parse_optional_date(date_from, field="date_from")
 
     metas = backend.resolve_judgment_id(identifier, commercial_safe_only=cs_only)
@@ -50,10 +62,27 @@ def trace_precedent(
             hint="Use search_judgments to locate the judgment's case_id, CNR, or citation.",
         )
     if len(metas) > 1:
+        candidates: list[dict[str, Any]] = []
+        for m in metas[:5]:
+            c = SqliteStore._meta_to_card(m)
+            if record_ban((c.snippet, c.title, c.cnr, c.court, c.bench, c.author_judge)).blocked:
+                continue
+            snip = (
+                ensure_framed(c.snippet[:400], doc_id=c.case_id, provenance=c.provenance)
+                if c.snippet
+                else None
+            )
+            candidates.append(c.model_copy(update={"snippet": snip}).model_dump(mode="json"))
+        if not candidates:
+            raise NotFound(
+                f"Identifier {identifier!r} matched only publication-banned judgments.",
+                kind="judgment",
+                hint="Operative sealed-cover/in-camera suppression orders are excluded.",
+            )
         raise AmbiguousReference(
             f"Identifier {identifier!r} matched {len(metas)} distinct judgments; specify an exact case_id, CNR, or citation.",
             kind="judgment",
-            candidates=[SqliteStore._meta_to_card(m).model_dump(mode="json") for m in metas[:5]],
+            candidates=candidates,
             hint="Pass one of the candidate case_id or neutral_citation values.",
         )
 
@@ -75,13 +104,19 @@ def trace_precedent(
             continue
         edge_dir: Any = e.direction if e.direction in ("cited_by", "cites") else "cited_by"
         prov = e.provenance or e.related_case.provenance
+        rc = e.related_case
+        if record_ban((rc.snippet, rc.title, rc.cnr, rc.court, rc.bench, rc.author_judge)).blocked:
+            continue
         excerpt = e.quoting_excerpt
         if excerpt:
-            excerpt = ensure_framed(
-                excerpt[:600],
-                doc_id=f"{e.from_id}->{e.to_id}",
-                provenance=prov,
-            )
+            if not excerpt_allowed(excerpt):
+                excerpt = None
+            else:
+                excerpt = ensure_framed(
+                    excerpt[:600],
+                    doc_id=f"{e.from_id}->{e.to_id}",
+                    provenance=prov,
+                )
         edges.append(
             PrecedentEdge(
                 direction=edge_dir,

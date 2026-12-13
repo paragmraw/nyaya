@@ -27,7 +27,9 @@ from urllib.robotparser import RobotFileParser
 
 import httpx
 
+from ...limits import MAX_URL_LENGTH
 from ...models import CauseListEntry
+from ...sanitize import normalize_identifier, normalize_metadata_text
 from ..extract.pdf import PdfExtractionError, extract_pdf_bytes
 from ..lockfile import _BANNED_URI_SUBSTRINGS
 from ..publish import Boto3BucketUploadClient, UploadClient
@@ -36,6 +38,38 @@ log = logging.getLogger("nyaya.ingest.cause_lists")
 
 DEFAULT_USER_AGENT = "NyayaMCP-CauseListBot/2.1 (+https://github.com/paragmraw/nyaya)"
 MAX_PORTAL_PDF_BYTES = 50 * 1024 * 1024
+# Upper bound for a ``robots.txt`` body, including any transparent decompression
+# performed by httpx. Keeps an allowlisted portal from exhausting runner memory.
+MAX_ROBOTS_BYTES = 512 * 1024
+# An upstream-supplied ``Retry-After`` must never stall the whole refresh.
+MAX_RETRY_SLEEP_S = 10.0
+# Per-portal and whole-run wall-clock budgets (the refresh job itself times out
+# after 30 minutes; leave headroom for writing/publishing).
+DEFAULT_PORTAL_BUDGET_S = 300.0
+DEFAULT_RUN_BUDGET_S = 1500.0
+
+
+class _PortalBudgetExceeded(RuntimeError):
+    """Raised when a single portal exceeds its wall-clock fetch budget."""
+
+
+def _scrub_surrogates(value: Any) -> Any:
+    """Return ``value`` with lone UTF-16 surrogates replaced by U+FFFD.
+
+    ``json.loads`` turns ``"\\ud800"`` into a lone surrogate, which cannot be
+    encoded to UTF-8 and would otherwise abort the whole JSONL write.
+    """
+    if isinstance(value, str):
+        if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            return value
+        return "".join(
+            "�" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in value
+        )
+    if isinstance(value, list):
+        return [_scrub_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _scrub_surrogates(item) for key, item in value.items()}
+    return value
 
 
 @dataclass(frozen=True)
@@ -179,15 +213,37 @@ def _is_same_site_or_allowed(initial_host: str, candidate_host: str) -> bool:
 
 
 def _validate_portal_url(url: str, *, initial_host: str | None = None) -> str:
-    clean = url.strip()
+    clean = (url or "").strip()
+    if not clean:
+        raise ValueError("Cause-list URL is empty.")
+    if len(clean) > MAX_URL_LENGTH:
+        raise ValueError(
+            f"Cause-list URL too long ({len(clean)} chars; max {MAX_URL_LENGTH})."
+        )
+    if any(
+        ord(ch) < 0x21 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF
+        for ch in clean
+    ):
+        raise ValueError(f"Cause-list URL {clean!r} contains non-printable characters.")
     lower = clean.lower()
     for banned in _BANNED_URI_SUBSTRINGS:
         if banned in lower:
             raise ValueError(f"Cause-list URL {clean!r} contains banned upstream {banned!r}.")
-    parsed = urlsplit(clean)
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
+    try:
+        parsed = urlsplit(clean)
+        # Accessing ``port`` validates non-numeric / out-of-range ports, which
+        # would otherwise surface later as httpx.InvalidURL inside the client.
+        parsed.port
+        host = parsed.hostname
+    except ValueError as exc:
+        raise ValueError(f"Cause-list URL {clean!r} has an invalid host/port: {exc}") from exc
+    if parsed.scheme.lower() != "https" or not host:
         raise ValueError(f"Cause-list URL {clean!r} must use HTTPS with a valid host.")
-    host = parsed.hostname.lower()
+    if parsed.username or parsed.password:
+        raise ValueError(f"Cause-list URL {clean!r} must not contain userinfo.")
+    host = host.lower()
+    if len(host) > 253 or any(len(label) > 63 for label in host.split(".")):
+        raise ValueError(f"Cause-list URL {clean!r} has an invalid host name.")
     if initial_host is not None and not _is_same_site_or_allowed(initial_host, host):
         raise ValueError(
             f"Cross-domain cause-list redirect/link blocked: {initial_host!r} -> {host!r}"
@@ -356,17 +412,33 @@ def parse_cause_list_pdf_text(
             adv_raw = current.get("advocates") or []
             entries.append(
                 CauseListEntry(
-                    court=court,
-                    cause_list_date=resolved_date,
-                    bench=current.get("bench"),
-                    judge=current.get("judge"),
-                    item_number=current.get("item_number"),
-                    case_number=current.get("case_number"),
+                    court=normalize_metadata_text(court, max_chars=64),
+                    cause_list_date=normalize_identifier(resolved_date, max_chars=32),
+                    bench=normalize_metadata_text(current.get("bench"), max_chars=512)
+                    if current.get("bench") is not None
+                    else None,
+                    judge=normalize_metadata_text(current.get("judge"), max_chars=512)
+                    if current.get("judge") is not None
+                    else None,
+                    item_number=normalize_identifier(current.get("item_number"), max_chars=64)
+                    if current.get("item_number") is not None
+                    else None,
+                    case_number=normalize_identifier(current.get("case_number"), max_chars=128)
+                    if current.get("case_number") is not None
+                    else None,
                     cnr=None,
-                    parties=current.get("parties"),
-                    advocates=adv_raw,
-                    purpose=current.get("purpose"),
-                    source_url=source_url,
+                    parties=normalize_metadata_text(current.get("parties"), max_chars=2000)
+                    if current.get("parties") is not None
+                    else None,
+                    advocates=[
+                        normalize_metadata_text(adv, max_chars=256)
+                        for adv in adv_raw
+                        if str(adv).strip()
+                    ],
+                    purpose=normalize_metadata_text(current.get("purpose"), max_chars=512)
+                    if current.get("purpose") is not None
+                    else None,
+                    source_url=normalize_metadata_text(source_url, max_chars=2048),
                 )
             )
         current = None
@@ -550,6 +622,9 @@ class CauseListPortalFetcher:
         max_retries: int = 2,
         retry_backoff_s: float = 1.0,
         max_bytes: int = MAX_PORTAL_PDF_BYTES,
+        max_retry_sleep_s: float = MAX_RETRY_SLEEP_S,
+        portal_budget_s: float = DEFAULT_PORTAL_BUDGET_S,
+        run_budget_s: float = DEFAULT_RUN_BUDGET_S,
     ) -> None:
         self._transport = transport
         self.timeout_s = float(timeout_s)
@@ -565,8 +640,40 @@ class CauseListPortalFetcher:
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self.max_bytes = max(1, int(max_bytes))
+        self.max_retry_sleep_s = max(0.0, float(max_retry_sleep_s))
+        self.portal_budget_s = max(1.0, float(portal_budget_s))
+        self.run_budget_s = max(1.0, float(run_budget_s))
+        self._deadline: float | None = None
         self._robots_cache: dict[str, RobotFileParser | _DisallowAllRobots | None] = {}
         self.robots_audited: dict[str, str] = {}
+
+    def _remaining_budget(self) -> float | None:
+        if self._deadline is None:
+            return None
+        return self._deadline - time.monotonic()
+
+    def _fetch_robots_body(
+        self,
+        client: httpx.Client,
+        robots_url: str,
+        *,
+        max_bytes: int = MAX_ROBOTS_BYTES,
+    ) -> tuple[int, bytes]:
+        """Stream ``robots.txt`` with a hard cap on decoded body bytes."""
+        with client.stream("GET", robots_url, headers={"User-Agent": self.user_agent}) as resp:
+            if resp.status_code != 200:
+                return resp.status_code, b""
+            cl_raw = (resp.headers.get("Content-Length") or "").strip()
+            if cl_raw.isdigit() and int(cl_raw) > max_bytes:
+                raise ValueError(f"robots.txt from {robots_url} exceeded {max_bytes} bytes")
+            buf = bytearray()
+            for chunk in resp.iter_bytes(chunk_size=65536):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise ValueError(f"robots.txt from {robots_url} exceeded {max_bytes} bytes")
+            return resp.status_code, bytes(buf)
 
     def _audit_robots(self, client: httpx.Client, url: str) -> bool:
         parsed = urlsplit(url)
@@ -576,22 +683,30 @@ class CauseListPortalFetcher:
 
         if host not in self._robots_cache:
             robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
-            resp = client.get(robots_url, headers={"User-Agent": self.user_agent})
-            if resp.status_code == 200:
-                rp = RobotFileParser()
-                rp.set_url(robots_url)
-                rp.parse(resp.text.splitlines())
-                self._robots_cache[host] = rp
-                self.robots_audited[host] = "200"
-            elif resp.status_code in (404, 410):
-                self._robots_cache[host] = None
-                self.robots_audited[host] = str(resp.status_code)
-            elif resp.status_code in (401, 403):
+            try:
+                status, body = self._fetch_robots_body(client, robots_url)
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError) as exc:
+                # Fail closed for this host: an unreachable or malformed
+                # robots.txt must not silently authorise crawling. The rest of
+                # the portals are still processed.
                 self._robots_cache[host] = _DisallowAllRobots()
-                self.robots_audited[host] = str(resp.status_code)
+                self.robots_audited[host] = f"error:{type(exc).__name__}"
             else:
-                self._robots_cache[host] = None
-                self.robots_audited[host] = str(resp.status_code)
+                if status == 200:
+                    rp = RobotFileParser()
+                    rp.set_url(robots_url)
+                    rp.parse(body.decode("utf-8", errors="replace").splitlines())
+                    self._robots_cache[host] = rp
+                    self.robots_audited[host] = "200"
+                elif status in (404, 410):
+                    self._robots_cache[host] = None
+                    self.robots_audited[host] = str(status)
+                elif status in (401, 403):
+                    self._robots_cache[host] = _DisallowAllRobots()
+                    self.robots_audited[host] = str(status)
+                else:
+                    self._robots_cache[host] = _DisallowAllRobots()
+                    self.robots_audited[host] = str(status)
 
         policy = self._robots_cache[host]
         if policy is None:
@@ -659,14 +774,13 @@ class CauseListPortalFetcher:
                     initial_host=initial_host,
                     max_bytes=cap,
                 )
-            except (PermissionError, ValueError, ssl.SSLError):
+            except (PermissionError, ValueError, ssl.SSLError, httpx.InvalidURL):
                 raise
             except retryable_excs as exc:
                 if _is_permanent_connect_error(exc) or attempt >= self.max_retries:
                     raise
                 delay = self.retry_backoff_s * (2**attempt) * (1.0 + random.uniform(0.0, 0.25))
-                if delay > 0:
-                    time.sleep(delay)
+                self._sleep_within_budget(delay)
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 if (status != 429 and not (500 <= status < 600)) or attempt >= self.max_retries:
@@ -675,12 +789,26 @@ class CauseListPortalFetcher:
                 ra = (exc.response.headers.get("Retry-After") or "").strip()
                 if ra:
                     try:
-                        delay = max(delay, min(float(ra), 60.0))
+                        # Upstream-supplied Retry-After is untrusted: cap it so one
+                        # hostile portal cannot consume the whole job budget.
+                        delay = max(delay, min(float(ra), self.max_retry_sleep_s))
                     except ValueError:
                         pass
-                if delay > 0:
-                    time.sleep(delay)
+                self._sleep_within_budget(delay)
         raise RuntimeError(f"Unreachable retry loop exit for {url!r}")  # pragma: no cover
+
+    def _sleep_within_budget(self, delay: float) -> None:
+        """Sleep for ``delay`` capped by the retry cap and remaining portal budget."""
+        capped = min(max(0.0, float(delay)), self.max_retry_sleep_s)
+        remaining = self._remaining_budget()
+        if remaining is not None:
+            if remaining <= 0:
+                raise _PortalBudgetExceeded("portal wall-clock budget exceeded")
+            capped = min(capped, remaining)
+        if capped > 0:
+            time.sleep(capped)
+        if remaining is not None and time.monotonic() >= (self._deadline or 0.0):
+            raise _PortalBudgetExceeded("portal wall-clock budget exceeded")
 
     def _fetch_portal(
         self,
@@ -737,7 +865,16 @@ class CauseListPortalFetcher:
                         source_url=pdf_url,
                     )
                 )
-            except (httpx.HTTPError, ssl.SSLError, OSError, ValueError, PermissionError, PdfExtractionError) as exc:
+            except (
+                httpx.HTTPError,
+                httpx.InvalidURL,
+                ssl.SSLError,
+                OSError,
+                ValueError,
+                TypeError,
+                PermissionError,
+                PdfExtractionError,
+            ) as exc:
                 log.warning(
                     "Sub-PDF fetch/parse failed for %s (%s): %s",
                     portal.court,
@@ -767,6 +904,7 @@ class CauseListPortalFetcher:
             all_entries = _fixture_entries(self.target_date)
         else:
             target_portals = tuple(portals) if portals is not None else CAUSE_LIST_PORTALS
+            run_deadline = time.monotonic() + self.run_budget_s
             client_kwargs: dict[str, Any] = {
                 "transport": self._transport,
                 "timeout": self.timeout,
@@ -780,10 +918,27 @@ class CauseListPortalFetcher:
                 client_kwargs["verify"] = ssl_ctx
             with httpx.Client(**client_kwargs) as client:
                 for portal in target_portals:
+                    now = time.monotonic()
+                    if now >= run_deadline:
+                        log.warning(
+                            "Cause-list run wall-clock budget exhausted before portal %s; skipping.",
+                            portal.court,
+                        )
+                        errors[portal.court] = "run wall-clock budget exceeded"
+                        continue
+                    self._deadline = min(now + self.portal_budget_s, run_deadline)
                     try:
                         portal_entries = self._fetch_portal(client, portal)
                         all_entries.extend(portal_entries)
                         by_forum[portal.court] = by_forum.get(portal.court, 0) + len(portal_entries)
+                    except _PortalBudgetExceeded as exc:
+                        log.warning(
+                            "Cause-list portal %s (%s) exceeded its wall-clock budget, continuing: %s",
+                            portal.court,
+                            portal.url,
+                            exc,
+                        )
+                        errors[portal.court] = str(exc)
                     except ssl.SSLError as exc:
                         if _is_legacy_renegotiation_error(exc):
                             log.warning(
@@ -802,8 +957,10 @@ class CauseListPortalFetcher:
                         errors[portal.court] = str(exc)
                     except (
                         httpx.HTTPError,
+                        httpx.InvalidURL,
                         OSError,
                         ValueError,
+                        TypeError,
                         PermissionError,
                         PdfExtractionError,
                     ) as exc:
@@ -814,6 +971,8 @@ class CauseListPortalFetcher:
                             exc,
                         )
                         errors[portal.court] = str(exc)
+                    finally:
+                        self._deadline = None
 
         if fixture:
             for entry in all_entries:
@@ -827,7 +986,18 @@ class CauseListPortalFetcher:
                 )
             else:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                lines = [json.dumps(e.model_dump(mode="json"), ensure_ascii=False) for e in all_entries]
+                lines: list[str] = []
+                for entry in all_entries:
+                    try:
+                        record = _scrub_surrogates(entry.model_dump(mode="json"))
+                        lines.append(json.dumps(record, ensure_ascii=False))
+                    except (TypeError, ValueError, UnicodeError) as exc:
+                        # One poisoned entry must not abort the whole refresh.
+                        log.warning(
+                            "Skipping unserializable cause-list entry for %s: %s",
+                            entry.court,
+                            exc,
+                        )
                 payload = ("\n".join(lines) + "\n") if lines else ""
                 tmp_path = out_path.with_suffix(".jsonl.tmp")
                 try:

@@ -261,6 +261,7 @@ class InMemoryCorpusBackend:
         offset: int = 0,
         commercial_safe_only: bool | None = None,
     ) -> tuple[list[CitationEdgeRecord], int]:
+        cs_only = self._effective_cs(commercial_safe_only)
         matched = [
             e
             for e in self.edges
@@ -270,6 +271,10 @@ class InMemoryCorpusBackend:
                 or (direction == "both" and (e.from_id == doc_id or e.to_id == doc_id))
             )
             and (relation is None or e.relation == relation)
+            and (
+                not cs_only
+                or (e.provenance is not None and e.provenance.commercial_safe)
+            )
         ]
         return matched[offset : offset + limit], len(matched)
 

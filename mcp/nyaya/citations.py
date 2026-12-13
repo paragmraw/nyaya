@@ -7,6 +7,8 @@ the native MCP preview agent.
 
 from __future__ import annotations
 
+import bisect
+import hashlib
 import json
 import logging
 import re
@@ -15,6 +17,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .limits import MAX_CHAIN_REFS, MAX_PARSED_CITATIONS, MAX_TOOL_PAYLOAD_CHARS
 from .sanitize import BIDI_RE, strip_control_chars
 
 log = logging.getLogger("nyaya.citations")
@@ -36,8 +39,14 @@ CitationKind = Literal[
 ]
 
 CITATION_MARKER_RE = re.compile(
-    r"\[\[act:\s*([^,\]]+?)\s*,\s*ref:\s*([^\]]+?)\s*\]\]"
+    r"\[\[act:\s{0,16}([^,\]]{0,512})\s{0,16},"
+    r"\s{0,16}ref:\s{0,16}([^\]]{0,2048})\s{0,16}\]\]"
 )
+
+# Bound marker verification so an attacker-influenced model answer cannot force
+# unbounded scanning or per-marker candidate parsing.
+_MAX_MARKER_ANSWER_CHARS = MAX_TOOL_PAYLOAD_CHARS
+_MAX_INLINE_MARKERS = 1000
 
 
 class ParsedCitation(BaseModel):
@@ -717,7 +726,8 @@ _SCC_RE = re.compile(
     re.IGNORECASE,
 )
 _SCR_RE = re.compile(
-    r"[\[(]((?:19|20)\d{2})[\])]\s*(?:(\d{1,2})|(Supp\.?\s*\d?))?\s*S\.?C\.?R\.?\s+(\d{1,7})\b",
+    r"[\[(]((?:19|20)\d{2})[\])]\s{0,16}(?:(\d{1,2})|(Supp\.?\s{0,4}\d?))?"
+    r"\s{0,16}S\.?C\.?R\.?\s{1,16}(\d{1,7})\b",
     re.IGNORECASE,
 )
 _OTHER_REPORTER_RE = re.compile(
@@ -725,42 +735,44 @@ _OTHER_REPORTER_RE = re.compile(
     re.IGNORECASE,
 )
 _CONST_SCHED_RE = re.compile(
-    r"(?:(?:of\s+(?:the\s+)?)?Constitution(?:\s+of\s+India)?\s*,?\s*)?"
-    r"(?:(\d{1,2})(?:st|nd|rd|th)?\s+Schedule|Schedule\s+(XI{1,2}|IX|X|VI{1,3}|IV|V|I{1,3}|\d{1,2}))\b"
-    r"(?:\s*,?\s*List\s+(I{1,3}|\d))?"
-    r"(?:\s*,?\s*Entry\s+(\d+[A-Z]?))?",
+    r"(?:(?:of\s{1,16}(?:the\s{1,16})?)?Constitution(?:\s{1,16}of\s{1,16}India)?\s{0,16},?\s{0,16})?"
+    r"(?:(\d{1,2})(?:st|nd|rd|th)?\s{0,8}Schedule|Schedule\s{0,8}(XI{1,2}|IX|X|VI{1,3}|IV|V|I{1,3}|\d{1,2}))\b"
+    r"(?:\s{0,8},?\s{0,8}List\s{1,8}(I{1,3}|\d))?"
+    r"(?:\s{0,8},?\s{0,8}Entry\s{1,8}(\d+[A-Z]?))?",
     re.IGNORECASE,
 )
 _CONST_ART_RE = re.compile(
-    r"\bArt(?:icle|s)?\.?\s*(\d{1,3}[A-Z]?)((?:\([0-9a-zA-Z]+\)){0,4})(?![A-Za-z0-9])",
+    r"\bArt(?:icle|s)?\.?\s{0,8}(\d{1,3}[A-Z]?)((?:\([0-9a-zA-Z]+\)){0,4})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _SINGLE_CPC_RULE_RE = re.compile(
     r"(?P<rule>\d{1,3}[A-Z]?)(?P<sub>(?:\([0-9a-zA-Z]+\)){0,3})"
 )
 _CPC_PLURAL_RE = re.compile(
-    r"(?:\bCPC\s*,?\s*)?\bO(?:rder)?\.?\s*"
-    r"(?P<order>(?=[IVX\d])(?:X{0,3}(?:IX|IV|V?I{0,3})|\d{1,2}[A-Z]?))\s*,?\s*"
-    r"R(?:ules?|s)\.?\s*"
-    r"(?P<rules>\d{1,3}[A-Z]?(?:\([0-9a-zA-Z]+\)){0,3}"
-    r"(?:\s*(?:,|&|\band\b|\bor\b|r/w|read\s+with|/)\s*(?:R(?:ules?)?\.?\s*)?\d{1,3}[A-Z]?(?:\([0-9a-zA-Z]+\)){0,3})+)"
-    r"(?:\s+(?:of\s+(?:the\s+)?)?(?:CPC|Code\s+of\s+Civil\s+Procedure))?(?![A-Za-z0-9])",
+    rf"(?:\bCPC\s{{0,8}},?\s{{0,8}})?\bO(?:rder)?\.?\s{{0,8}}"
+    rf"(?P<order>(?=[IVX\d])(?:X{{0,3}}(?:IX|IV|V?I{{0,3}})|\d{{1,2}}[A-Z]?))\s{{0,8}},?\s{{0,8}}"
+    rf"R(?:ules?|s)\.?\s{{0,8}}"
+    rf"(?P<rules>\d{{1,3}}[A-Z]?(?:\([0-9a-zA-Z]+\)){{0,3}}"
+    rf"(?:\s{{0,8}}(?:,|&|\band\b|\bor\b|r/w|read\s{{1,8}}with|/)\s{{0,8}}"
+    rf"(?:R(?:ules?)?\.?\s{{0,8}})?\d{{1,3}}[A-Z]?(?:\([0-9a-zA-Z]+\)){{0,3}}){{1,{MAX_CHAIN_REFS}}})"
+    rf"(?:\s{{1,8}}(?:of\s{{1,8}}(?:the\s{{1,8}})?)?(?:CPC|Code\s{{1,8}}of\s{{1,8}}Civil\s{{1,8}}Procedure))?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _CPC_INVERTED_RE = re.compile(
-    r"\bR(?:ules?)?\.?\s*"
-    r"(?P<rules>\d{1,3}[A-Z]?(?:\([0-9a-zA-Z]+\)){0,3}"
-    r"(?:\s*(?:,|&|\band\b|\bor\b|r/w|read\s+with|/)\s*(?:R(?:ules?)?\.?\s*)?\d{1,3}[A-Z]?(?:\([0-9a-zA-Z]+\)){0,3})*)"
-    r"(?:\s+of|\s*,)\s*O(?:rder)?\.?\s*"
-    r"(?P<order>(?=[IVX\d])(?:X{0,3}(?:IX|IV|V?I{0,3})|\d{1,2}[A-Z]?))"
-    r"(?!\s*,?\s*R(?:ule)?\.?\s*\d)"
-    r"(?:\s+(?:of\s+(?:the\s+)?)?(?:CPC|Code\s+of\s+Civil\s+Procedure))?(?![A-Za-z0-9])",
+    rf"\bR(?:ules?)?\.?\s{{0,8}}"
+    rf"(?P<rules>\d{{1,3}}[A-Z]?(?:\([0-9a-zA-Z]+\)){{0,3}}"
+    rf"(?:\s{{0,8}}(?:,|&|\band\b|\bor\b|r/w|read\s{{1,8}}with|/)\s{{0,8}}"
+    rf"(?:R(?:ules?)?\.?\s{{0,8}})?\d{{1,3}}[A-Z]?(?:\([0-9a-zA-Z]+\)){{0,3}}){{0,{MAX_CHAIN_REFS}}})"
+    rf"(?:\s{{1,8}}of|\s{{0,8}},)\s{{0,8}}O(?:rder)?\.?\s{{0,8}}"
+    rf"(?P<order>(?=[IVX\d])(?:X{{0,3}}(?:IX|IV|V?I{{0,3}})|\d{{1,2}}[A-Z]?))"
+    rf"(?!\s{{0,8}},?\s{{0,8}}R(?:ule)?\.?\s{{0,8}}\d)"
+    rf"(?:\s{{1,8}}(?:of\s{{1,8}}(?:the\s{{1,8}})?)?(?:CPC|Code\s{{1,8}}of\s{{1,8}}Civil\s{{1,8}}Procedure))?(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _CPC_ORDER_RULE_RE = re.compile(
-    r"(?:\bCPC\s*,?\s*)?\bO(?:rder)?\.?\s*(X{0,3}(?:IX|IV|V?I{0,3})|\d{1,2}[A-Z]?)\s*,?\s*"
-    r"R(?:ule)?\.?\s*(\d{1,3}[A-Z]?)((?:\([0-9a-zA-Z]+\)){0,3})(?![A-Za-z0-9])"
-    r"(?:\s+(?:of\s+(?:the\s+)?)?(?:CPC|Code\s+of\s+Civil\s+Procedure))?",
+    r"(?:\bCPC\s{0,8},?\s{0,8})?\bO(?:rder)?\.?\s{0,8}(X{0,3}(?:IX|IV|V?I{0,3})|\d{1,2}[A-Z]?)\s{0,8},?\s{0,8}"
+    r"R(?:ule)?\.?\s{0,8}(\d{1,3}[A-Z]?)((?:\([0-9a-zA-Z]+\)){0,3})(?![A-Za-z0-9])"
+    r"(?:\s{1,8}(?:of\s{1,8}(?:the\s{1,8})?)?(?:CPC|Code\s{1,8}of\s{1,8}Civil\s{1,8}Procedure))?",
     re.IGNORECASE,
 )
 _CONST_AMEND_RE = re.compile(
@@ -771,11 +783,11 @@ _CONST_AMEND_RE = re.compile(
 _SINGLE_REF_RE = re.compile(
     r"(?P<base>\d{1,4}[A-Z]{0,2})(?P<sub>(?:\([0-9a-zA-Z]+\)){0,4})"
 )
-_CHAIN_ITEM_SEP = r"(?:,|&|\band\b|\bor\b|r/w|read\s+with|/)"
-_NON_CITATION_YEAR_LOOKAHEAD = r"(?!\s*(?:INSC\b|:|SCC\b|SCR\b|SCALE\b|JT\b|Cr\.?\s*LJ\b|CrLJ\b))"
+_CHAIN_ITEM_SEP = r"(?:,|&|\band\b|\bor\b|r/w|read\s{1,8}with|/)"
+_NON_CITATION_YEAR_LOOKAHEAD = r"(?!\s{0,16}(?:INSC\b|:|SCC\b|SCR\b|SCALE\b|JT\b|Cr\.?\s*LJ\b|CrLJ\b))"
 _CHAIN_EXPR = (
     rf"(?P<chain>\d{{1,4}}[A-Z]{{0,2}}{_NON_CITATION_YEAR_LOOKAHEAD}(?:\([0-9a-zA-Z]+\)){{0,4}}"
-    rf"(?:\s*{_CHAIN_ITEM_SEP}\s*(?:s(?:ec(?:tion)?s?|s)?\.?\s*)?\d{{1,4}}[A-Z]{{0,2}}{_NON_CITATION_YEAR_LOOKAHEAD}(?:\([0-9a-zA-Z]+\)){{0,4}})*)"
+    rf"(?:\s{{0,16}}{_CHAIN_ITEM_SEP}\s{{0,16}}(?:s(?:ec(?:tion)?s?|s)?\.?\s{{0,8}})?\d{{1,4}}[A-Z]{{0,2}}{_NON_CITATION_YEAR_LOOKAHEAD}(?:\([0-9a-zA-Z]+\)){{0,4}}){{0,{MAX_CHAIN_REFS}}})"
 )
 _MARKER_EXPR = r"(?P<marker>s(?:ec(?:tion)?s?|s)?|Reg(?:ulation)?s?|Rules?)"
 
@@ -790,14 +802,122 @@ def _merged_alias_map(alias_map: Mapping[str, str] | None) -> dict[str, str]:
     return merged
 
 
-def _overlaps(span: tuple[int, int], occupied: list[tuple[int, int]]) -> bool:
-    s, e = span
-    return any(s < oe and os < e for os, oe in occupied)
+class _OccupiedSpans:
+    """Sorted, disjoint interval set for near-logarithmic overlap checks.
+
+    ``parse_citations`` previously scanned a growing list for every regex match,
+    which made parsing quadratic in the number of matched spans. Claimed spans
+    are always disjoint, so a pair of sorted lists supports an O(log n) check.
+    """
+
+    __slots__ = ("_starts", "_ends")
+
+    def __init__(self) -> None:
+        self._starts: list[int] = []
+        self._ends: list[int] = []
+
+    def overlaps(self, span: tuple[int, int]) -> bool:
+        s, e = span
+        if s >= e:
+            return True
+        idx = bisect.bisect_left(self._starts, s)
+        if idx > 0 and self._ends[idx - 1] > s:
+            return True
+        if idx < len(self._starts) and self._starts[idx] < e:
+            return True
+        return False
+
+    def add(self, span: tuple[int, int]) -> None:
+        s, e = span
+        idx = bisect.bisect_left(self._starts, s)
+        self._starts.insert(idx, s)
+        self._ends.insert(idx, e)
+
+
+def _overlaps(span: tuple[int, int], occupied: _OccupiedSpans) -> bool:
+    return occupied.overlaps(span)
+
+
+def _norm_sub(sub_ref: str | None) -> str:
+    """Normalize a subsection/clause fragment for key comparisons."""
+    if not sub_ref:
+        return ""
+    return re.sub(r"\s+", "", str(sub_ref)).upper()
+
+
+def _log_safe(value: str, *, limit: int = 160) -> str:
+    """Sanitize attacker-influenced text before it reaches a log line."""
+    cleaned = strip_control_chars(str(value)).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit] + "…"
+    return cleaned
 
 
 def _resolve_act_alias(raw_act: str, aliases: Mapping[str, str]) -> str:
     key = re.sub(r"\s+", " ", BIDI_RE.sub("", raw_act).strip().lower()).rstrip(".")
     return aliases.get(key, raw_act.strip())
+
+
+# Compiled alias alternations are expensive to build (tens of thousands of act
+# aliases) and were previously rebuilt on every parse. Cache them by a stable
+# digest of the alias map so a request cannot force repeated recompilation.
+_ALIAS_PATTERN_CACHE: dict[str, tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str] | None] | None] = {}
+_ALIAS_PATTERN_CACHE_ORDER: list[str] = []
+_MAX_ALIAS_PATTERN_CACHE = 8
+_MAX_ALIAS_ALTERNATIVES = 25_000
+
+
+def _alias_digest(aliases: Mapping[str, str]) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    for key, value in aliases.items():
+        h.update(key.encode("utf-8", "ignore"))
+        h.update(b"\x00")
+        h.update(str(value).encode("utf-8", "ignore"))
+        h.update(b"\x01")
+    return h.hexdigest()
+
+
+def _compiled_alias_patterns(
+    aliases: Mapping[str, str],
+) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str] | None] | None:
+    """Return cached ``(act_before, sec_before, bare_act)`` alias patterns."""
+    digest = _alias_digest(aliases)
+    if digest in _ALIAS_PATTERN_CACHE:
+        return _ALIAS_PATTERN_CACHE[digest]
+
+    act_keys = sorted(aliases.keys(), key=len, reverse=True)[:_MAX_ALIAS_ALTERNATIVES]
+    if not act_keys:
+        result = None
+    else:
+        act_alt = "|".join(re.escape(k) for k in act_keys)
+        act_before_re = re.compile(
+            rf"(?<![A-Za-z0-9])(?P<act>{act_alt})(?![A-Za-z0-9])(?:\s*,?\s*(?:18|19|20)\d{{2}})?\s*,?\s*{_MARKER_EXPR}\.?\s*{_CHAIN_EXPR}",
+            re.IGNORECASE,
+        )
+        sec_before_re = re.compile(
+            rf"\b{_MARKER_EXPR}\.?\s*{_CHAIN_EXPR}\s+(?:of\s+(?:the\s+)?)?(?P<act>{act_alt})(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
+        bare_act_keys = [
+            k
+            for k in act_keys
+            if aliases[k] != "Constitution" and aliases[k] not in _REGULATOR_ACTS
+        ]
+        bare_act_re: re.Pattern[str] | None = None
+        if bare_act_keys:
+            bare_act_alt = "|".join(re.escape(k) for k in bare_act_keys)
+            bare_act_re = re.compile(
+                rf"(?<![A-Za-z0-9])(?P<act>{bare_act_alt})(?![A-Za-z0-9])\s+(?!(?:18|19|20)\d{{2}}(?![A-Za-z0-9]))(?P<base>\d{{1,4}}[A-Z]{{0,2}})(?!\s*(?:INSC\b|:|SCC\b|SCR\b|SCALE\b|JT\b|Cr\.?\s*LJ\b|CrLJ\b))(?P<sub>(?:\([0-9a-zA-Z]+\)){{0,4}})",
+                re.IGNORECASE,
+            )
+        result = (act_before_re, sec_before_re, bare_act_re)
+
+    _ALIAS_PATTERN_CACHE[digest] = result
+    _ALIAS_PATTERN_CACHE_ORDER.append(digest)
+    while len(_ALIAS_PATTERN_CACHE_ORDER) > _MAX_ALIAS_PATTERN_CACHE:
+        evicted = _ALIAS_PATTERN_CACHE_ORDER.pop(0)
+        _ALIAS_PATTERN_CACHE.pop(evicted, None)
+    return result
 
 
 def parse_citations(
@@ -811,12 +931,14 @@ def parse_citations(
 
     aliases = _merged_alias_map(alias_map)
     results: list[ParsedCitation] = []
-    occupied: list[tuple[int, int]] = []
+    occupied = _OccupiedSpans()
 
     def _claim(span: tuple[int, int]) -> bool:
+        if len(results) >= MAX_PARSED_CITATIONS:
+            return False
         if _overlaps(span, occupied):
             return False
-        occupied.append(span)
+        occupied.add(span)
         return True
 
     # 1. CNR
@@ -1087,20 +1209,14 @@ def parse_citations(
             )
 
     # 12. Statute sections & regulator clauses (dual-order with chained sections)
-    act_keys = sorted(aliases.keys(), key=len, reverse=True)
-    if act_keys:
-        act_alt = "|".join(re.escape(k) for k in act_keys)
-        act_before_re = re.compile(
-            rf"(?<![A-Za-z0-9])(?P<act>{act_alt})(?![A-Za-z0-9])(?:\s*,?\s*(?:18|19|20)\d{{2}})?\s*,?\s*{_MARKER_EXPR}\.?\s*{_CHAIN_EXPR}",
-            re.IGNORECASE,
-        )
-        sec_before_re = re.compile(
-            rf"\b{_MARKER_EXPR}\.?\s*{_CHAIN_EXPR}\s+(?:of\s+(?:the\s+)?)?(?P<act>{act_alt})(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        )
+    compiled_patterns = _compiled_alias_patterns(aliases)
+    if compiled_patterns is not None:
+        act_before_re, sec_before_re, bare_act_re = compiled_patterns
 
         for pattern in (act_before_re, sec_before_re):
             for m in pattern.finditer(text):
+                if len(results) >= MAX_PARSED_CITATIONS:
+                    break
                 act_span = m.span("act")
                 marker_span = m.span("marker")
                 if _overlaps(act_span, occupied) or _overlaps(marker_span, occupied):
@@ -1114,10 +1230,12 @@ def parse_citations(
                 chain_start = m.start("chain")
                 matched_any = False
                 for ref_m in _SINGLE_REF_RE.finditer(chain_text):
+                    if len(results) >= MAX_PARSED_CITATIONS:
+                        break
                     ref_span = (chain_start + ref_m.start(), chain_start + ref_m.end())
                     if _overlaps(ref_span, occupied):
                         break
-                    occupied.append(ref_span)
+                    occupied.add(ref_span)
                     matched_any = True
                     base = ref_m.group("base").upper()
                     sub = ref_m.group("sub") or None
@@ -1136,21 +1254,11 @@ def parse_citations(
                         )
                     )
                 if matched_any:
-                    occupied.append(act_span)
-                    occupied.append(marker_span)
+                    occupied.add(act_span)
+                    occupied.add(marker_span)
 
         # 13. Bare statutory section citations without "s." (excluding Constitution, regulators, and year numbers)
-        bare_act_keys = [
-            k
-            for k in act_keys
-            if aliases[k] != "Constitution" and aliases[k] not in _REGULATOR_ACTS
-        ]
-        if bare_act_keys:
-            bare_act_alt = "|".join(re.escape(k) for k in bare_act_keys)
-            bare_act_re = re.compile(
-                rf"(?<![A-Za-z0-9])(?P<act>{bare_act_alt})(?![A-Za-z0-9])\s+(?!(?:18|19|20)\d{{2}}(?![A-Za-z0-9]))(?P<base>\d{{1,4}}[A-Z]{{0,2}})(?!\s*(?:INSC\b|:|SCC\b|SCR\b|SCALE\b|JT\b|Cr\.?\s*LJ\b|CrLJ\b))(?P<sub>(?:\([0-9a-zA-Z]+\)){{0,4}})",
-                re.IGNORECASE,
-            )
+        if bare_act_re is not None:
             for m in bare_act_re.finditer(text):
                 if not _claim(m.span()):
                     continue
@@ -1210,6 +1318,10 @@ def _index_provision_like(
     parsed = parse_single_citation(f"{canon_act} {ref_str}", alias_map=aliases)
     if parsed is not None:
         out.add(parsed.canonical_key)
+        req_sub = obj.get("requested_sub_ref")
+        sub_found = obj.get("sub_ref_found")
+        if req_sub and sub_found:
+            out.add(f"{parsed.canonical_key}::{_norm_sub(str(req_sub))}")
         return
     # Handle bare numeric/alphanumeric ref for statute or Constitution
     stripped = re.sub(
@@ -1415,6 +1527,19 @@ def extract_grounded_keys(
     return keys
 
 
+def _sub_scope_key(canonical_key: str, sub_ref: str | None) -> str:
+    """Return a key scoped to a subsection/clause when one is named."""
+    norm = _norm_sub(sub_ref)
+    return f"{canonical_key}::{norm}" if norm else canonical_key
+
+
+def _marker_citation_keys(text: str, aliases: Mapping[str, str]) -> set[str]:
+    return {
+        _sub_scope_key(p.canonical_key, p.sub_ref)
+        for p in parse_citations(text, alias_map=aliases)
+    }
+
+
 def _marker_candidate_keys(
     act: str,
     ref: str,
@@ -1433,20 +1558,36 @@ def _marker_candidate_keys(
             keys.add(f"judgment::CASE_ID::{ref_clean.lower()}")
         return keys
 
-    # Statutory / Constitutional / Regulatory markers
+    # Statutory / Constitutional / Regulatory markers. A named subsection is
+    # part of the key so a fabricated sub-clause cannot ground the marker.
     canon_act = _resolve_act_alias(act_clean, aliases)
-    keys = _keys_from_citation_str(f"{canon_act} {ref_clean}", aliases)
+    keys = _marker_citation_keys(f"{canon_act} {ref_clean}", aliases)
     if keys:
         return keys
 
     if canon_act == "Constitution":
         art_m = _CONST_ART_RE.search(ref_clean)
         if art_m:
-            return {f"statute::Constitution::{art_m.group(1).upper()}"}
+            return {
+                _sub_scope_key(
+                    f"statute::Constitution::{art_m.group(1).upper()}",
+                    art_m.group(2),
+                )
+            }
         sched_m = _CONST_SCHED_RE.search(ref_clean)
         if sched_m:
             sched_raw = sched_m.group(1) or sched_m.group(2)
-            return {f"statute::Constitution::SCH{_roman_or_int(sched_raw)}"}
+            sub_parts: list[str] = []
+            if sched_m.group(3):
+                sub_parts.append(f"List {sched_m.group(3).upper()}")
+            if sched_m.group(4):
+                sub_parts.append(f"Entry {sched_m.group(4).upper()}")
+            return {
+                _sub_scope_key(
+                    f"statute::Constitution::SCH{_roman_or_int(sched_raw)}",
+                    " ".join(sub_parts),
+                )
+            }
         if re.fullmatch(r"\d{1,3}[A-Za-z]?", ref_clean):
             return {f"statute::Constitution::{ref_clean.upper()}"}
 
@@ -1454,7 +1595,10 @@ def _marker_candidate_keys(
         cpc_m = _CPC_ORDER_RULE_RE.search(ref_clean)
         if cpc_m:
             return {
-                f"statute::CPC::O{_roman_or_int(cpc_m.group(1))}-R{cpc_m.group(2).upper()}"
+                _sub_scope_key(
+                    f"statute::CPC::O{_roman_or_int(cpc_m.group(1))}-R{cpc_m.group(2).upper()}",
+                    cpc_m.group(3),
+                )
             }
 
     stripped = re.sub(
@@ -1467,7 +1611,9 @@ def _marker_candidate_keys(
     if m:
         base = m.group("base").upper()
         prefix = "regulation" if canon_act in _REGULATOR_ACTS else "statute"
-        return {f"{prefix}::{canon_act}::{base}"}
+        return {
+            _sub_scope_key(f"{prefix}::{canon_act}::{base}", m.group("sub"))
+        }
 
     # Fallback: maybe ref itself is a full judgment citation
     return _keys_from_citation_str(ref_clean, aliases)
@@ -1502,35 +1648,60 @@ def verify_inline_markers(
     had_tool_calls: bool = False,
 ) -> str:
     """Verify ``[[act: X, ref: Y]]`` inline markers strictly against tool payloads."""
+    truncated = False
+    if len(answer_text) > _MAX_MARKER_ANSWER_CHARS:
+        answer_text = answer_text[:_MAX_MARKER_ANSWER_CHARS]
+        truncated = True
+
     matches = list(CITATION_MARKER_RE.finditer(answer_text))
     if not matches:
+        result = answer_text
+        if truncated:
+            result = result.rstrip() + "\n\n> **Note:** Response truncated before citation verification."
         if had_tool_calls:
-            return answer_text.rstrip() + (
+            result = result.rstrip() + (
                 "\n\n> **Note:** The model's response did not include verifiable "
                 "citations from the corpus. Please verify the information independently."
             )
-        return answer_text
+        return result
 
     aliases = _build_aliases_for_payloads(tool_payloads, alias_map)
     grounded_keys = extract_grounded_keys(tool_payloads, alias_map=aliases)
     grounded_count = 0
 
-    def _replace(match: re.Match[str]) -> str:
-        nonlocal grounded_count
+    def _verified(match: re.Match[str], index: int) -> bool:
+        # Bound the number of markers for which candidate parsing runs.
+        if index >= _MAX_INLINE_MARKERS:
+            return False
         act_str = match.group(1).strip()
         ref_str = match.group(2).strip()
         candidates = _marker_candidate_keys(act_str, ref_str, aliases) | _extra_marker_keys(
             act_str, ref_str, aliases
         )
-        if candidates and (candidates & grounded_keys):
-            grounded_count += 1
-            return match.group(0)
-        log.info("ungrounded citation stripped: act=%s ref=%s", act_str, ref_str)
-        return ""
+        # Every parsed candidate must be grounded. Accepting a partial match
+        # would let a fabricated citation ride along with a real one.
+        return bool(candidates) and candidates <= grounded_keys
 
-    result = CITATION_MARKER_RE.sub(_replace, answer_text)
+    parts: list[str] = []
+    pos = 0
+    for index, match in enumerate(matches):
+        parts.append(answer_text[pos : match.start()])
+        if _verified(match, index):
+            grounded_count += 1
+            parts.append(match.group(0))
+        else:
+            log.info(
+                "ungrounded citation stripped: act=%s ref=%s",
+                _log_safe(match.group(1).strip()),
+                _log_safe(match.group(2).strip()),
+            )
+        pos = match.end()
+    parts.append(answer_text[pos:])
+    result = "".join(parts)
     result = _repair_whitespace_around_markers(result)
 
+    if truncated:
+        result = result.rstrip() + "\n\n> **Note:** Response truncated before citation verification."
     if grounded_count == 0 and had_tool_calls:
         result = result.rstrip() + (
             "\n\n> **Note:** The model's response did not include verifiable "

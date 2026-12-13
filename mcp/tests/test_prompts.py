@@ -94,6 +94,10 @@ async def test_resources_resolve_and_frame_corpus_text():
     storage.set_backend(backend)
 
     class _FakePdf:
+        async def fetch_document_text(self, meta: JudgmentMeta) -> str:
+            # Full-document publication-ban scan (read paths fail closed without it).
+            return "Basic structure ratio excerpt."
+
         async def fetch_and_read(self, meta: JudgmentMeta, **kwargs: Any) -> JudgmentContent:
             return JudgmentContent(
                 case_id=meta.case_id,

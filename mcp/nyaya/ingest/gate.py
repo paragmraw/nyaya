@@ -527,6 +527,28 @@ def check_licensing_and_provenance(
     return GateSuiteResult(rule_id="GATE_LICENSING", passed=not errors, errors=errors)
 
 
+def _iter_record_text_values(rec: Mapping[str, Any]) -> Any:
+    """Yield every text-bearing value in a record, including metadata columns.
+
+    Scanning the whole row (not only the ``text`` column) closes the gap where
+    attacker-controlled titles, court/bench/judge names, parties or citation
+    excerpts reached a served tier without passing the OWASP/ban suites.
+    """
+    for key, value in rec.items():
+        if value is None:
+            continue
+        if isinstance(value, str):
+            yield key, value
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, str):
+                    yield key, item
+        elif isinstance(value, (int, float, bool)):
+            continue
+        else:
+            yield key, str(value)
+
+
 def check_statutory_exclusions(
     *,
     records: Sequence[Mapping[str, Any]] | None = None,
@@ -535,12 +557,14 @@ def check_statutory_exclusions(
     errors: list[str] = []
     for rec in records or []:
         doc_id = str(rec.get("doc_id") or rec.get("case_id") or "<unknown>")
-        text = str(rec.get("text") or "")
-        ban = check_publication_ban(text, metadata=rec)
-        if ban.blocked:
-            errors.append(
-                f"Record {doc_id!r} violates statutory publication exclusion ({ban.statute}: {ban.reason})."
-            )
+        for field_name, value in _iter_record_text_values(rec):
+            ban = check_publication_ban(value, metadata=rec)
+            if ban.blocked:
+                errors.append(
+                    f"Record {doc_id!r} field {field_name!r} violates statutory publication "
+                    f"exclusion ({ban.statute}: {ban.reason})."
+                )
+                break
     return GateSuiteResult(rule_id="GATE_STATUTORY_EXCLUSIONS", passed=not errors, errors=errors)
 
 
@@ -548,21 +572,32 @@ def check_owasp_llm01(
     *,
     records: Sequence[Mapping[str, Any]] | None = None,
 ) -> GateSuiteResult:
-    """Suite 7b: Verify 0 indexed chunks contain raw C0/C1 controls, BiDi overrides,
-    Unicode Tag smuggling (`U+E0000-U+E007F`), or unescaped `</corpus_text>` closing tags.
+    """Suite 7b: Verify 0 indexed chunks or metadata fields contain raw C0/C1 controls,
+    BiDi overrides, Unicode Tag smuggling (`U+E0000-U+E007F`), or unescaped
+    `</corpus_text>` closing tags.
     """
     errors: list[str] = []
     for rec in records or []:
         doc_id = str(rec.get("doc_id") or rec.get("case_id") or "<unknown>")
-        text = str(rec.get("text") or "")
-        if _CONTROL_CHAR_RE.search(text):
-            errors.append(f"Record {doc_id!r} contains raw C0/C1 control characters.")
-        if BIDI_RE.search(text):
-            errors.append(f"Record {doc_id!r} contains raw Unicode BiDi override characters.")
-        if UNICODE_TAG_RE.search(text):
-            errors.append(f"Record {doc_id!r} contains Unicode Tag (U+E0000-U+E007F) smuggling characters.")
-        if _UNESCAPED_CLOSING_FENCE_RE.search(text):
-            errors.append(f"Record {doc_id!r} contains unescaped </corpus_text> closing tag.")
+        for field_name, text in _iter_record_text_values(rec):
+            if _CONTROL_CHAR_RE.search(text):
+                errors.append(
+                    f"Record {doc_id!r} field {field_name!r} contains raw C0/C1 control characters."
+                )
+            if BIDI_RE.search(text):
+                errors.append(
+                    f"Record {doc_id!r} field {field_name!r} contains raw Unicode BiDi override characters."
+                )
+            if UNICODE_TAG_RE.search(text):
+                errors.append(
+                    f"Record {doc_id!r} field {field_name!r} contains Unicode Tag "
+                    "(U+E0000-U+E007F) smuggling characters."
+                )
+            if _UNESCAPED_CLOSING_FENCE_RE.search(text):
+                errors.append(
+                    f"Record {doc_id!r} field {field_name!r} contains unescaped "
+                    "</corpus_text> closing tag."
+                )
     return GateSuiteResult(rule_id="GATE_OWASP_LLM01", passed=not errors, errors=errors)
 
 
@@ -1097,6 +1132,36 @@ def _iter_sqlite_record_batches(
             yield [dict(r) for r in rows]
 
 
+_METADATA_SCAN_QUERIES: tuple[str, ...] = (
+    "SELECT act_id AS doc_id, short_name, full_name, act_number FROM acts",
+    "SELECT doc_id, title, chapter_title, part FROM provisions",
+    "SELECT case_id AS doc_id, court_name, bench, cnr, neutral_citation, air_citation, "
+    "scc_citation, scr_citation, title, petitioner, respondent, judge_coram, author_judge, "
+    "disposal_nature, case_type, acts_cited_json, pdf_s3_bucket, pdf_s3_key, source_url "
+    "FROM judgments_meta",
+    "SELECT from_id AS doc_id, para_ref, quoting_excerpt FROM citation_edges",
+    "SELECT court AS doc_id, court, case_number, cnr, item_number, parties, purpose, bench, "
+    "judge, advocates, source_url FROM cause_lists",
+)
+
+
+def _iter_sqlite_metadata_batches(
+    con: sqlite3.Connection,
+    batch_size: int = 2000,
+) -> Any:
+    """Yield metadata-column batches from every text-bearing SQLite table."""
+    for sql in _METADATA_SCAN_QUERIES:
+        try:
+            cur = con.execute(sql)
+        except sqlite3.OperationalError:
+            continue
+        while True:
+            rows = cur.fetchmany(batch_size)
+            if not rows:
+                break
+            yield [dict(r) for r in rows]
+
+
 def run_quality_gate(
     data_dir: Path | str | None = None,
     *,
@@ -1149,6 +1214,14 @@ def run_quality_gate(
                     quality_errors.extend(q_res.errors)
                 for rec in batch:
                     _check_licensing_record(rec, licensing_record_errors)
+                ex_res = check_statutory_exclusions(records=batch)
+                if not ex_res.passed:
+                    exclusion_errors.extend(ex_res.errors)
+                ow_res = check_owasp_llm01(records=batch)
+                if not ow_res.passed:
+                    owasp_errors.extend(ow_res.errors)
+
+            for batch in _iter_sqlite_metadata_batches(con, batch_size=2000):
                 ex_res = check_statutory_exclusions(records=batch)
                 if not ex_res.passed:
                     exclusion_errors.extend(ex_res.errors)

@@ -268,6 +268,9 @@ async def test_get_judgment_modes_and_commercial_safe_block():
     storage.set_backend(backend)
 
     class _FakePdfFetcher:
+        async def fetch_document_text(self, meta: JudgmentMeta) -> str:
+            return "The basic structure of the Constitution cannot be abrogated."
+
         async def fetch_and_read(self, meta: JudgmentMeta, **kwargs: Any) -> JudgmentContent:
             return JudgmentContent(
                 case_id=meta.case_id,
@@ -363,6 +366,11 @@ async def test_get_judgment_overview_s3_fallback_and_non_overview_hint():
     storage.set_backend(backend)
 
     class _FailingPdfFetcher:
+        async def fetch_document_text(self, meta: JudgmentMeta) -> str:
+            # A clean full document lets the ban guard pass; the window fetch
+            # below still fails, exercising the graceful-degradation path.
+            return "Kesavananda Bharati v. State of Kerala. Basic structure doctrine."
+
         async def fetch_and_read(self, meta: JudgmentMeta, **kwargs: Any) -> JudgmentContent:
             raise PdfFetchError("S3 returned HTTP 404", reason="http_error")
 
@@ -493,6 +501,9 @@ async def test_verify_citations_norm_quote_lance_and_pdf_fallback(monkeypatch: A
         lance = _FakeLance()
 
     class _FakePdfFetcher:
+        async def fetch_document_text(self, meta: JudgmentMeta) -> str:
+            return "Verified quote text from the full judgment PDF."
+
         async def fetch_and_read(self, meta: JudgmentMeta, **kwargs: Any) -> JudgmentContent:
             return JudgmentContent(
                 case_id=meta.case_id,

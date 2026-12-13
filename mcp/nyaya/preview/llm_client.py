@@ -22,6 +22,83 @@ log = logging.getLogger("nyaya.preview.llm")
 REASONING_LEAK_MIN_CHARS = 200
 MIN_RETRY_REMAINING_BUDGET_S = 8.0
 
+# Hard byte caps for untrusted upstream bodies. The configured LLM endpoint is
+# operator-supplied but its response is treated as untrusted input.
+MAX_UPSTREAM_BODY_BYTES = 8 * 1024 * 1024  # total JSON/SSE body
+MAX_SSE_LINE_BYTES = 64 * 1024  # one SSE `data:` line
+MAX_ERROR_BODY_BYTES = 64 * 1024  # 4xx/5xx detail body
+MAX_CONTENT_BYTES = 4 * 1024 * 1024  # accumulated answer text
+MAX_REASONING_BYTES = 4 * 1024 * 1024  # accumulated reasoning text
+MAX_TOOL_ARGUMENT_BYTES = 1 * 1024 * 1024  # accumulated tool-call arguments
+
+
+async def _read_bounded(resp: httpx.Response, *, max_bytes: int) -> bytes:
+    """Read a response body, aborting once ``max_bytes`` is exceeded."""
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise UpstreamStatusError(
+                502, f"Upstream response exceeded the {max_bytes}-byte safety cap."
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+async def _read_prefix(resp: httpx.Response, *, max_bytes: int) -> bytes:
+    """Read at most ``max_bytes`` of a response body and stop (no full buffering)."""
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        if not chunk:
+            continue
+        remaining = max_bytes - len(buf)
+        if remaining <= 0:
+            break
+        buf.extend(chunk[:remaining])
+        if len(buf) >= max_bytes:
+            break
+    return bytes(buf)
+
+
+async def _iter_bounded_lines(resp: httpx.Response) -> Any:
+    """Yield decoded lines with a per-line and aggregate byte ceiling."""
+    buf = bytearray()
+    total = 0
+    async for chunk in resp.aiter_bytes():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > MAX_UPSTREAM_BODY_BYTES:
+            raise UpstreamStatusError(
+                502,
+                f"Upstream stream exceeded the {MAX_UPSTREAM_BODY_BYTES}-byte safety cap.",
+            )
+        buf.extend(chunk)
+        while True:
+            idx = buf.find(b"\n")
+            if idx < 0:
+                if len(buf) > MAX_SSE_LINE_BYTES:
+                    raise UpstreamStatusError(
+                        502,
+                        f"Upstream SSE line exceeded the {MAX_SSE_LINE_BYTES}-byte cap.",
+                    )
+                break
+            line = bytes(buf[:idx])
+            del buf[: idx + 1]
+            if len(line) > MAX_SSE_LINE_BYTES:
+                raise UpstreamStatusError(
+                    502,
+                    f"Upstream SSE line exceeded the {MAX_SSE_LINE_BYTES}-byte cap.",
+                )
+            yield line.decode("utf-8", errors="replace").rstrip("\r")
+    if buf:
+        if len(buf) > MAX_SSE_LINE_BYTES:
+            raise UpstreamStatusError(
+                502, f"Upstream SSE line exceeded the {MAX_SSE_LINE_BYTES}-byte cap."
+            )
+        yield buf.decode("utf-8", errors="replace").rstrip("\r")
+
 _CONTEXT_LENGTH_PHRASES = (
     "context length",
     "maximum context",
@@ -121,6 +198,7 @@ class ToolCallAccumulator:
         self._id_to_index: dict[str, int] = {}
         self._last_missing_idx: int | None = None
         self._next_synthetic_idx: int = 0
+        self._arg_bytes = 0
 
     def _alloc_index_for_missing(self, tc_id: str | None) -> int:
         if tc_id:
@@ -177,6 +255,13 @@ class ToolCallAccumulator:
                         buf.name += name
                 args_part = fn.get("arguments")
                 if isinstance(args_part, str) and args_part:
+                    self._arg_bytes += len(args_part.encode("utf-8", errors="replace"))
+                    if self._arg_bytes > MAX_TOOL_ARGUMENT_BYTES:
+                        raise UpstreamStatusError(
+                            502,
+                            "Upstream tool-call arguments exceeded the "
+                            f"{MAX_TOOL_ARGUMENT_BYTES}-byte safety cap.",
+                        )
                     buf.arguments.append(args_part)
 
     def finalize(self) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
@@ -304,7 +389,16 @@ class OpenAICompatClient:
     ) -> None:
         self.settings = settings
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=None)
+        timeout_s = max(1.0, float(settings.timeout_s))
+        # Explicit per-phase timeouts: never inherit httpx's "wait forever".
+        self._client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(
+                connect=min(10.0, timeout_s),
+                read=timeout_s,
+                write=min(30.0, timeout_s),
+                pool=5.0,
+            )
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -489,6 +583,8 @@ class OpenAICompatClient:
     ) -> StreamTurnResult:
         content_parts: list[str] = []
         suppressed_chunks: list[str] = []
+        content_bytes = 0
+        reasoning_bytes = 0
         reasoning_buf = ""
         usage_map: dict[str, int] | None = None
         finish_reason: str | None = None
@@ -497,7 +593,9 @@ class OpenAICompatClient:
 
         async with self._client.stream("POST", url, headers=headers, json=payload) as resp:
             if resp.status_code >= 400:
-                raw_err = (await resp.aread()).decode("utf-8", errors="replace")[:600]
+                raw_err = (
+                    await _read_prefix(resp, max_bytes=MAX_ERROR_BODY_BYTES)
+                ).decode("utf-8", errors="replace")[:600]
                 retry_after = (
                     _parse_retry_after(resp.headers.get("retry-after"))
                     if resp.status_code == 429
@@ -515,7 +613,9 @@ class OpenAICompatClient:
             ) or (not payload.get("stream", True) and "text/event-stream" not in content_type)
 
             if is_json_response:
-                raw_body = (await resp.aread()).decode("utf-8", errors="replace")
+                raw_body = (
+                    await _read_bounded(resp, max_bytes=MAX_UPSTREAM_BODY_BYTES)
+                ).decode("utf-8", errors="replace")
                 try:
                     data = json.loads(raw_body)
                 except json.JSONDecodeError as exc:
@@ -545,6 +645,12 @@ class OpenAICompatClient:
                             reasoning = (
                                 msg.get("reasoning") if isinstance(msg.get("reasoning"), str) else ""
                             )
+                        if reasoning and len(
+                            reasoning.encode("utf-8", errors="replace")
+                        ) > MAX_REASONING_BYTES:
+                            raise UpstreamStatusError(
+                                502, "Upstream reasoning content exceeded the safety cap."
+                            )
                         if reasoning:
                             reasoning_buf = reasoning
                             state["yielded_reasoning"] = True
@@ -552,6 +658,12 @@ class OpenAICompatClient:
 
                         text = msg.get("content")
                         if isinstance(text, str) and text:
+                            if len(
+                                text.encode("utf-8", errors="replace")
+                            ) > MAX_CONTENT_BYTES:
+                                raise UpstreamStatusError(
+                                    502, "Upstream content exceeded the safety cap."
+                                )
                             if _is_reasoning_leak(text, reasoning_buf) and not _looks_like_answer(
                                 text, reasoning_buf
                             ):
@@ -587,7 +699,7 @@ class OpenAICompatClient:
                             state["yielded_tool_calls"] = True
                             acc.feed(indexed_tcs)
             else:
-                async for line in resp.aiter_lines():
+                async for line in _iter_bounded_lines(resp):
                     stripped = line.strip()
                     if not stripped or not stripped.startswith("data:"):
                         continue
@@ -641,12 +753,25 @@ class OpenAICompatClient:
                                 "suppressed duplicate reasoning flush (%d chars)", len(reasoning)
                             )
                         else:
+                            reasoning_bytes += len(
+                                reasoning.encode("utf-8", errors="replace")
+                            )
+                            if reasoning_bytes > MAX_REASONING_BYTES:
+                                raise UpstreamStatusError(
+                                    502,
+                                    "Upstream reasoning content exceeded the safety cap.",
+                                )
                             reasoning_buf += reasoning
                             state["yielded_reasoning"] = True
                             on_event(StreamChunkEvent(kind="reasoning", text=reasoning))
 
                     text = delta.get("content")
                     if isinstance(text, str) and text:
+                        content_bytes += len(text.encode("utf-8", errors="replace"))
+                        if content_bytes > MAX_CONTENT_BYTES:
+                            raise UpstreamStatusError(
+                                502, "Upstream content exceeded the safety cap."
+                            )
                         if _is_reasoning_leak(text, reasoning_buf):
                             log.warning(
                                 "suppressed reasoning-leak content chunk (%d chars); routed to reasoning",

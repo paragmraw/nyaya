@@ -5,7 +5,18 @@ from __future__ import annotations
 from datetime import date as Date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from .limits import (
+    MAX_CITATION_LENGTH,
+    MAX_COURT_FILTERS,
+    MAX_COURT_ITEM_LENGTH,
+    MAX_FILTER_LENGTH,
+    MAX_LIMIT,
+    MAX_OFFSET,
+    MAX_QUERY_LENGTH,
+    MAX_VERIFY_QUOTE_LENGTH,
+)
 
 # ---------------------------------------------------------------------------
 # Canonical Cross-Module Enums (Single Source of Truth)
@@ -468,40 +479,40 @@ class CourtInfo(BaseModel):
 
 
 class StatuteSearchQuery(BaseModel):
-    query: str
-    act: str | None = None
-    jurisdiction: str | None = None
+    query: str = Field(max_length=MAX_QUERY_LENGTH)
+    act: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
+    jurisdiction: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
     kind: ProvisionKind | None = None
-    category: str | None = None
+    category: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
     status: Literal["in_force", "repealed", "all"] = "all"
     query_mode: Literal["bm25", "exact_phrase"] = "bm25"
     promote_definitions: bool = False
     commercial_safe_only: bool | None = None
-    limit: int = 10
-    offset: int = 0
-    cursor: str | None = None
+    limit: int = Field(default=10, ge=1, le=MAX_LIMIT)
+    offset: int = Field(default=0, ge=0, le=MAX_OFFSET)
+    cursor: str | None = Field(default=None, max_length=256)
 
 
 class JudgmentSearchQuery(BaseModel):
-    query: str | None = None
+    query: str | None = Field(default=None, max_length=MAX_QUERY_LENGTH)
     query_mode: Literal["auto", "bm25", "metadata"] = "auto"
     court_tier: CourtTier | None = None
     court: str | list[str] | None = None
-    bench: str | None = None
-    binding_for_court: str | None = None
-    min_bench_strength: int | None = None
-    judge: str | None = None
-    author_judge: str | None = None
-    party: str | None = None
-    act: str | None = None
-    section: str | None = None
+    bench: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
+    binding_for_court: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
+    min_bench_strength: int | None = Field(default=None, ge=0, le=100)
+    judge: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
+    author_judge: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
+    party: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
+    act: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
+    section: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
     include_equivalent_provisions: bool = True
-    disposal_nature: str | None = None
-    case_type: str | None = None
+    disposal_nature: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
+    case_type: str | None = Field(default=None, max_length=MAX_FILTER_LENGTH)
     date_from: Date | None = None
     date_to: Date | None = None
-    year_from: int | None = None
-    year_to: int | None = None
+    year_from: int | None = Field(default=None, ge=1900, le=2100)
+    year_to: int | None = Field(default=None, ge=1900, le=2100)
     reportable_only: bool = False
     sort_by: Literal[
         "authority_relevance",
@@ -512,9 +523,24 @@ class JudgmentSearchQuery(BaseModel):
         "most_cited",
     ] = "authority_relevance"
     commercial_safe_only: bool | None = None
-    limit: int = 10
-    offset: int = 0
-    cursor: str | None = None
+    limit: int = Field(default=10, ge=1, le=MAX_LIMIT)
+    offset: int = Field(default=0, ge=0, le=MAX_OFFSET)
+    cursor: str | None = Field(default=None, max_length=256)
+
+    @field_validator("court")
+    @classmethod
+    def _validate_court_filter(cls, value: str | list[str] | None) -> str | list[str] | None:
+        if value is None:
+            return None
+        items = [value] if isinstance(value, str) else list(value)
+        if len(items) > MAX_COURT_FILTERS:
+            raise ValueError(f"court accepts at most {MAX_COURT_FILTERS} values")
+        for item in items:
+            if len(str(item)) > MAX_COURT_ITEM_LENGTH:
+                raise ValueError(
+                    f"court values must be at most {MAX_COURT_ITEM_LENGTH} characters"
+                )
+        return value
 
 
 class StatuteHit(BaseModel):
@@ -713,8 +739,8 @@ class JudgmentAnalyticsResponse(BaseModel):
 
 
 class QuoteCheckInput(BaseModel):
-    citation: str
-    quote: str
+    citation: str = Field(min_length=1, max_length=MAX_CITATION_LENGTH)
+    quote: str = Field(min_length=1, max_length=MAX_VERIFY_QUOTE_LENGTH)
 
 
 class AuditFinding(BaseModel):

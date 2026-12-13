@@ -713,16 +713,22 @@ async def test_cancellation_during_extraction_releases_admission_and_cleans_part
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        # Gate capacity must already be released even though unlink hit PermissionError
-        assert fetcher._admission._states == {}
+        # The worker still owns the admission slot: it must not be released
+        # until the background extraction thread actually exits (F72).
+        assert fetcher._admission._states != {}
 
-        # Now let background thread finish doc.close() + _cleanup_on_exit cleanup
+        # Now let background thread finish doc.close() + _cleanup_on_exit cleanup;
+        # the worker completion callback then releases the slot.
         allow_extract_finish.set()
-        for _ in range(100):
-            if not list((cache_dir / "pdf_tmp").glob("*.part")):
+        for _ in range(200):
+            if (
+                not list((cache_dir / "pdf_tmp").glob("*.part"))
+                and fetcher._admission._states == {}
+            ):
                 break
             await asyncio.sleep(0.01)
         assert list((cache_dir / "pdf_tmp").glob("*.part")) == []
+        assert fetcher._admission._states == {}
     finally:
         allow_extract_finish.set()
         await fetcher.aclose()

@@ -20,7 +20,7 @@ from urllib.robotparser import RobotFileParser
 
 import httpx
 
-from ...sanitize import escape_corpus_delimiters, strip_control_chars
+from ...sanitize import escape_corpus_delimiters, normalize_metadata_text, strip_control_chars
 from ..extract.pdf import extract_pdf_bytes
 from .http import SafeHttpFetcher, SecurityError
 
@@ -433,20 +433,20 @@ def parse_cad_transcript(
             records.append(
                 {
                     "debate_id": debate_id,
-                    "volume": vol,
+                    "volume": normalize_metadata_text(vol, max_chars=32),
                     "sitting_date": sitting_date,
                     "year": year,
-                    "speaker": speaker,
-                    "article_ref": article_ref,
+                    "speaker": normalize_metadata_text(speaker, max_chars=256),
+                    "article_ref": normalize_metadata_text(article_ref, max_chars=256),
                     "articles_discussed": final_articles,
                     "draft_articles": draft_articles,
-                    "title": title,
+                    "title": normalize_metadata_text(title, max_chars=512),
                     "text": enriched_text,
                     "source_id": CAD_SOURCE_ID,
                     "license_spdx": CAD_LICENSE_SPDX,
                     "commercial_safe": True,
                     "terms_status": "cleared",
-                    "source_url": source_url,
+                    "source_url": normalize_metadata_text(source_url, max_chars=2048),
                 }
             )
 
@@ -757,19 +757,24 @@ class CadOfficialFetcher:
             out.append(
                 {
                     "debate_id": str(item.get("debate_id") or f"cad:vol-{vol.lower()}:{sdate}:{idx:04d}"),
-                    "volume": vol,
+                    "volume": normalize_metadata_text(vol, max_chars=32),
                     "sitting_date": sdate,
                     "year": int(item.get("year") or (sdate[:4] if sdate[:4].isdigit() else 1948)),
-                    "speaker": speaker,
-                    "article_ref": art_ref,
+                    "speaker": normalize_metadata_text(speaker, max_chars=256),
+                    "article_ref": normalize_metadata_text(art_ref, max_chars=256),
                     "articles_discussed": list(item.get("articles_discussed") or final_arts),
-                    "title": str(item.get("title") or f"CAD Vol. {vol} ({sdate}) — {speaker}"),
+                    "title": normalize_metadata_text(
+                        item.get("title") or f"CAD Vol. {vol} ({sdate}) — {speaker}",
+                        max_chars=512,
+                    ),
                     "text": text,
                     "source_id": CAD_SOURCE_ID,
                     "license_spdx": CAD_LICENSE_SPDX,
                     "commercial_safe": True,
                     "terms_status": "cleared",
-                    "source_url": str(item.get("source_url") or details_url),
+                    "source_url": normalize_metadata_text(
+                        item.get("source_url") or details_url, max_chars=2048
+                    ),
                 }
             )
         return out

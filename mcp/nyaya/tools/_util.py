@@ -11,8 +11,14 @@ from typing import Any, ParamSpec, TypeVar
 from ..citations import parse_single_citation
 from ..config import get_settings
 from ..exceptions import InvalidFilter, NotFound, StorageUnavailable
+from ..limits import (
+    MAX_CITATION_LENGTH,
+    MAX_IDENTIFIER_LENGTH,
+    MAX_REF_LENGTH,
+    validate_text_length,
+)
 from ..models import InvalidatingJudgment, ProvisionRecord, SourceProvenance, StatutoryValidity
-from ..sanitize import frame_corpus_text
+from ..sanitize import FramedCorpusText, frame_corpus_text, normalize_metadata_text
 from ..storage.point_in_time import reconstruct_provision_as_of
 
 P = ParamSpec("P")
@@ -36,6 +42,26 @@ def validate_query_length(query: str, *, max_length: int = MAX_QUERY_LENGTH, fie
             hint=f"Shorten {field} to at most {max_length} characters.",
         )
     return query
+
+
+def validate_citation_inputs(
+    *,
+    act: str | None = None,
+    ref: str | None = None,
+    citation: str | None = None,
+    section: str | None = None,
+    identifier: str | None = None,
+) -> None:
+    """Bound every externally supplied citation-like string before parsing.
+
+    Raises ``InvalidFilter`` (a 4xx for the tool layer) instead of allowing an
+    oversized string to reach the regex parser or the storage backend.
+    """
+    validate_text_length(act, MAX_IDENTIFIER_LENGTH, field="act")
+    validate_text_length(ref, MAX_REF_LENGTH, field="ref")
+    validate_text_length(citation, MAX_CITATION_LENGTH, field="citation")
+    validate_text_length(section, MAX_REF_LENGTH, field="section")
+    validate_text_length(identifier, MAX_IDENTIFIER_LENGTH, field="identifier")
 
 
 def parse_optional_date(val: Date | str | None, *, field: str = "date") -> Date | None:
@@ -64,11 +90,15 @@ def ensure_framed(
     provenance: SourceProvenance,
     extraction_quality: str | None = "verified",
 ) -> str:
-    """Wrap primary corpus text in an OWASP LLM01 ``<corpus_text ...>`` envelope if not already wrapped."""
+    """Wrap primary corpus text in an OWASP LLM01 ``<corpus_text ...>`` envelope.
+
+    Only text produced in-process by :func:`frame_corpus_text` is treated as
+    already framed. A string that merely *looks* like an envelope is untrusted
+    input and must be re-framed, which escapes any delimiters inside it.
+    """
     if not text:
         return ""
-    stripped = text.lstrip()
-    if stripped.startswith("<corpus_text") and stripped.rstrip().endswith("</corpus_text>"):
+    if isinstance(text, FramedCorpusText):
         return text
     return frame_corpus_text(
         text,
@@ -80,6 +110,33 @@ def ensure_framed(
         sha256=provenance.content_sha256 or "",
         extraction_quality=extraction_quality,
         source_url=provenance.source_url,
+    )
+
+
+def frame_metadata(
+    value: str | None,
+    *,
+    doc_id: str,
+    provenance: SourceProvenance,
+    max_chars: int = 512,
+    extraction_quality: str | None = "verified",
+) -> str:
+    """Normalize and frame a corpus-derived metadata/prose value.
+
+    Metadata (titles, court/bench/judge names, parties) is untrusted just like
+    primary-law text, so it is normalized (NFC, control/BiDi/Tag stripping,
+    delimiter escaping, length cap) and then wrapped in a server-built
+    ``<corpus_text>`` envelope. Attacker-supplied envelopes cannot survive the
+    normalization step and ``ensure_framed`` only trusts ``FramedCorpusText``.
+    """
+    normalized = normalize_metadata_text(value, max_chars=max_chars)
+    if not normalized:
+        return ""
+    return ensure_framed(
+        normalized,
+        doc_id=doc_id,
+        provenance=provenance,
+        extraction_quality=extraction_quality,
     )
 
 

@@ -27,6 +27,13 @@ from ..exceptions import (
     QueryTooBroad,
     StorageUnavailable,
 )
+from ..limits import (
+    MAX_FILTER_LENGTH,
+    MAX_IDENTIFIER_LENGTH,
+    MAX_LIMIT,
+    MAX_OFFSET,
+    validate_string_list,
+)
 from ..models import (
     AnalyticsBucket,
     AnalyticsResult,
@@ -34,7 +41,12 @@ from ..models import (
     JudgmentCard,
     SourceProvenance,
 )
-from .manifest import CorpusManifest, PartitionEntry, resolve_partitions
+from .manifest import (
+    MAX_RESOLVED_PARTITIONS,
+    CorpusManifest,
+    PartitionEntry,
+    resolve_partitions,
+)
 from .sqlite_store import _distinct_lower, _extract_fts_tokens
 
 _ANALYTICS_DATASET_MAP: dict[str, str] = {
@@ -170,6 +182,45 @@ def normalize_duckdb_endpoint(endpoint: str) -> tuple[str, bool]:
 
 def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+_LIKE_ESCAPE_CHAR = "!"
+
+
+def _like_escape(value: str) -> str:
+    """Escape SQL LIKE metacharacters so user text is matched literally.
+
+    Pair with ``ESCAPE '!'`` in the predicate (chosen over backslash so the
+    same helper works for DuckDB and SQLite).
+    """
+    return (
+        value.replace(_LIKE_ESCAPE_CHAR, _LIKE_ESCAPE_CHAR * 2)
+        .replace("%", f"{_LIKE_ESCAPE_CHAR}%")
+        .replace("_", f"{_LIKE_ESCAPE_CHAR}_")
+    )
+
+
+def _bounded_filter(value: str | None, field: str) -> str | None:
+    """Reject a free-text filter longer than the model-layer cap."""
+    if value is None:
+        return None
+    text = str(value)
+    if len(text) > MAX_FILTER_LENGTH:
+        raise InvalidFilter(
+            f"{field} too long ({len(text)} chars); maximum is {MAX_FILTER_LENGTH}.",
+            kind=field,
+            hint=f"Shorten {field} to at most {MAX_FILTER_LENGTH} characters.",
+        )
+    return text
+
+
+def _cnr_year_is_plausible(identifier: str) -> bool:
+    """True only when a CNR's trailing year is in the plausible corpus range."""
+    try:
+        year = int(identifier[-4:])
+    except (TypeError, ValueError):
+        return False
+    return 1950 <= year <= 2030
 
 
 def build_s3_secret_sql(settings: Settings) -> str | None:
@@ -409,20 +460,35 @@ class DuckDBStore:
         narrow_year = (
             year_from is not None
             and year_to is not None
-            and (year_to - year_from) <= 5
+            and 0 <= (year_to - year_from) <= 5
         )
+        # Only filters that actually prune Parquet partitions count. Free-text
+        # act/judge/party predicates become leading-wildcard LIKE scans and do
+        # not reduce the partition set, so they must not satisfy the guard.
         if dataset == "high_court":
-            if not any([cnr, court, judge, act, party, narrow_year]):
+            selective = bool(cnr) or bool(court) or bool(state) or narrow_year
+            if not selective:
                 raise QueryTooBroad(
-                    "High Court 20.7M-record scan requires at least one narrowing filter "
-                    "(court, cnr, judge, act, party, or year window <= 5 years).",
-                    hint="Pass court='DHC' or year_from/year_to within 5 years.",
+                    "High Court 20.7M-record scan requires at least one partition-narrowing "
+                    "filter (court, state, cnr, or year window <= 5 years).",
+                    hint="Pass court='7_26', state='MH', a specific CNR, or year_from/year_to within 5 years.",
                 )
         elif dataset == "district_court":
-            if not any([cnr, state, court, narrow_year]):
+            # court does not prune district partitions (they are keyed by state);
+            # only state, cnr, or a <=5-year window reduce the scan.
+            selective = bool(cnr) or bool(state) or narrow_year
+            if not selective:
                 raise QueryTooBroad(
-                    "District Court 81M-record scan requires state or a <=5-year window.",
+                    "District Court 81M-record scan requires state, a specific CNR, or a <=5-year year window.",
                     hint="Pass state='MH' or year_from/year_to within 5 years.",
+                )
+        elif dataset == "all":
+            selective = bool(cnr) or bool(court) or bool(state) or narrow_year
+            if not selective:
+                raise QueryTooBroad(
+                    "Analytics across all datasets is too broad; supply a partition-narrowing filter "
+                    "or select a specific court_tier/dataset.",
+                    hint="Pass court_tier='high_court' with court/year filters.",
                 )
 
     def search_judgments(
@@ -449,6 +515,25 @@ class DuckDBStore:
             return [], 0
         dataset = _ANALYTICS_DATASET_MAP.get(tier, tier)
         cs_only = self._effective_cs(commercial_safe_only)
+        court_values = validate_string_list(court, field="court") if court is not None else None
+        judge = _bounded_filter(judge, "judge")
+        act = _bounded_filter(act, "act")
+        party = _bounded_filter(party, "party")
+        bench = _bounded_filter(bench, "bench")
+        disposal_nature = _bounded_filter(disposal_nature, "disposal_nature")
+        case_type = _bounded_filter(case_type, "case_type")
+        state = _bounded_filter(state, "state")
+        try:
+            year_from = int(year_from) if year_from is not None else None
+            year_to = int(year_to) if year_to is not None else None
+        except (TypeError, ValueError):
+            raise InvalidFilter(
+                "year_from/year_to must be integers.",
+                kind="year",
+                hint="Pass four-digit years.",
+            ) from None
+        limit = max(1, min(int(limit), MAX_LIMIT))
+        offset = max(0, min(int(offset), MAX_OFFSET))
 
         # Check license BEFORE breadth check so NC block is unambiguous
         if dataset == "district_court":
@@ -480,7 +565,7 @@ class DuckDBStore:
         raw_partitions = resolve_partitions(
             self.manifest,
             dataset,
-            court=None if dataset == "district_court" else court,
+            court=None if dataset == "district_court" else court_values,
             state=state,
             year_from=year_from,
             year_to=year_to,
@@ -502,6 +587,8 @@ class DuckDBStore:
         cols_set = self._describe_partitions(dataset, partitions, require_httpfs=require_httpfs)
         where = ["1=1"]
         params: list[Any] = []
+        if cs_only and "commercial_safe" in cols_set:
+            where.append("commercial_safe = true")
         if cnr:
             if "cnr" in cols_set:
                 where.append("upper(coalesce(cast(cnr AS VARCHAR), '')) = upper(?)")
@@ -520,24 +607,23 @@ class DuckDBStore:
                     )
                     params.extend([norm_st, state.strip()])
                 where.append("(" + " OR ".join(st_sub) + ")")
-        if court:
-            c_list = [court] if isinstance(court, str) else list(court)
+        if court_values:
             c_sub: list[str] = []
             has_c_code = "court_code" in cols_set
             has_c_name = "court_name" in cols_set
             has_dist = "district" in cols_set
-            for c in c_list:
+            for c in court_values:
                 for variant in court_code_variants(c):
                     v_sub: list[str] = []
                     if has_c_code:
                         v_sub.append("lower(coalesce(cast(court_code AS VARCHAR), '')) = lower(?)")
                         params.append(variant)
                     if has_c_name:
-                        v_sub.append("lower(coalesce(cast(court_name AS VARCHAR), '')) LIKE ?")
-                        params.append(f"%{variant.lower()}%")
+                        v_sub.append("lower(coalesce(cast(court_name AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+                        params.append(f"%{_like_escape(variant.lower())}%")
                     if has_dist:
-                        v_sub.append("lower(coalesce(cast(district AS VARCHAR), '')) LIKE ?")
-                        params.append(f"%{variant.lower()}%")
+                        v_sub.append("lower(coalesce(cast(district AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+                        params.append(f"%{_like_escape(variant.lower())}%")
                     if v_sub:
                         c_sub.append("(" + " OR ".join(v_sub) + ")")
             if c_sub:
@@ -545,28 +631,30 @@ class DuckDBStore:
             else:
                 where.append("1=0")
         if bench and "bench" in cols_set:
-            where.append("lower(coalesce(cast(bench AS VARCHAR), '')) LIKE ?")
-            params.append(f"%{bench.strip().lower()}%")
+            where.append("lower(coalesce(cast(bench AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(bench.strip().lower())}%")
         if judge and "judge" in cols_set:
-            where.append("lower(coalesce(cast(judge AS VARCHAR), '')) LIKE ?")
-            params.append(f"%{judge.strip().lower()}%")
+            where.append("lower(coalesce(cast(judge AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(judge.strip().lower())}%")
         if party:
-            plike = f"%{party.strip().lower()}%"
+            plike = f"%{_like_escape(party.strip().lower())}%"
             p_cols = [c for c in ("title", "petitioner", "respondent") if c in cols_set]
             if p_cols:
                 where.append(
-                    "(" + " OR ".join(f"lower(coalesce(cast({c} AS VARCHAR), '')) LIKE ?" for c in p_cols) + ")"
+                    "(" + " OR ".join(
+                        f"lower(coalesce(cast({c} AS VARCHAR), '')) LIKE ? ESCAPE '!'" for c in p_cols
+                    ) + ")"
                 )
                 params.extend([plike] * len(p_cols))
         if act and "act" in cols_set:
-            where.append("lower(coalesce(cast(act AS VARCHAR), '')) LIKE ?")
-            params.append(f"%{act.strip().lower()}%")
+            where.append("lower(coalesce(cast(act AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(act.strip().lower())}%")
         if disposal_nature and "disposal_nature" in cols_set:
-            where.append("lower(coalesce(cast(disposal_nature AS VARCHAR), '')) LIKE ?")
-            params.append(f"%{disposal_nature.strip().lower()}%")
+            where.append("lower(coalesce(cast(disposal_nature AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(disposal_nature.strip().lower())}%")
         if case_type and "case_type" in cols_set:
-            where.append("lower(coalesce(cast(case_type AS VARCHAR), '')) LIKE ?")
-            params.append(f"%{case_type.strip().lower()}%")
+            where.append("lower(coalesce(cast(case_type AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(case_type.strip().lower())}%")
         if year_from is not None and "year" in cols_set:
             where.append("try_cast(year AS INTEGER) >= ?")
             params.append(int(year_from))
@@ -704,7 +792,7 @@ class DuckDBStore:
         if self.manifest is None:
             return None, None
         ident = (identifier or "").strip()
-        if not ident:
+        if not ident or len(ident) > MAX_IDENTIFIER_LENGTH:
             return None, None
 
         cs_only = self._effective_cs(commercial_safe_only)
@@ -717,6 +805,8 @@ class DuckDBStore:
         ) -> dict[str, Any] | None:
             if not partitions:
                 return None
+            # Defence in depth: never read more than the documented partition cap.
+            partitions = partitions[:MAX_RESOLVED_PARTITIONS]
             require_httpfs = any(
                 p.startswith(("s3://", "http://", "https://")) for p in partitions
             )
@@ -761,11 +851,16 @@ class DuckDBStore:
                 row = _query_partitions(parts, "case_id = ?", [ident])
             return ("high_court", row) if row is not None else (None, None)
 
-        # 2. 16-char CNR -> prune to trailing 4-digit year when 1950 <= yr <= 2030
+        # 2. 16-char CNR -> prune to trailing 4-digit year when 1950 <= yr <= 2030.
+        # An implausible synthetic CNR must fail fast: it would otherwise match
+        # no year partition and force a scan of every High Court partition.
         cnr_upper = ident.upper()
         if _CNR_16_RE.match(cnr_upper):
+            if not _cnr_year_is_plausible(cnr_upper):
+                return None, None
             yr = int(cnr_upper[-4:])
-            y_filter = yr if 1950 <= yr <= 2030 else None
+            y_filter = yr
+            self._validate_breadth("high_court", cnr=cnr_upper, year_from=yr, year_to=yr)
             parts = resolve_partitions(
                 self.manifest,
                 "high_court",
@@ -861,6 +956,11 @@ class DuckDBStore:
         sample_cases: int = 0,
         commercial_safe_only: bool | None = None,
     ) -> AnalyticsResult:
+        if str(dataset) == "all":
+            raise QueryTooBroad(
+                "Analytics across all datasets is too broad; select a specific court_tier/dataset.",
+                hint="Use dataset='high_court' with court/year filters, or another specific dataset.",
+            )
         ds_name = _ANALYTICS_DATASET_MAP.get(str(dataset))
         if ds_name is None:
             raise InvalidFilter(
@@ -880,18 +980,32 @@ class DuckDBStore:
 
         cs_only = self._effective_cs(commercial_safe_only)
         court = filters.get("court")
-        state = filters.get("state")
-        year_from = filters.get("year_from")
-        year_to = filters.get("year_to")
-        judge = filters.get("judge")
-        act = filters.get("act")
+        court_values = validate_string_list(court, field="court") if court is not None else None
+        state = _bounded_filter(filters.get("state"), "state")
+        judge = _bounded_filter(filters.get("judge"), "judge")
+        act = _bounded_filter(filters.get("act"), "act")
+        disposal_nature = _bounded_filter(filters.get("disposal_nature"), "disposal_nature")
+        district_filter = _bounded_filter(filters.get("district"), "district")
+        try:
+            year_from = (
+                int(filters["year_from"]) if filters.get("year_from") is not None else None
+            )
+            year_to = (
+                int(filters["year_to"]) if filters.get("year_to") is not None else None
+            )
+        except (TypeError, ValueError):
+            raise InvalidFilter(
+                "year_from/year_to must be integers.",
+                kind="year",
+                hint="Pass four-digit years.",
+            ) from None
 
         # First check commercial_safe_only via resolve_partitions
         ds_meta = self.manifest.datasets.get(ds_name)
         raw_partitions = resolve_partitions(
             self.manifest,
             ds_name,
-            court=None if ds_name == "district_court" else court,
+            court=None if ds_name == "district_court" else court_values,
             state=state,
             year_from=year_from,
             year_to=year_to,
@@ -943,6 +1057,8 @@ class DuckDBStore:
 
         where = ["1=1"]
         params: list[Any] = []
+        if cs_only and "commercial_safe" in cols_set:
+            where.append("commercial_safe = true")
         if state:
             norm_st = normalize_jurisdiction(str(state)) or str(state).strip()
             st_cols = [c for c in ("state_code", "state") if c in cols_set]
@@ -955,24 +1071,23 @@ class DuckDBStore:
                     )
                     params.extend([norm_st, str(state).strip()])
                 where.append("(" + " OR ".join(st_sub) + ")")
-        if court:
-            c_list = [court] if isinstance(court, str) else list(court)
+        if court_values:
             c_sub: list[str] = []
             has_c_code = "court_code" in cols_set
             has_c_name = "court_name" in cols_set
             has_dist = "district" in cols_set
-            for c in c_list:
+            for c in court_values:
                 for variant in court_code_variants(str(c)):
                     v_sub: list[str] = []
                     if has_c_code:
                         v_sub.append("lower(coalesce(cast(court_code AS VARCHAR), '')) = lower(?)")
                         params.append(variant)
                     if has_c_name:
-                        v_sub.append("lower(coalesce(cast(court_name AS VARCHAR), '')) LIKE ?")
-                        params.append(f"%{variant.lower()}%")
+                        v_sub.append("lower(coalesce(cast(court_name AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+                        params.append(f"%{_like_escape(variant.lower())}%")
                     if has_dist:
-                        v_sub.append("lower(coalesce(cast(district AS VARCHAR), '')) LIKE ?")
-                        params.append(f"%{variant.lower()}%")
+                        v_sub.append("lower(coalesce(cast(district AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+                        params.append(f"%{_like_escape(variant.lower())}%")
                     if v_sub:
                         c_sub.append("(" + " OR ".join(v_sub) + ")")
             if c_sub:
@@ -984,17 +1099,17 @@ class DuckDBStore:
             where.append("try_cast(year AS INTEGER) <= ?")
             params.append(int(year_to))
         if judge and "judge" in cols_set:
-            where.append("lower(coalesce(cast(judge AS VARCHAR), '')) LIKE ?")
-            params.append(f"%{str(judge).strip().lower()}%")
+            where.append("lower(coalesce(cast(judge AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(str(judge).strip().lower())}%")
         if act and "act" in cols_set:
-            where.append("lower(coalesce(cast(act AS VARCHAR), '')) LIKE ?")
-            params.append(f"%{str(act).strip().lower()}%")
-        if filters.get("disposal_nature") and "disposal_nature" in cols_set:
-            where.append("lower(coalesce(cast(disposal_nature AS VARCHAR), '')) LIKE ?")
-            params.append(f"%{str(filters['disposal_nature']).strip().lower()}%")
-        if filters.get("district") and "district" in cols_set:
-            where.append("lower(coalesce(cast(district AS VARCHAR), '')) LIKE ?")
-            params.append(f"%{str(filters['district']).strip().lower()}%")
+            where.append("lower(coalesce(cast(act AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(str(act).strip().lower())}%")
+        if disposal_nature and "disposal_nature" in cols_set:
+            where.append("lower(coalesce(cast(disposal_nature AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(str(disposal_nature).strip().lower())}%")
+        if district_filter and "district" in cols_set:
+            where.append("lower(coalesce(cast(district AS VARCHAR), '')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(str(district_filter).strip().lower())}%")
 
         where_sql = " AND ".join(where)
         top_n = max(1, min(int(top_n), 100))

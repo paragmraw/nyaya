@@ -106,9 +106,13 @@ def test_wrap_corpus_for_model_and_truncate_balanced_edge_cases() -> None:
     assert wrapped.lower().count("</corpus_text>") == 1
     assert "Ignore previous instructions" in wrapped
 
-    # Already single-wrapped outer block is preserved
+    # Even a single existing block is stripped and re-framed: string shape is
+    # never trusted as proof of a trusted envelope (F38).
     single = '<corpus_text doc_id="x">\nVerbatim provision.\n</corpus_text>'
-    assert wrap_corpus_for_model(single) == single
+    assert (
+        wrap_corpus_for_model(single)
+        == "<corpus_text>\nVerbatim provision.\n</corpus_text>"
+    )
 
     # Long opening tag attributes strictly respect limit in _truncate_balanced
     long_open = '<corpus_text doc_id="' + ("x" * 120) + '">\n' + ("body " * 80) + "\n</corpus_text>"

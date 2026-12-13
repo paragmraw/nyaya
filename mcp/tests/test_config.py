@@ -55,7 +55,8 @@ def test_settings_zero_env_vars_succeeds(monkeypatch: pytest.MonkeyPatch) -> Non
     assert s.bucket_url_style == "vhost"
     assert s.commercial_safe_only is False
     assert s.offline_only is False
-    assert s.trusted_proxy_hops == 1
+    assert s.trusted_proxy_hops == 0
+    assert s.trust_proxy_headers is False
     assert isinstance(s.data_dir, Path)
     assert isinstance(s.cache_dir, Path)
     assert not hasattr(s, "database_url")

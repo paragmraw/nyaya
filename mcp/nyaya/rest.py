@@ -24,12 +24,23 @@ from .exceptions import (
     QueryTooBroad,
     StorageUnavailable,
 )
+from .limits import (
+    MAX_API_RESULT_CHARS,
+    MAX_CITATION_LENGTH,
+    MAX_FILTER_LENGTH,
+    MAX_LIMIT,
+    MAX_QUERY_LENGTH,
+    MAX_VERIFY_QUOTE_LENGTH,
+    validate_limit,
+    validate_offset,
+    validate_text_length,
+)
 from .models import AnalyticsTier, CourtTier, JudgmentSearchQuery
 from .preview.mcp_bridge import (
     build_jsonrpc_envelope,
     get_cached_bridge,
-    strip_corpus_tags_deep,
 )
+from .sanitize import strip_corpus_frames_deep
 from .storage import enrich_corpus_status, get_analytics, get_backend, get_retrieval
 from .storage.sqlite_store import SqliteStore
 from .tools._util import MAX_DRAFT_TEXT_LENGTH, effective_commercial_safe
@@ -38,6 +49,69 @@ from .tools.verify_citations import QuoteCheckInput, verify_citations
 log = logging.getLogger("nyaya.rest")
 
 T = TypeVar("T")
+
+# Hard wall-clock budgets for the two anonymous tool-runner endpoints.
+PREVIEW_CALL_TIMEOUT_S = 45.0
+AUDIT_BRIEF_TIMEOUT_S = 90.0
+
+
+def _truncated_value(value: Any, *, preview_chars: int = 4096) -> dict[str, Any]:
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        encoded = repr(value)
+    return {
+        "truncated": True,
+        "original_chars": len(encoded),
+        "preview": encoded[:preview_chars],
+    }
+
+
+def _cap_api_envelope(payload: dict[str, Any]) -> dict[str, Any]:
+    """Bound a REST response envelope to ``MAX_API_RESULT_CHARS`` bytes.
+
+    Oversized responses are truncated (never streamed whole) and carry a
+    ``truncated: true`` marker so clients can tell a partial result apart.
+    """
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return payload
+    if len(encoded) <= MAX_API_RESULT_CHARS:
+        return payload
+
+    capped = dict(payload)
+    capped["truncated"] = True
+    if "result" in capped:
+        capped["result"] = _truncated_value(capped["result"])
+    if isinstance(capped.get("findings"), list):
+        capped["findings"] = capped["findings"][:20]
+    if isinstance(capped.get("results"), list):
+        capped["results"] = capped["results"][:20]
+    capped["jsonrpc_response"] = {
+        "jsonrpc": "2.0",
+        "result": {"truncated": True},
+    }
+    capped["jsonrpc_request"] = {
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"truncated": True},
+    }
+    try:
+        if len(json.dumps(capped, ensure_ascii=False, default=str)) <= MAX_API_RESULT_CHARS:
+            return capped
+    except (TypeError, ValueError):
+        pass
+
+    # Last resort: keep scalar summary fields only.
+    minimal: dict[str, Any] = {
+        key: value
+        for key, value in capped.items()
+        if isinstance(value, (str, int, float, bool)) or value is None
+    }
+    minimal["truncated"] = True
+    minimal["jsonrpc_response"] = {"jsonrpc": "2.0", "result": {"truncated": True}}
+    return minimal
 
 
 def _safe(fn: Callable[..., T], *args: Any, **kwargs: Any) -> Any:
@@ -150,9 +224,10 @@ async def corpus_status_endpoint(request: Request) -> JSONResponse:
 async def acts_endpoint(request: Request) -> JSONResponse:
     """GET /api/acts?jurisdiction=&category=&q=&limit=50&offset=0&commercial_safe_only= -> {items, total, limit, offset}."""
     try:
-        limit = max(1, min(int(request.query_params.get("limit", "50")), 200))
-        offset = max(0, int(request.query_params.get("offset", "0")))
-    except ValueError:
+        raw_limit = int(request.query_params.get("limit", "50"))
+        limit = max(1, min(raw_limit, MAX_LIMIT))
+        offset = validate_offset(request.query_params.get("offset", "0"))
+    except (ValueError, InvalidFilter):
         return JSONResponse(
             {"error": "bad_request", "detail": "limit/offset must be integers"},
             status_code=400,
@@ -161,6 +236,12 @@ async def acts_endpoint(request: Request) -> JSONResponse:
     jurisdiction = request.query_params.get("jurisdiction") or None
     category = request.query_params.get("category") or None
     q = request.query_params.get("q") or None
+    try:
+        validate_text_length(q, MAX_QUERY_LENGTH, field="q")
+        validate_text_length(jurisdiction, MAX_FILTER_LENGTH, field="jurisdiction")
+        validate_text_length(category, MAX_FILTER_LENGTH, field="category")
+    except InvalidFilter as exc:
+        return JSONResponse({"error": "bad_request", "detail": exc.message}, status_code=400)
     cs_only = _query_commercial_safe(request)
 
     try:
@@ -185,7 +266,7 @@ async def acts_endpoint(request: Request) -> JSONResponse:
             items.append(d)
         return JSONResponse(
             {
-                "items": items,
+                "items": strip_corpus_frames_deep(items),
                 "total": res.total,
                 "limit": limit,
                 "offset": offset,
@@ -199,17 +280,23 @@ async def acts_endpoint(request: Request) -> JSONResponse:
 async def judgments_endpoint(request: Request) -> JSONResponse:
     """GET /api/judgments?tier=&court=&year_from=&year_to=&q=&limit=50&offset=0&commercial_safe_only=."""
     try:
-        limit = max(1, min(int(request.query_params.get("limit", "50")), 100))
-        offset = max(0, int(request.query_params.get("offset", "0")))
+        limit = min(validate_limit(request.query_params.get("limit", "50"), default=50), 100)
+        offset = validate_offset(request.query_params.get("offset", "0"))
         year_from_raw = request.query_params.get("year_from")
         year_to_raw = request.query_params.get("year_to")
         year_from = int(year_from_raw) if year_from_raw else None
         year_to = int(year_to_raw) if year_to_raw else None
-    except ValueError:
+    except (ValueError, InvalidFilter):
         return JSONResponse(
             {"error": "bad_request", "detail": "limit/offset/year_from/year_to must be integers"},
             status_code=400,
         )
+    for year_field, year_value in (("year_from", year_from), ("year_to", year_to)):
+        if year_value is not None and not 1900 <= year_value <= 2100:
+            return JSONResponse(
+                {"error": "bad_request", "detail": f"{year_field} must be between 1900 and 2100"},
+                status_code=400,
+            )
 
     tier_raw = (request.query_params.get("tier") or "").strip().lower()
     tier_map: dict[str, CourtTier] = {
@@ -225,6 +312,11 @@ async def judgments_endpoint(request: Request) -> JSONResponse:
     tier: CourtTier = tier_map.get(tier_raw, "supreme_court")
     court = request.query_params.get("court") or None
     q = request.query_params.get("q") or None
+    try:
+        validate_text_length(q, MAX_QUERY_LENGTH, field="q")
+        validate_text_length(court, MAX_FILTER_LENGTH, field="court")
+    except InvalidFilter as exc:
+        return JSONResponse({"error": "bad_request", "detail": exc.message}, status_code=400)
     cs_only = _query_commercial_safe(request)
 
     try:
@@ -248,7 +340,7 @@ async def judgments_endpoint(request: Request) -> JSONResponse:
                 items.append(card)
             return JSONResponse(
                 {
-                    "items": items,
+                    "items": strip_corpus_frames_deep(items),
                     "total": len(all_metas),
                     "total_is_estimate": False,
                     "limit": limit,
@@ -276,7 +368,7 @@ async def judgments_endpoint(request: Request) -> JSONResponse:
             items.append(d)
         return JSONResponse(
             {
-                "items": items,
+                "items": strip_corpus_frames_deep(items),
                 "total": resp.total if resp.total is not None else len(items),
                 "total_is_estimate": resp.total_is_estimate,
                 "limit": effective_limit,
@@ -399,8 +491,8 @@ _TOOL_CATEGORIES: dict[str, str] = {
 
 
 class _VerifyQuoteItem(BaseModel):
-    citation: str = Field(min_length=1)
-    quote: str = Field(min_length=1)
+    citation: str = Field(min_length=1, max_length=MAX_CITATION_LENGTH)
+    quote: str = Field(min_length=1, max_length=MAX_VERIFY_QUOTE_LENGTH)
 
     @field_validator("citation", "quote")
     @classmethod
@@ -514,13 +606,24 @@ async def mcp_preview_call_endpoint(request: Request) -> JSONResponse:
     effective_cs = effective_commercial_safe(
         bool(arguments.get("commercial_safe_only")) or _query_commercial_safe(request)
     )
-    rec = await bridge.call_tool_logged(
-        f"studio_{uuid.uuid4().hex[:8]}",
-        tool_name,
-        arguments,
-        commercial_safe_only=effective_cs,
-    )
-    return JSONResponse(
+    try:
+        async with asyncio.timeout(PREVIEW_CALL_TIMEOUT_S):
+            rec = await bridge.call_tool_logged(
+                f"studio_{uuid.uuid4().hex[:8]}",
+                tool_name,
+                arguments,
+                commercial_safe_only=effective_cs,
+                timeout_s=PREVIEW_CALL_TIMEOUT_S,
+            )
+    except TimeoutError:
+        return JSONResponse(
+            {
+                "error": "timeout",
+                "detail": f"Tool call exceeded its {PREVIEW_CALL_TIMEOUT_S:.0f}s budget.",
+            },
+            status_code=504,
+        )
+    payload = _cap_api_envelope(
         {
             "tool": rec.name,
             "is_error": rec.is_error,
@@ -531,6 +634,7 @@ async def mcp_preview_call_endpoint(request: Request) -> JSONResponse:
             "jsonrpc_response": rec.jsonrpc_response,
         }
     )
+    return JSONResponse(payload)
 
 
 async def audit_brief_endpoint(request: Request) -> JSONResponse:
@@ -564,6 +668,11 @@ async def audit_brief_endpoint(request: Request) -> JSONResponse:
             ),
             request,
         )
+    for raw_citation in req.citations or ():
+        try:
+            validate_text_length(raw_citation, MAX_CITATION_LENGTH, field="citations")
+        except InvalidFilter as exc:
+            return _error_response(exc, request)
 
     cs_only = effective_commercial_safe(req.commercial_safe_only or _query_commercial_safe(request))
     t0 = time.monotonic()
@@ -573,16 +682,21 @@ async def audit_brief_endpoint(request: Request) -> JSONResponse:
             if req.verify_quotes is not None
             else None
         )
-        resp = await verify_citations(
-            text=req.text,
-            citations=req.citations,
-            check_date=req.check_date,
-            verify_quotes=quote_items,
-            commercial_safe_only=cs_only,
-            compact=req.compact,
-        )
+        async with asyncio.timeout(AUDIT_BRIEF_TIMEOUT_S):
+            resp = await verify_citations(
+                text=req.text,
+                citations=req.citations,
+                check_date=req.check_date,
+                verify_quotes=quote_items,
+                commercial_safe_only=cs_only,
+                compact=req.compact,
+            )
         duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
-        payload = strip_corpus_tags_deep(resp.model_dump(mode="json"))
+        # The deep tag strip is O(n) now, but the response can still be large:
+        # run it off the event loop and cap the envelope below.
+        payload = await asyncio.to_thread(
+            strip_corpus_frames_deep, resp.model_dump(mode="json")
+        )
         call_args: dict[str, Any] = {
             "commercial_safe_only": cs_only,
             "compact": req.compact,
@@ -608,7 +722,15 @@ async def audit_brief_endpoint(request: Request) -> JSONResponse:
         payload["duration_ms"] = duration_ms
         payload["jsonrpc_request"] = req_env
         payload["jsonrpc_response"] = resp_env
-        return JSONResponse(payload)
+        return JSONResponse(_cap_api_envelope(payload))
+    except TimeoutError:
+        return JSONResponse(
+            {
+                "error": "timeout",
+                "detail": f"Citation audit exceeded its {AUDIT_BRIEF_TIMEOUT_S:.0f}s budget.",
+            },
+            status_code=504,
+        )
     except Exception as exc:
         return _error_response(exc, request)
 

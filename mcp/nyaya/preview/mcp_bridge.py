@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -13,17 +14,74 @@ from typing import Any
 from fastmcp import FastMCP
 
 from ..citations import canonicalize_court
+from ..sanitize import escape_corpus_delimiters, strip_control_chars
 from ..tools._util import effective_commercial_safe
 
-_CORPUS_OPEN_RE = re.compile(r"<corpus_text\b[^>]*>\n?", re.IGNORECASE)
-_CORPUS_CLOSE_RE = re.compile(r"\n?</corpus_text\b[^>]*>", re.IGNORECASE)
+log = logging.getLogger("nyaya.preview.bridge")
+
+_CORPUS_OPEN_TOKEN = "<corpus_text"
+_CORPUS_CLOSE_TOKEN = "</corpus_text"
+_MAX_TAG_CHARS = 256
+_MAX_RECORD_CHARS = 262_144
 _SNIPPET_CHARS = 300
 
 
+def _strip_linear(text: str) -> str:
+    """Remove corpus tags with a single linear scan.
+
+    The old regex used ``[^>]*`` followed by a literal ``>``; on a crafted
+    string containing many ``<corpus_text`` occurrences and no ``>`` it was
+    quadratic. This scanner bounds tag detection to ``_MAX_TAG_CHARS`` and
+    treats an unterminated token as literal text, so cost stays O(n).
+    """
+    if not text:
+        return text
+    lower = text.lower()
+    n = len(text)
+    has_open = _CORPUS_OPEN_TOKEN in lower
+    has_close = _CORPUS_CLOSE_TOKEN in lower
+    if not has_open and not has_close:
+        return text
+    out: list[str] = []
+    i = 0
+    while i < n:
+        if not has_open:
+            o = -1
+        else:
+            o = lower.find(_CORPUS_OPEN_TOKEN, i)
+        if not has_close:
+            c = -1
+        else:
+            c = lower.find(_CORPUS_CLOSE_TOKEN, i)
+        if o < 0 and c < 0:
+            out.append(text[i:])
+            break
+        if o < 0:
+            nxt, token = c, _CORPUS_CLOSE_TOKEN
+        elif c < 0:
+            nxt, token = o, _CORPUS_OPEN_TOKEN
+        elif o <= c:
+            nxt, token = o, _CORPUS_OPEN_TOKEN
+        else:
+            nxt, token = c, _CORPUS_CLOSE_TOKEN
+        out.append(text[i:nxt])
+        gt = text.find(">", nxt + len(token), nxt + _MAX_TAG_CHARS)
+        if gt < 0:
+            # Unterminated tag: emit the literal token and keep scanning.
+            out.append(text[nxt : nxt + len(token)])
+            i = nxt + len(token)
+            continue
+        i = gt + 1
+        if i < n and text[i] == "\n":
+            i += 1
+        elif token == _CORPUS_CLOSE_TOKEN and out and out[-1].endswith("\n"):
+            out[-1] = out[-1][:-1]
+    return "".join(out)
+
+
 def strip_corpus_tags(text: str) -> str:
-    """Remove all ``<corpus_text ...>...</corpus_text>`` wrappers if present."""
-    text = _CORPUS_OPEN_RE.sub("", text)
-    return _CORPUS_CLOSE_RE.sub("", text)
+    """Remove all ``<corpus_text ...>...</corpus_text>`` wrappers in linear time."""
+    return _strip_linear(text)
 
 
 def strip_corpus_tags_deep(obj: Any) -> Any:
@@ -38,18 +96,15 @@ def strip_corpus_tags_deep(obj: Any) -> Any:
 
 
 def wrap_corpus_for_model(text: str) -> str:
-    """Ensure tool output sent to the synthesis LLM is enclosed in outer ``<corpus_text>``."""
-    stripped = text.strip()
-    opens = _CORPUS_OPEN_RE.findall(stripped)
-    closes = _CORPUS_CLOSE_RE.findall(stripped)
-    if (
-        len(opens) == 1
-        and len(closes) == 1
-        and _CORPUS_OPEN_RE.match(stripped) is not None
-        and stripped.lower().endswith("</corpus_text>")
-    ):
-        return text
+    """Always strip, sanitize and re-frame tool output sent to the synthesis LLM.
+
+    Re-wrapping is never trusted to the input: attacker-controlled text can copy
+    the envelope shape exactly, so every string is stripped, control/BiDi/tag
+    characters are removed and fence delimiters are escaped before the outer
+    ``<corpus_text>`` envelope is emitted.
+    """
     inner = strip_corpus_tags(text)
+    inner = escape_corpus_delimiters(strip_control_chars(inner))
     return f"<corpus_text>\n{inner}\n</corpus_text>"
 
 
@@ -59,10 +114,15 @@ def _truncate_balanced(text: str, limit: int) -> str:
         return ""
     if len(text) <= limit:
         return text
-    m_open = _CORPUS_OPEN_RE.search(text)
-    m_close = _CORPUS_CLOSE_RE.search(text)
-    if m_open is not None and m_close is not None:
-        open_tag = m_open.group(0).rstrip("\n")
+    lower = text.lower()
+    has_open = _CORPUS_OPEN_TOKEN in lower
+    has_close = _CORPUS_CLOSE_TOKEN in lower
+    if has_open and has_close:
+        # Recover the (bounded) opening tag for the balanced wrapper; a missing
+        # '>' degrades to the bare envelope below instead of scanning to the end.
+        pos = lower.find(_CORPUS_OPEN_TOKEN)
+        gt = text.find(">", pos, pos + _MAX_TAG_CHARS)
+        open_tag = text[pos : gt + 1].rstrip("\n") if pos >= 0 and gt >= 0 else "<corpus_text"
         inner = strip_corpus_tags(text)
         suffix = "\n…\n</corpus_text>"
         overhead = len(open_tag) + 1 + len(suffix)
@@ -229,16 +289,16 @@ def prune_for_model(raw_text: str, tool_name: str, *, max_chars: int = 16_000) -
             keep_fields: tuple[str, ...] = cfg["keep_hit_fields"]
             snippet_field: str = cfg["keep_snippet_field"]
             items = [items[0], *(_condense_hit(h, keep_fields, snippet_field) for h in items[1:])]
+        # Bound list length and per-item string size BEFORE a single
+        # serialization. The previous implementation popped one item and
+        # re-serialized the whole list each time (O(n^2) for large findings).
+        max_items = max(1, min(len(items), 50))
+        if len(items) > max_items:
+            items = items[:max_items]
+        if items:
+            items = [items[0], *(_shrink_large_strings(h, 1000) for h in items[1:])]
         data[active_key] = items
         serialized = json.dumps(data, ensure_ascii=False, default=str)
-        if len(serialized) <= max_chars:
-            return serialized
-
-        # Pop trailing items while keeping hit 0 intact unless hit 0 alone exceeds budget.
-        while len(items) > 1 and len(serialized) > max_chars:
-            items.pop()
-            data[active_key] = items
-            serialized = json.dumps(data, ensure_ascii=False, default=str)
         if len(serialized) <= max_chars:
             return serialized
 
@@ -323,15 +383,15 @@ def summarize_tool_result(tool_name: str, data: Any) -> str:
         if isinstance(err, dict):
             code = err.get("code", "error")
             msg = err.get("message", "")
-            return strip_corpus_tags(f"{code}: {msg}".strip(": "))
+            return strip_control_chars(strip_corpus_tags(f"{code}: {msg}".strip(": ")))
         summarizer = _TOOL_SUMMARIZERS.get(tool_name)
         if summarizer is not None:
             try:
-                return strip_corpus_tags(summarizer(data))
+                return strip_control_chars(strip_corpus_tags(summarizer(data)))
             except Exception:
                 pass
     raw = json.dumps(data, ensure_ascii=False, default=str) if not isinstance(data, str) else data
-    clean = strip_corpus_tags(raw)
+    clean = strip_control_chars(strip_corpus_tags(raw))
     return clean if len(clean) <= 240 else clean[:239] + "…"
 
 
@@ -509,8 +569,18 @@ class FastMCPBridge:
             }
             is_err = True
             is_timeout = True
-        except Exception as exc:
-            raw_json = {"error": {"code": "tool_error", "message": str(exc)}}
+        except Exception:
+            # Never stringify an unexpected exception back to an anonymous
+            # caller: internal paths/SQL/upstream URLs stay in the server log.
+            log.error(
+                "unexpected tool error (tool=%s, call_id=%s)", name, tc_id, exc_info=True
+            )
+            raw_json = {
+                "error": {
+                    "code": "tool_error",
+                    "message": "Tool execution failed due to an internal error.",
+                }
+            }
             is_err = True
         duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
@@ -519,10 +589,19 @@ class FastMCPBridge:
             if isinstance(raw_json, str)
             else json.dumps(raw_json, ensure_ascii=False, default=str)
         )
+        summary = summarize_tool_result(name, raw_json)
+        # Bound the record before it is duplicated into raw_json AND
+        # jsonrpc_response.structuredContent (and streamed in SSE events).
+        if len(raw_text) > _MAX_RECORD_CHARS:
+            raw_json = {
+                "truncated": True,
+                "original_chars": len(raw_text),
+                "preview": raw_text[:4096],
+            }
+            raw_text = json.dumps(raw_json, ensure_ascii=False, default=str)
         model_text = wrap_corpus_for_model(
             prune_for_model(raw_text, name, max_chars=self._max_tool_chars)
         )
-        summary = summarize_tool_result(name, raw_json)
         req_env, resp_env = build_jsonrpc_envelope(
             tc_id,
             name,
@@ -569,7 +648,8 @@ def get_cached_bridge(
 def _clean_text(val: Any, *, max_len: int = 600) -> str:
     if val is None:
         return ""
-    text = strip_corpus_tags(str(val)).strip()
+    text = strip_control_chars(strip_corpus_tags(str(val))).strip()
+    text = escape_corpus_delimiters(text)
     text = re.sub(r"\s+", " ", text)
     if len(text) <= max_len:
         return text
@@ -820,4 +900,4 @@ def build_grounded_corpus_fallback(
         total_len += block_cost
 
     sections.append(disclaimer)
-    return strip_corpus_tags("\n\n".join(sections))
+    return strip_control_chars(strip_corpus_tags("\n\n".join(sections)))

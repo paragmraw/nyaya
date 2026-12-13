@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import re
@@ -16,10 +17,10 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
-import pypdfium2 as pdfium
+import pypdfium2 as pdfium  # type: ignore[import-untyped]
 import zstandard as zstd
 
-from ..exceptions import PdfFetchError
+from ..exceptions import PdfFetchError, StorageUnavailable, TextUnavailableMetadataOnly
 from ..ingest.extract.ocr import OcrEngine, get_default_ocr_engine, render_pdf_page_to_png
 from ..models import JudgmentContent, JudgmentExcerpt, JudgmentMeta
 from ..retrieval.paragraph_bm25 import ParagraphBM25
@@ -60,6 +61,10 @@ INITIAL_RESERVATION_BYTES = 16 * 1024 * 1024  # 16 MiB
 STREAM_CHUNK_BYTES = 65_536
 MAX_DOWNLOAD_RETRIES = 3
 MAX_PDF_PAGES = 1200
+MAX_PAGE_WINDOW = 10
+MAX_QUERY_LENGTH = 4096
+# Hard ceiling for zstd cache payload decompression (matches the 256 MiB LRU).
+MAX_CACHE_DECOMPRESS_BYTES = 256 * 1024 * 1024
 MAX_OCR_PAGES_PER_REQUEST = 15
 OVERVIEW_SLICE_THRESHOLD_PAGES = 80
 OVERVIEW_HEAD_PAGES = 25
@@ -601,10 +606,19 @@ def _extract_pdf_sync(
                 reason="size_limit",
             )
         truncated_pages = total_pages > MAX_PDF_PAGES
+        if truncated_pages and (enforce_page_cap or page_start is not None or page_end is not None):
+            # A window (or an explicit cap) must never silently parse a PDF above
+            # the documented ceiling: fail closed instead of materialising it.
+            raise PdfFetchError(
+                f"PDF page count ({total_pages}) exceeds {MAX_PDF_PAGES}-page safety cap.",
+                reason="size_limit",
+            )
         overview_sliced = False
         if page_start is not None or page_end is not None:
             start_idx = max(0, (page_start or 1) - 1)
-            end_idx = min(total_pages, page_end or min(total_pages, start_idx + 10))
+            end_idx = min(total_pages, page_end or min(total_pages, start_idx + MAX_PAGE_WINDOW))
+            # Defence in depth: a caller window is never wider than MAX_PAGE_WINDOW.
+            end_idx = min(end_idx, start_idx + MAX_PAGE_WINDOW)
             indices = list(range(start_idx, max(start_idx, end_idx)))
         elif truncated_pages:
             indices = list(range(0, 50)) + list(range(max(50, total_pages - 20), total_pages))
@@ -751,7 +765,12 @@ class _DiskZstdLru:
             con.close()
         self._initialized = True
 
-    def get(self, cache_key: str) -> dict[str, Any] | None:
+    def get(
+        self,
+        cache_key: str,
+        *,
+        max_output_size: int = MAX_CACHE_DECOMPRESS_BYTES,
+    ) -> dict[str, Any] | None:
         with self._lock:
             self._ensure_init()
             fpath = self.root / f"{cache_key}.json.zst"
@@ -759,7 +778,13 @@ class _DiskZstdLru:
                 return None
             try:
                 compressed = fpath.read_bytes()
-                raw = zstd.ZstdDecompressor().decompress(compressed)
+                raw = zstd.ZstdDecompressor().decompress(
+                    compressed, max_output_size=max_output_size
+                )
+                # zstd ignores max_output_size when the frame embeds its content
+                # size, so enforce the bound explicitly as well.
+                if len(raw) > max_output_size:
+                    return None
                 data: dict[str, Any] = json.loads(raw.decode("utf-8"))
                 con = sqlite3.connect(self.db_path, timeout=2.0)
                 try:
@@ -1310,6 +1335,203 @@ class DirectS3PdfFetcher:
             return "rapidocr_ocr"
         return "tesseract_ocr"
 
+    async def _cache_get(self, cache_key: str) -> dict[str, Any] | None:
+        """Read + decompress + JSON-parse a cache entry off the event loop."""
+        return await asyncio.to_thread(self.cache.get, cache_key)
+
+    async def _acquire_extraction(
+        self,
+        *,
+        url: str,
+        effective_key: str,
+        overview_cache_key: str,
+        full_cache_key: str,
+        has_slice: bool,
+        overview_mode: bool,
+        eff_ocr: bool,
+        eff_engine: OcrEngine | None,
+        page_start: int | None,
+        page_end: int | None,
+        enforce_page_cap: bool,
+    ) -> dict[str, Any]:
+        """Return a cached/fresh extraction, sharing in-flight work per cache key.
+
+        Cache reads (read_bytes/zstd/json.loads) run in a worker thread so a
+        multi-MB extraction hit cannot stall the single uvicorn event loop.
+        """
+        extracted = await self._cache_get(effective_key)
+        if extracted is None and overview_mode and overview_cache_key:
+            extracted = await self._cache_get(overview_cache_key)
+        if extracted is None and has_slice:
+            full_extracted = await self._cache_get(full_cache_key)
+            if (
+                full_extracted is not None
+                and full_extracted.get("extraction_quality") != "scanned_image_only"
+                and not full_extracted.get("ocr_truncated")
+                and int(full_extracted.get("total_pages") or 0) <= MAX_PDF_PAGES
+            ):
+                extracted = full_extracted
+
+        if extracted is None or (
+            extracted.get("extraction_quality") == "scanned_image_only" and eff_ocr
+        ):
+            cache_slot = (
+                overview_cache_key if (overview_mode and not has_slice) else effective_key
+            )
+            loop = asyncio.get_running_loop()
+            inflight_key = (id(loop), cache_slot)
+            while True:
+                existing_flight = self._inflight.get(inflight_key)
+                if existing_flight is not None:
+                    event, holder = existing_flight
+                    await event.wait()
+                    if holder[2]:
+                        continue
+                    if holder[1] is not None:
+                        raise holder[1]
+                    extracted = holder[0]
+                    break
+                event = asyncio.Event()
+                holder = [None, None, False]
+                self._inflight[inflight_key] = (event, holder)
+                try:
+                    reserved_box = [0]
+                    tmp_path: Path | None = None
+                    cleanup_on_thread_exit = [False]
+                    # Set once the extraction worker owns the admission slot; from
+                    # then on the slot is released by the worker completion callback
+                    # so a cancelled coroutine cannot free it while parsing continues.
+                    slot_transferred = False
+                    try:
+                        await self._admission.acquire(
+                            min(INITIAL_RESERVATION_BYTES, self.max_pdf_bytes),
+                            reserved_box=reserved_box,
+                        )
+                        tmp_path, sha256_hex, _written_bytes, _ = (
+                            await self._download_pdf_to_tempfile(
+                                url,
+                                reserved_bytes=reserved_box[0],
+                                _reserved_box=reserved_box,
+                            )
+                        )
+                        extract_future = loop.run_in_executor(
+                            None,
+                            functools.partial(
+                                _extract_pdf_sync,
+                                tmp_path,
+                                page_start=page_start if has_slice else None,
+                                page_end=page_end if has_slice else None,
+                                enable_ocr=eff_ocr,
+                                ocr_engine=eff_engine,
+                                enforce_page_cap=enforce_page_cap,
+                                overview_only=overview_mode,
+                                precomputed_sha256=sha256_hex,
+                                _cleanup_on_exit=cleanup_on_thread_exit,
+                            ),
+                        )
+                        slot_transferred = True
+
+                        def _release_when_worker_done(
+                            _fut: Any, box: list[int] = reserved_box
+                        ) -> None:
+                            # The callback runs in the event-loop thread when the
+                            # executor future completes (normally or via error).
+                            try:
+                                loop.create_task(self._admission.release(box))
+                            except RuntimeError:  # pragma: no cover - loop closed
+                                pass
+
+                        extract_future.add_done_callback(_release_when_worker_done)
+                        fresh_extracted: dict[str, Any] = await asyncio.shield(
+                            extract_future
+                        )
+                    except asyncio.CancelledError:
+                        cleanup_on_thread_exit[0] = True
+                        raise
+                    finally:
+                        if tmp_path is not None:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                cleanup_on_thread_exit[0] = True
+                        if not slot_transferred:
+                            await self._admission.release(reserved_box)
+                    extracted = fresh_extracted
+                    if extracted["extraction_quality"] != "scanned_image_only":
+                        if overview_mode and extracted.get("overview_sliced"):
+                            await asyncio.to_thread(
+                                self.cache.put, overview_cache_key, extracted
+                            )
+                        else:
+                            await asyncio.to_thread(self.cache.put, effective_key, extracted)
+                    holder[0] = extracted
+                    break
+                except asyncio.CancelledError:
+                    holder[2] = True
+                    raise
+                except BaseException as exc:
+                    holder[1] = exc
+                    raise
+                finally:
+                    self._inflight.pop(inflight_key, None)
+                    event.set()
+
+        return extracted
+
+    async def fetch_document_text(self, meta: JudgmentMeta) -> str | None:
+        """Return the full extracted document text for a publication-ban scan.
+
+        Returns ``None`` when the document cannot be scanned (scanned image with
+        no text layer, fetch failure, or a PDF above the 1200-page cap). The
+        result is bounded by ``MAX_PDF_PAGES`` through ``enforce_page_cap``.
+        """
+        url = validate_s3_pdf_target(meta.pdf_s3_bucket, meta.pdf_s3_key)
+        cache_key = hashlib.sha256(
+            f"{meta.pdf_s3_bucket}/{meta.pdf_s3_key}".encode()
+        ).hexdigest()
+        engine_hint = (
+            str(getattr(self.ocr_engine, "name", None) or "custom")
+            if (self.enable_ocr and self.ocr_engine is not None)
+            else "default"
+        )
+        full_cache_key = self._effective_cache_key(
+            cache_key,
+            enable_ocr=self.enable_ocr,
+            ocr_engine_hint=engine_hint,
+            page_start=None,
+            page_end=None,
+        )
+        try:
+            extracted = await self._acquire_extraction(
+                url=url,
+                effective_key=full_cache_key,
+                overview_cache_key="",
+                full_cache_key=full_cache_key,
+                has_slice=False,
+                overview_mode=False,
+                eff_ocr=self.enable_ocr,
+                eff_engine=self.ocr_engine,
+                page_start=None,
+                page_end=None,
+                enforce_page_cap=True,
+            )
+        except (PdfFetchError, StorageUnavailable):
+            return None
+        if extracted.get("extraction_quality") == "scanned_image_only":
+            raise TextUnavailableMetadataOnly(
+                f"Judgment {meta.case_id} PDF is a scanned image without an embedded "
+                "text layer and cannot be scanned for a publication-ban directive.",
+                kind="judgment",
+                metadata={"case_id": meta.case_id},
+                hint=(
+                    "If OCR was disabled or unavailable, set NYAYA_ENABLE_OCR=true and "
+                    "check `tesseract` (or `rapidocr_onnxruntime`) availability."
+                ),
+            )
+        pages = extracted.get("pages") or []
+        text = "\n\n".join(str(p) for p in pages if p)
+        return text or None
+
     async def _fetch_extract_and_window(
         self,
         *,
@@ -1329,6 +1551,8 @@ class DirectS3PdfFetcher:
     ) -> JudgmentContent:
         eff_ocr = self.enable_ocr if enable_ocr is None else bool(enable_ocr)
         eff_engine = ocr_engine if ocr_engine is not None else self.ocr_engine
+        # Defensive bound for the in-PDF BM25 query; tool/audit layers also cap it.
+        query = (query or "")[:MAX_QUERY_LENGTH] or None
         engine_hint = (
             str(getattr(eff_engine, "name", None) or "custom")
             if (eff_ocr and eff_engine is not None)
@@ -1367,93 +1591,19 @@ class DirectS3PdfFetcher:
             else full_cache_key
         )
 
-        extracted = self.cache.get(effective_key)
-        if extracted is None and overview_mode:
-            extracted = self.cache.get(overview_cache_key)
-        if extracted is None and has_slice:
-            full_extracted = self.cache.get(full_cache_key)
-            if (
-                full_extracted is not None
-                and full_extracted.get("extraction_quality") != "scanned_image_only"
-                and not full_extracted.get("ocr_truncated")
-                and int(full_extracted.get("total_pages") or 0) <= MAX_PDF_PAGES
-            ):
-                extracted = full_extracted
-
-        if extracted is None or (extracted.get("extraction_quality") == "scanned_image_only" and eff_ocr):
-            cache_slot = (
-                overview_cache_key if (overview_mode and not has_slice) else effective_key
-            )
-            inflight_key = (id(asyncio.get_running_loop()), cache_slot)
-            while True:
-                existing_flight = self._inflight.get(inflight_key)
-                if existing_flight is not None:
-                    event, holder = existing_flight
-                    await event.wait()
-                    if holder[2]:
-                        continue
-                    if holder[1] is not None:
-                        raise holder[1]
-                    extracted = holder[0]
-                    break
-                event = asyncio.Event()
-                holder = [None, None, False]
-                self._inflight[inflight_key] = (event, holder)
-                try:
-                    reserved_box = [0]
-                    tmp_path: Path | None = None
-                    cleanup_on_thread_exit = [False]
-                    try:
-                        await self._admission.acquire(
-                            min(INITIAL_RESERVATION_BYTES, self.max_pdf_bytes),
-                            reserved_box=reserved_box,
-                        )
-                        tmp_path, sha256_hex, _written_bytes, _ = (
-                            await self._download_pdf_to_tempfile(
-                                url,
-                                reserved_bytes=reserved_box[0],
-                                _reserved_box=reserved_box,
-                            )
-                        )
-                        fresh_extracted: dict[str, Any] = await asyncio.to_thread(
-                            _extract_pdf_sync,
-                            tmp_path,
-                            page_start=page_start if has_slice else None,
-                            page_end=page_end if has_slice else None,
-                            enable_ocr=eff_ocr,
-                            ocr_engine=eff_engine,
-                            enforce_page_cap=enforce_page_cap,
-                            overview_only=overview_mode,
-                            precomputed_sha256=sha256_hex,
-                            _cleanup_on_exit=cleanup_on_thread_exit,
-                        )
-                    except asyncio.CancelledError:
-                        cleanup_on_thread_exit[0] = True
-                        raise
-                    finally:
-                        if tmp_path is not None:
-                            try:
-                                tmp_path.unlink(missing_ok=True)
-                            except OSError:
-                                cleanup_on_thread_exit[0] = True
-                        await self._admission.release(reserved_box)
-                    extracted = fresh_extracted
-                    if extracted["extraction_quality"] != "scanned_image_only":
-                        if overview_mode and extracted.get("overview_sliced"):
-                            self.cache.put(overview_cache_key, extracted)
-                        else:
-                            self.cache.put(effective_key, extracted)
-                    holder[0] = extracted
-                    break
-                except asyncio.CancelledError:
-                    holder[2] = True
-                    raise
-                except BaseException as exc:
-                    holder[1] = exc
-                    raise
-                finally:
-                    self._inflight.pop(inflight_key, None)
-                    event.set()
+        extracted = await self._acquire_extraction(
+            url=url,
+            effective_key=effective_key,
+            overview_cache_key=overview_cache_key,
+            full_cache_key=full_cache_key,
+            has_slice=has_slice,
+            overview_mode=overview_mode,
+            eff_ocr=eff_ocr,
+            eff_engine=eff_engine,
+            page_start=page_start,
+            page_end=page_end,
+            enforce_page_cap=enforce_page_cap,
+        )
 
         quality = str(extracted["extraction_quality"])
         chars_per_page = float(extracted["chars_per_page"])
@@ -1556,8 +1706,13 @@ class DirectS3PdfFetcher:
                 next_page = end + 1
 
         elif mode == "search_within":
-            bm25 = ParagraphBM25(paragraphs)
-            hits = bm25.rank(query or "", top_k=5, context_window=1)
+            # Tokenising/scoring O(paragraphs x query tokens) runs off the event loop.
+            hits = await asyncio.to_thread(
+                ParagraphBM25(paragraphs).rank,
+                query or "",
+                top_k=5,
+                context_window=1,
+            )
             used = 0
             for idx, sc in hits:
                 txt = paragraphs[idx]

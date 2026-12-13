@@ -29,7 +29,7 @@ from ...retrieval.hybrid import (
     FastEmbedEmbeddingProvider,
     HashedNgramEmbeddingProvider,
 )
-from ...sanitize import escape_corpus_delimiters, strip_control_chars
+from ...sanitize import escape_corpus_delimiters, normalize_metadata_text, strip_control_chars
 from ...storage.lance_store import (
     CAD_DEBATES_TABLE,
     CORE_PROVISIONS_TABLE,
@@ -207,6 +207,13 @@ def _safe_str(mapping: Mapping[str, Any], key: str, default: str = "") -> str:
     if val is None:
         return default
     return str(val).strip()
+
+
+def _meta(value: Any, max_chars: int = 512) -> str:
+    """Normalize an untrusted metadata field for LanceDB storage."""
+    if value is None:
+        return ""
+    return normalize_metadata_text(value, max_chars=max_chars)
 
 
 def _safe_acts_cited(val: Any) -> list[str]:
@@ -475,7 +482,7 @@ def _iter_sc_records(
 
             year_val = _safe_int(j.get("year"), 2020)
             bench_val = _safe_int(j.get("bench_strength"), 1)
-            acts_cited = _safe_acts_cited(j.get("acts_cited"))
+            acts_cited = [_meta(a, 128) for a in _safe_acts_cited(j.get("acts_cited"))]
             chunks = chunk_legal_text(norm.cleaned_text, doc_id=case_id)
             for ch in chunks:
                 yield {
@@ -483,11 +490,11 @@ def _iter_sc_records(
                     "case_id": case_id,
                     "year": year_val,
                     "decision_date": str(j.get("decision_date") or ""),
-                    "title": str(j.get("title") or ""),
-                    "neutral_citation": str(j.get("neutral_citation") or ""),
-                    "air_citation": str(j.get("air_citation") or ""),
-                    "scc_citation": str(j.get("scc_citation") or ""),
-                    "author_judge": str(j.get("author_judge") or j.get("judge") or ""),
+                    "title": _meta(j.get("title")),
+                    "neutral_citation": _meta(j.get("neutral_citation"), 128),
+                    "air_citation": _meta(j.get("air_citation"), 128),
+                    "scc_citation": _meta(j.get("scc_citation"), 128),
+                    "author_judge": _meta(j.get("author_judge") or j.get("judge")),
                     "bench_strength": bench_val,
                     "opinion_type": "majority",
                     "para_start": int(ch.para_start),
@@ -507,9 +514,10 @@ def _iter_sc_records(
                     "source_id": str(
                         j.get("source_id") or ("dattam_sc_judgments" if comm_safe else "ildc")
                     ),
-                    "source_url": str(
+                    "source_url": _meta(
                         j.get("source_url")
-                        or "https://indian-supreme-court-judgments.s3.ap-south-1.amazonaws.com"
+                        or "https://indian-supreme-court-judgments.s3.ap-south-1.amazonaws.com",
+                        2048,
                     ),
                     "text_sha256": ch.chunk_sha256,
                 }
@@ -577,7 +585,7 @@ def _iter_hc_records(
                 continue
             year_val = _safe_int(j.get("year"), 2024)
             bench_val = _safe_int(j.get("bench_strength"), 1)
-            acts_cited = _safe_acts_cited(j.get("acts_cited"))
+            acts_cited = [_meta(a, 128) for a in _safe_acts_cited(j.get("acts_cited"))]
             chunks = chunk_legal_text(norm.cleaned_text, doc_id=case_id)
             for ch in chunks:
                 yield {
@@ -585,11 +593,11 @@ def _iter_hc_records(
                     "case_id": case_id,
                     "year": year_val,
                     "decision_date": str(j.get("decision_date") or ""),
-                    "title": str(j.get("title") or ""),
-                    "neutral_citation": str(j.get("neutral_citation") or ""),
-                    "air_citation": str(j.get("air_citation") or ""),
-                    "scc_citation": str(j.get("scc_citation") or ""),
-                    "author_judge": str(j.get("author_judge") or j.get("judge") or ""),
+                    "title": _meta(j.get("title")),
+                    "neutral_citation": _meta(j.get("neutral_citation"), 128),
+                    "air_citation": _meta(j.get("air_citation"), 128),
+                    "scc_citation": _meta(j.get("scc_citation"), 128),
+                    "author_judge": _meta(j.get("author_judge") or j.get("judge")),
                     "bench_strength": bench_val,
                     "opinion_type": "majority",
                     "para_start": int(ch.para_start),
@@ -602,15 +610,16 @@ def _iter_hc_records(
                     "terms_status": str(j.get("terms_status") or "cleared"),
                     "license_spdx": str(j.get("license_spdx") or "CC-BY-4.0"),
                     "source_id": str(j.get("source_id") or "dattam_hc_judgments"),
-                    "source_url": str(
+                    "source_url": _meta(
                         j.get("source_url")
-                        or "https://indian-high-court-judgments.s3.ap-south-1.amazonaws.com"
+                        or "https://indian-high-court-judgments.s3.ap-south-1.amazonaws.com",
+                        2048,
                     ),
                     "text_sha256": ch.chunk_sha256,
                     "court_code": str(j.get("court_code") or "7_26"),
-                    "bench": str(j.get("bench") or "Principal"),
-                    "cnr": str(j.get("cnr") or ""),
-                    "disposal_nature": str(j.get("disposal_nature") or ""),
+                    "bench": _meta(j.get("bench") or "Principal"),
+                    "cnr": _meta(j.get("cnr"), 64),
+                    "disposal_nature": _meta(j.get("disposal_nature"), 256),
                     "is_reportable": bool(j.get("is_reportable", True)),
                 }
             if state is not None:
@@ -1133,7 +1142,7 @@ def _iter_hc_records_streaming(
                         case_id = f"{case_id}:{digest}"
                     seen_case_ids.add(case_id)
 
-                    clean_title = _clean_hc_title_light(raw_title_str)
+                    clean_title = _meta(_clean_hc_title_light(raw_title_str))
                     if not _is_clean_hc_text(clean_title):
                         continue
 
@@ -1151,7 +1160,7 @@ def _iter_hc_records_streaming(
                     if norm.blocked_by_publication_ban or not norm.cleaned_text:
                         continue
 
-                    acts_cited = _safe_acts_cited(acts_cited_raw)
+                    acts_cited = [_meta(a, 128) for a in _safe_acts_cited(acts_cited_raw)]
                     bench_val = _safe_int(bench_strength, 1)
                     chunks = chunk_legal_text(norm.cleaned_text, doc_id=case_id)
                     for ch in chunks:
@@ -1161,10 +1170,10 @@ def _iter_hc_records_streaming(
                             "year": yr_val,
                             "decision_date": dec_iso,
                             "title": clean_title,
-                            "neutral_citation": str(neutral_citation or ""),
-                            "air_citation": str(air_citation or ""),
-                            "scc_citation": str(scc_citation or ""),
-                            "author_judge": str(author_judge or judge or ""),
+                            "neutral_citation": _meta(neutral_citation, 128),
+                            "air_citation": _meta(air_citation, 128),
+                            "scc_citation": _meta(scc_citation, 128),
+                            "author_judge": _meta(author_judge or judge),
                             "bench_strength": bench_val,
                             "opinion_type": "majority",
                             "para_start": int(ch.para_start),
@@ -1177,15 +1186,16 @@ def _iter_hc_records_streaming(
                             "terms_status": str(terms_status or "cleared"),
                             "license_spdx": str(license_spdx or "CC-BY-4.0"),
                             "source_id": str(source_id or "dattam_hc_judgments"),
-                            "source_url": str(
+                            "source_url": _meta(
                                 source_url
-                                or "https://indian-high-court-judgments.s3.ap-south-1.amazonaws.com"
+                                or "https://indian-high-court-judgments.s3.ap-south-1.amazonaws.com",
+                                2048,
                             ),
                             "text_sha256": ch.chunk_sha256,
                             "court_code": c_code_str,
-                            "bench": str(bench or "Principal"),
-                            "cnr": cnr_clean,
-                            "disposal_nature": str(disposal_nature or ""),
+                            "bench": _meta(bench or "Principal"),
+                            "cnr": _meta(cnr_clean, 64),
+                            "disposal_nature": _meta(disposal_nature, 256),
                             "is_reportable": bool(is_rep),
                         }
                     if state is not None:
@@ -1219,12 +1229,12 @@ def _iter_state_reg_records(
         yield {
             "doc_id": doc_id,
             "act_id": act_id,
-            "short_name": short_name,
+            "short_name": _meta(short_name, 128),
             "jurisdiction": str(p.get("jurisdiction") or "Central"),
             "category": str(p.get("category") or "state_act"),
             "kind": str(p.get("kind") or "section"),
             "ref": ref,
-            "title": str(p.get("title") or ""),
+            "title": _meta(p.get("title")),
             "status": str(p.get("status") or "in_force"),
             "effective_date": str(p.get("effective_date") or ""),
             "text": norm.cleaned_text,
@@ -1232,9 +1242,10 @@ def _iter_state_reg_records(
             "terms_status": str(p.get("terms_status") or "attribution_required"),
             "license_spdx": str(p.get("license_spdx") or "CC-BY-4.0"),
             "source_id": str(p.get("source_id") or "vaquill_state_legislation"),
-            "source_url": str(
+            "source_url": _meta(
                 p.get("source_url")
-                or "https://oss-data-in.vaquill.ai/v2026.08.1/in_state_legislation.parquet"
+                or "https://oss-data-in.vaquill.ai/v2026.08.1/in_state_legislation.parquet",
+                2048,
             ),
             "text_sha256": norm.text_sha256,
         }
@@ -1260,9 +1271,9 @@ def _iter_tribunal_records(
             if norm.blocked_by_publication_ban or not norm.cleaned_text:
                 continue
             forum_code = str(j.get("forum_code") or j.get("court_code") or "NCLAT")
-            acts_cited = _safe_acts_cited(j.get("acts_cited"))
+            acts_cited = [_meta(a, 128) for a in _safe_acts_cited(j.get("acts_cited"))]
             if not acts_cited and j.get("act"):
-                acts_cited = [str(j["act"])]
+                acts_cited = [_meta(j["act"], 128)]
 
             year_val = _safe_int(j.get("year"), 2024)
             chunks = chunk_legal_text(norm.cleaned_text, doc_id=case_id)
@@ -1272,15 +1283,15 @@ def _iter_tribunal_records(
                     "case_id": case_id,
                     "forum_code": forum_code,
                     "court_code": str(j.get("court_code") or forum_code),
-                    "court_name": str(j.get("court_name") or forum_code),
-                    "bench": str(j.get("bench") or "Principal"),
+                    "court_name": _meta(j.get("court_name") or forum_code, 256),
+                    "bench": _meta(j.get("bench") or "Principal"),
                     "year": year_val,
                     "decision_date": str(j.get("decision_date") or ""),
-                    "title": str(j.get("title") or ""),
-                    "neutral_citation": str(j.get("neutral_citation") or ""),
-                    "author_judge": str(j.get("author_judge") or j.get("judge") or ""),
-                    "case_type": str(j.get("case_type") or ""),
-                    "disposal_nature": str(j.get("disposal_nature") or ""),
+                    "title": _meta(j.get("title")),
+                    "neutral_citation": _meta(j.get("neutral_citation"), 128),
+                    "author_judge": _meta(j.get("author_judge") or j.get("judge")),
+                    "case_type": _meta(j.get("case_type"), 128),
+                    "disposal_nature": _meta(j.get("disposal_nature"), 256),
                     "acts_cited": acts_cited,
                     "para_start": int(ch.para_start),
                     "para_end": int(ch.para_end),
@@ -1294,7 +1305,7 @@ def _iter_tribunal_records(
                         j.get("license_spdx") or ("CC-BY-4.0" if comm_safe else "CC-BY-NC-4.0")
                     ),
                     "source_id": str(j.get("source_id") or "vaquill_tribunals"),
-                    "source_url": str(j.get("source_url") or "https://oss-data-in.vaquill.ai"),
+                    "source_url": _meta(j.get("source_url") or "https://oss-data-in.vaquill.ai", 2048),
                     "text_sha256": ch.chunk_sha256,
                 }
             if state is not None:
@@ -1332,12 +1343,14 @@ def _iter_cad_records(
                 yield {
                     "chunk_id": f"{debate_id}:{ch.chunk_index}",
                     "debate_id": debate_id,
-                    "volume": str(d.get("volume") or ""),
+                    "volume": _meta(d.get("volume"), 32),
                     "sitting_date": sitting_date,
                     "year": year,
-                    "speaker": str(d.get("speaker") or ""),
-                    "article_ref": str(d.get("article_ref") or d.get("article") or d.get("ref") or ""),
-                    "title": str(d.get("title") or ""),
+                    "speaker": _meta(d.get("speaker"), 256),
+                    "article_ref": _meta(
+                        d.get("article_ref") or d.get("article") or d.get("ref"), 256
+                    ),
+                    "title": _meta(d.get("title")),
                     "text": ch.text,
                     "commercial_safe": comm_safe,
                     "terms_status": str(
@@ -1348,7 +1361,7 @@ def _iter_cad_records(
                         d.get("license_spdx") or ("IN-S52-1-q" if comm_safe else "CC-BY-NC-4.0")
                     ),
                     "source_id": str(d.get("source_id") or "cad_debates"),
-                    "source_url": str(d.get("source_url") or "https://eparlib.nic.in"),
+                    "source_url": _meta(d.get("source_url") or "https://eparlib.nic.in", 2048),
                     "text_sha256": ch.chunk_sha256,
                 }
             if state is not None:
@@ -1377,7 +1390,7 @@ def _iter_core_provisions_records(
         norm = normalize_legal_record(str(p.get("text") or p.get("title") or ""), doc_id=doc_id, metadata=p)
         if norm.blocked_by_publication_ban or not norm.cleaned_text:
             continue
-        short_name = str(p.get("short_name") or p.get("act_short") or act_id)
+        short_name = _meta(p.get("short_name") or p.get("act_short") or act_id, 128)
         category = str(
             p.get("category")
             or ("constitution" if short_name.lower() == "constitution" else "central_act")
@@ -1390,7 +1403,7 @@ def _iter_core_provisions_records(
             "category": category,
             "kind": str(p.get("kind") or "section"),
             "ref": ref,
-            "title": str(p.get("title") or ""),
+            "title": _meta(p.get("title")),
             "status": str(p.get("status") or "in_force"),
             "effective_date": str(p.get("effective_date") or p.get("commencement_date") or ""),
             "text": norm.cleaned_text,
@@ -1398,9 +1411,10 @@ def _iter_core_provisions_records(
             "terms_status": str(p.get("terms_status") or "cleared"),
             "license_spdx": str(p.get("license_spdx") or "CC-BY-4.0"),
             "source_id": str(p.get("source_id") or "vaquill_central_legislation"),
-            "source_url": str(
+            "source_url": _meta(
                 p.get("source_url")
-                or "https://oss-data-in.vaquill.ai/v2026.08.1/in_central_legislation.parquet"
+                or "https://oss-data-in.vaquill.ai/v2026.08.1/in_central_legislation.parquet",
+                2048,
             ),
             "text_sha256": norm.text_sha256,
         }

@@ -157,7 +157,16 @@ class PdfFetcher(Protocol):
         page_end: int | None = None,
         query: str | None = None,
         max_chars: int = 24_000,
+        enable_ocr: bool = True,
     ) -> JudgmentContent: ...
+
+    async def fetch_document_text(self, meta: JudgmentMeta) -> str | None:
+        """Return the full extracted document text for a publication-ban scan.
+
+        Implementations must enforce the page/byte caps. Callers treat any
+        exception as "cannot scan" and fail closed (metadata only).
+        """
+        ...
 
     async def aclose(self) -> None: ...
 

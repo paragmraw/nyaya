@@ -1185,6 +1185,11 @@
           },
           "title": "Summary",
           "type": "object"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
         }
       },
       "required": [
@@ -1987,6 +1992,11 @@
         "tool": {
           "title": "Tool",
           "type": "string"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
         }
       },
       "required": [

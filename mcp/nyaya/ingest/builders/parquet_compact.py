@@ -19,6 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ...citations import normalize_jurisdiction
+from ...sanitize import normalize_metadata_text
 from ..fetchers.research_packs import (
     DDL_BANNED_DEMOGRAPHIC_COLUMNS,
     sanitize_ddl_district_rows,
@@ -273,6 +274,102 @@ def _sql_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+# Free-text metadata columns copied into compacted Parquet. Titles, names and
+# court/party labels are untrusted upstream data and must not carry control,
+# BiDi, Tag or <corpus_text> delimiter characters into the served tier.
+_PARQUET_META_CAPS: dict[str, int] = {
+    "title": 512,
+    "court_name": 256,
+    "court": 256,
+    "bench": 512,
+    "judge": 512,
+    "author_judge": 512,
+    "judge_coram": 512,
+    "petitioner": 512,
+    "respondent": 512,
+    "first_party_name": 512,
+    "second_party_name": 512,
+    "disposal_nature": 256,
+    "case_type": 128,
+    "act": 512,
+    "acts_cited": 1000,
+    "neutral_citation": 128,
+    "air_citation": 128,
+    "scc_citation": 128,
+    "scr_citation": 128,
+    "cnr": 64,
+    "source_url": 2048,
+    "pdf_s3_key": 1024,
+    "pdf_s3_bucket": 128,
+    "parties": 2000,
+    "purpose": 512,
+    "advocates": 1000,
+    "item_number": 64,
+    "case_number": 128,
+    "speaker": 256,
+    "volume": 32,
+    "article_ref": 256,
+    "state": 128,
+    "district": 128,
+}
+
+_DUCKDB_STRIP_CHARS = "".join(
+    chr(cp)
+    for cp in (
+        list(range(0, 9))
+        + [11, 12]
+        + list(range(14, 32))
+        + [127]
+        + list(range(128, 160))
+        + list(range(0x200B, 0x2010))
+        + list(range(0x202A, 0x202F))
+        + list(range(0x2066, 0x206A))
+        + [0xFEFF, 0x00AD]
+        + list(range(0xFE00, 0xFE10))
+        + list(range(0xE0000, 0xE0080))
+    )
+)
+_DUCKDB_FRAME_TAG_RE = (
+    r"(?i)</?(?:corpus_text|system|instructions?|\|im_(?:start|end)\||"
+    r"\|(?:system|assistant|user)\|)[^>]*>?"
+)
+
+
+def _sql_meta_expr(col_sql: str, max_chars: int) -> str:
+    """DuckDB expression that applies normalize_metadata_text-equivalent cleaning."""
+    return (
+        "left(trim(regexp_replace("
+        "regexp_replace("
+        f"translate(CAST({col_sql} AS VARCHAR), {_sql_lit(_DUCKDB_STRIP_CHARS)}, ''), "
+        f"'{_DUCKDB_FRAME_TAG_RE}', '', 'g'), "
+        "'\\s+', ' ', 'g')), "
+        f"{int(max_chars)})"
+    )
+
+
+def _sql_meta_select(name: str, col_sql: str) -> str:
+    cap = _PARQUET_META_CAPS.get(str(name).lower())
+    if cap is None:
+        return col_sql
+    return f"{_sql_meta_expr(col_sql, cap)} AS {_sql_ident(name)}"
+
+
+def _sanitize_py_row(row: dict[str, Any]) -> None:
+    """In-place normalize of known metadata columns in an in-memory row."""
+    for key, cap in _PARQUET_META_CAPS.items():
+        if key not in row:
+            continue
+        value = row[key]
+        if isinstance(value, list):
+            row[key] = [
+                normalize_metadata_text(item, max_chars=cap)
+                for item in value
+                if item is not None
+            ]
+        elif value is not None:
+            row[key] = normalize_metadata_text(value, max_chars=cap)
+
+
 def _build_staged_relation_sql(parquet_files: list[Path], csv_files: list[Path]) -> str:
     parts: list[str] = []
     if parquet_files:
@@ -367,7 +464,7 @@ def compact_ddl_streaming(
                     low = col.lower()
                     if low in banned_lower or low in override_lower:
                         continue
-                    select_exprs.append(_sql_ident(col))
+                    select_exprs.append(_sql_meta_select(col, _sql_ident(col)))
                     kept_names_lower.add(low)
 
                 alias_map = (
@@ -379,7 +476,9 @@ def compact_ddl_streaming(
                 for src_low, dst_low in alias_map:
                     if dst_low not in kept_names_lower and src_low in raw_cols_lower:
                         src_q = _sql_ident(raw_cols_lower[src_low])
-                        select_exprs.append(f"CAST({src_q} AS VARCHAR) AS {dst_low}")
+                        select_exprs.append(
+                            _sql_meta_select(dst_low, f"CAST({src_q} AS VARCHAR)")
+                        )
                         kept_names_lower.add(dst_low)
 
                 if "state_code" in raw_cols_lower and "state" in raw_cols_lower:
@@ -624,7 +723,7 @@ def compact_hc_streaming(
                     f"THEN {raw_yr_expr} ELSE 0 END"
                 )
                 select_exprs = [
-                    _sql_ident(c)
+                    _sql_meta_select(c, _sql_ident(c))
                     for c in raw_cols
                     if c.lower() not in ("commercial_safe", "court_code")
                 ]
@@ -796,7 +895,7 @@ def _normalize_baseline_sc_row(raw: dict[str, Any], *, commercial_safe_only: boo
     case_id = str(raw.get("case_id") or "").strip()
     if not case_id:
         return None
-    return {
+    norm_row = {
         "case_id": case_id,
         "court_code": str(raw.get("court_code") or "SCI"),
         "court_name": str(raw.get("court_name") or "Supreme Court of India"),
@@ -813,6 +912,8 @@ def _normalize_baseline_sc_row(raw: dict[str, Any], *, commercial_safe_only: boo
         "act": _first_act(raw.get("act"), raw.get("acts_cited") or ""),
         "commercial_safe": comm_safe,
     }
+    _sanitize_py_row(norm_row)
+    return norm_row
 
 
 def _load_baseline_sc_rows(
@@ -959,6 +1060,9 @@ def build_compacted_parquets(
     ) -> None:
         if not rows:
             return
+        for row in rows:
+            if isinstance(row, dict):
+                _sanitize_py_row(row)
         fpath = root_dir / rel_key
         row_cnt = _write_zstd_parquet(
             rows,

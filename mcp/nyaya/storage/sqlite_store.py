@@ -19,7 +19,16 @@ from ..citations import (
     normalize_jurisdiction,
     parse_single_citation,
 )
-from ..exceptions import CommercialLicenseBlocked, NotFound, StorageUnavailable
+from ..exceptions import CommercialLicenseBlocked, InvalidFilter, NotFound, StorageUnavailable
+from ..limits import (
+    MAX_FILTER_LENGTH,
+    MAX_LIMIT,
+    MAX_OFFSET,
+    MAX_QUERY_LENGTH,
+    MAX_SCORING_TOKENS,
+    validate_string_list,
+    validate_text_length,
+)
 from ..models import (
     ActInfo,
     AmendmentRecord,
@@ -248,6 +257,9 @@ CREATE TABLE IF NOT EXISTS citation_edges (
     precedent_status TEXT NOT NULL DEFAULT 'unverified_automated'
                      CHECK (precedent_status IN ('verified_curated','unverified_automated')),
     treatment        TEXT,
+    commercial_safe  INTEGER NOT NULL DEFAULT 1,
+    source_id        TEXT,
+    license_spdx     TEXT,
     UNIQUE (from_id, to_id, relation)
 );
 CREATE INDEX IF NOT EXISTS idx_edges_from ON citation_edges(from_id, relation);
@@ -353,6 +365,54 @@ _INFLECTION_SUFFIXES: tuple[str, ...] = (
     "s",
 )
 _INFLECTION_ALT = "s|es|ed|ing|er|ly|ment|tion|sion|ity"
+
+
+_LIKE_ESCAPE_CHAR = "!"
+
+
+def _like_escape(value: str) -> str:
+    """Escape SQL LIKE metacharacters; use with ``ESCAPE '!'``."""
+    return (
+        value.replace(_LIKE_ESCAPE_CHAR, _LIKE_ESCAPE_CHAR * 2)
+        .replace("%", f"{_LIKE_ESCAPE_CHAR}%")
+        .replace("_", f"{_LIKE_ESCAPE_CHAR}_")
+    )
+
+
+def _legacy_edge_cs_predicate(alias: str = "citation_edges") -> str:
+    """SQL predicate for old databases with no ``citation_edges.commercial_safe``.
+
+    Require both endpoints to resolve to a commercial-safe provision/judgment so
+    an edge cannot launder non-commercial text under commercial-safe mode.
+    """
+    return (
+        " AND ("
+        f"({alias}.from_kind = 'provision' AND EXISTS (SELECT 1 FROM provisions p "
+        f"WHERE p.doc_id = {alias}.from_id AND p.commercial_safe = 1))"
+        f" OR ({alias}.from_kind = 'judgment' AND EXISTS (SELECT 1 FROM judgments_meta jm "
+        f"WHERE jm.case_id = {alias}.from_id AND jm.commercial_safe = 1))"
+        ")"
+        " AND ("
+        f"({alias}.to_kind = 'provision' AND EXISTS (SELECT 1 FROM provisions p2 "
+        f"WHERE p2.doc_id = {alias}.to_id AND p2.commercial_safe = 1))"
+        f" OR ({alias}.to_kind = 'judgment' AND EXISTS (SELECT 1 FROM judgments_meta jm2 "
+        f"WHERE jm2.case_id = {alias}.to_id AND jm2.commercial_safe = 1))"
+        ")"
+    )
+
+
+def _bounded_filter(value: str | None, field: str) -> str | None:
+    """Reject a free-text filter longer than the model-layer cap."""
+    if value is None:
+        return None
+    text = str(value)
+    if len(text) > MAX_FILTER_LENGTH:
+        raise InvalidFilter(
+            f"{field} too long ({len(text)} chars); maximum is {MAX_FILTER_LENGTH}.",
+            kind=field,
+            hint=f"Shorten {field} to at most {MAX_FILTER_LENGTH} characters.",
+        )
+    return text
 
 
 def _token_matches_boundary(tok: str, haystack: str) -> bool:
@@ -803,7 +863,7 @@ class SqliteStore:
         cs_only = self._effective_cs(commercial_safe_only)
         norm_juris = normalize_jurisdiction(jurisdiction)
         limit = max(1, min(int(limit), 200))
-        offset = max(0, int(offset))
+        offset = max(0, min(int(offset), MAX_OFFSET))
 
         if act is None:
             where = ["1=1"]
@@ -1096,7 +1156,7 @@ class SqliteStore:
             raise NotFound(f"Act {act!r} not found in corpus.", kind="act")
 
         limit = max(1, min(int(limit), 106))
-        offset = max(0, int(offset))
+        offset = max(0, min(int(offset), MAX_OFFSET))
         where = ["pa.target_act_id = ?"]
         params: list[Any] = [act_id]
         if ref is not None:
@@ -1237,60 +1297,70 @@ class SqliteStore:
         commercial_safe_only: bool | None = None,
     ) -> tuple[list[CitationEdgeRecord], int]:
         con = self._conn()
-        limit = max(1, min(int(limit), 100))
-        offset = max(0, int(offset))
+        limit = max(1, min(int(limit), MAX_LIMIT))
+        offset = max(0, min(int(offset), MAX_OFFSET))
+
+        edge_cols = self._table_columns(con, "citation_edges")
+        has_treatment = "treatment" in edge_cols
+        has_edge_cs = "commercial_safe" in edge_cols
+        has_source = "source_id" in edge_cols
+        cs_only = self._effective_cs(commercial_safe_only)
+        if cs_only:
+            cs_clause = (
+                " AND commercial_safe = 1" if has_edge_cs else _legacy_edge_cs_predicate()
+            )
+        else:
+            cs_clause = ""
 
         rel_clause = " AND relation = ?" if relation else ""
         rel_params: list[Any] = [relation] if relation else []
         if direction == "from":
             total = int(
                 con.execute(
-                    f"SELECT count(*) FROM citation_edges WHERE from_id = ?{rel_clause}",
+                    f"SELECT count(*) FROM citation_edges WHERE from_id = ?{cs_clause}{rel_clause}",
                     [doc_id, *rel_params],
                 ).fetchone()[0]
             )
             rows = con.execute(
-                f"SELECT * FROM citation_edges WHERE from_id = ?{rel_clause} "
+                f"SELECT * FROM citation_edges WHERE from_id = ?{cs_clause}{rel_clause} "
                 "ORDER BY coalesce(from_year, 0) DESC, edge_id LIMIT ? OFFSET ?",
                 [doc_id, *rel_params, limit, offset],
             ).fetchall()
         elif direction == "to":
             total = int(
                 con.execute(
-                    f"SELECT count(*) FROM citation_edges WHERE to_id = ?{rel_clause}",
+                    f"SELECT count(*) FROM citation_edges WHERE to_id = ?{cs_clause}{rel_clause}",
                     [doc_id, *rel_params],
                 ).fetchone()[0]
             )
             rows = con.execute(
-                f"SELECT * FROM citation_edges WHERE to_id = ?{rel_clause} "
+                f"SELECT * FROM citation_edges WHERE to_id = ?{cs_clause}{rel_clause} "
                 "ORDER BY coalesce(from_year, 0) DESC, edge_id LIMIT ? OFFSET ?",
                 [doc_id, *rel_params, limit, offset],
             ).fetchall()
         else:
             from_cnt = int(
                 con.execute(
-                    f"SELECT count(*) FROM citation_edges WHERE from_id = ?{rel_clause}",
+                    f"SELECT count(*) FROM citation_edges WHERE from_id = ?{cs_clause}{rel_clause}",
                     [doc_id, *rel_params],
                 ).fetchone()[0]
             )
             to_cnt = int(
                 con.execute(
-                    f"SELECT count(*) FROM citation_edges WHERE to_id = ? AND from_id != ?{rel_clause}",
+                    f"SELECT count(*) FROM citation_edges WHERE to_id = ? AND from_id != ?{cs_clause}{rel_clause}",
                     [doc_id, doc_id, *rel_params],
                 ).fetchone()[0]
             )
             total = from_cnt + to_cnt
             rows = con.execute(
                 "SELECT * FROM ("
-                f"SELECT * FROM citation_edges WHERE from_id = ?{rel_clause} "
+                f"SELECT * FROM citation_edges WHERE from_id = ?{cs_clause}{rel_clause} "
                 "UNION ALL "
-                f"SELECT * FROM citation_edges WHERE to_id = ? AND from_id != ?{rel_clause}"
+                f"SELECT * FROM citation_edges WHERE to_id = ? AND from_id != ?{cs_clause}{rel_clause}"
                 ") ORDER BY coalesce(from_year, 0) DESC, edge_id LIMIT ? OFFSET ?",
                 [doc_id, *rel_params, doc_id, doc_id, *rel_params, limit, offset],
             ).fetchall()
 
-        edge_cols = self._table_columns(con, "citation_edges")
-        has_treatment = "treatment" in edge_cols
         prov_ids: list[str] = []
         for r in rows:
             if r["from_kind"] == "provision":
@@ -1299,10 +1369,47 @@ class SqliteStore:
                 prov_ids.append(str(r["to_id"]))
         prov_refs = self._provision_refs_for_ids(con, prov_ids)
 
+        # Load each edge's own source provenance so callers do not relabel an
+        # edge with the queried provision's (possibly different) license.
+        src_prov: dict[str, SourceProvenance] = {}
+        if has_source:
+            src_ids = sorted(
+                {
+                    str(r["source_id"])
+                    for r in rows
+                    if "source_id" in r.keys() and r["source_id"]
+                }
+            )
+            for start in range(0, len(src_ids), 500):
+                chunk = src_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for s in con.execute(
+                    f"SELECT * FROM sources WHERE source_id IN ({placeholders})", chunk
+                ).fetchall():
+                    terms_raw = str(s["terms_status"])
+                    terms: TermsStatus = (
+                        terms_raw  # type: ignore[assignment]
+                        if terms_raw
+                        in ("cleared", "attribution_required", "non_commercial_only", "upstream_unknown")
+                        else "cleared"
+                    )
+                    src_prov[str(s["source_id"])] = SourceProvenance(
+                        source_id=str(s["source_id"]),
+                        source_name=str(s["name"]),
+                        source_url=str(s["url"]),
+                        license_spdx=str(s["license_spdx"]),
+                        commercial_safe=bool(s["commercial_safe"]),
+                        terms_status=terms,
+                        as_of=_parse_date(s["as_of"]) or Date(2026, 11, 22),
+                    )
+
         records: list[CitationEdgeRecord] = []
         for r in rows:
             from_ref = prov_refs.get(str(r["from_id"])) if r["from_kind"] == "provision" else None
             to_ref = prov_refs.get(str(r["to_id"])) if r["to_kind"] == "provision" else None
+            edge_source_id = (
+                str(r["source_id"]) if has_source and r["source_id"] else None
+            )
             records.append(
                 CitationEdgeRecord(
                     from_id=str(r["from_id"]),
@@ -1318,6 +1425,7 @@ class SqliteStore:
                     treatment=r["treatment"] if has_treatment else None,
                     from_ref=from_ref,
                     to_ref=to_ref,
+                    provenance=src_prov.get(edge_source_id) if edge_source_id else None,
                 )
             )
         return records, total
@@ -1601,7 +1709,7 @@ class SqliteStore:
         con = self._conn()
         cs_only = self._effective_cs(commercial_safe_only)
         limit = max(1, min(int(limit), 25))
-        offset = max(0, int(offset))
+        offset = max(0, min(int(offset), MAX_OFFSET))
 
         cited_by_total = int(
             con.execute(
@@ -1727,6 +1835,10 @@ class SqliteStore:
     ) -> list[StatuteHit]:
         con = self._conn()
         cs_only = self._effective_cs(commercial_safe_only)
+        query = validate_text_length(query, MAX_QUERY_LENGTH, field="query")
+        limit = max(1, min(int(limit), MAX_LIMIT))
+        offset = max(0, min(int(offset), MAX_OFFSET))
+        max_fetch = MAX_OFFSET + MAX_LIMIT
         norm_juris = normalize_jurisdiction(jurisdiction)
         all_tokens, content_tokens = _extract_fts_tokens(query)
         if not all_tokens:
@@ -1780,7 +1892,7 @@ class SqliteStore:
                 return []
             return con.execute(sql, [expr, *base_params, q_limit, q_offset]).fetchall()
 
-        distinct_content = _distinct_lower(content_tokens)
+        distinct_content = _distinct_lower(content_tokens)[:MAX_SCORING_TOKENS]
         q_lower = query.lower()
         q_bigrams = [
             f"{distinct_content[i]} {distinct_content[i + 1]}"
@@ -1800,7 +1912,7 @@ class SqliteStore:
                 s += 24.0 if r["kind"] == "article" else 3.0
             title_str = str(r["title"] or "").lower()
             _, raw_title_toks = _extract_fts_tokens(title_str)
-            title_toks = _distinct_lower(raw_title_toks)
+            title_toks = _distinct_lower(raw_title_toks)[:MAX_SCORING_TOKENS]
             if len(title_toks) >= 2:
                 matched_t = sum(
                     1
@@ -1828,7 +1940,7 @@ class SqliteStore:
             rows = _run_fts(fts_expr, limit, offset)
         elif len(distinct_content) == 2:
             and_expr = _fts_query(query, exact_phrase=False, operator="AND", max_tokens=8)
-            raw_rows = _run_fts(and_expr, max(50, limit + offset), 0)
+            raw_rows = _run_fts(and_expr, min(max(50, limit + offset), max_fetch), 0)
             scored = sorted(
                 ((_score_row(r, in_and=True), -len(str(r["ref"] or "")), r) for r in raw_rows),
                 key=lambda x: (x[0], x[1]),
@@ -1840,9 +1952,9 @@ class SqliteStore:
         else:
             need = limit + offset
             and_expr = _fts_query(query, exact_phrase=False, operator="AND", max_tokens=8)
-            and_rows = _run_fts(and_expr, max(50, need * 3), 0)
+            and_rows = _run_fts(and_expr, min(max(50, need * 3), max_fetch), 0)
             or_expr = _fts_query(query, exact_phrase=False, operator="OR", max_tokens=16)
-            or_candidates = _run_fts(or_expr, max(need * 10, 400), 0)
+            or_candidates = _run_fts(or_expr, min(max(need * 10, 400), max_fetch), 0)
             min_required = _multitoken_min_required(len(distinct_content))
             and_ids = {str(r["doc_id"]) for r in and_rows}
             seen_ids: set[str] = set()
@@ -1927,6 +2039,16 @@ class SqliteStore:
     ) -> list[JudgmentCard]:
         con = self._conn()
         cs_only = self._effective_cs(commercial_safe_only)
+        query = validate_text_length(query, MAX_QUERY_LENGTH, field="query") or None
+        court_values = validate_string_list(court, field="court") if court is not None else []
+        judge = _bounded_filter(judge, "judge")
+        author_judge = _bounded_filter(author_judge, "author_judge")
+        party = _bounded_filter(party, "party")
+        disposal_nature = _bounded_filter(disposal_nature, "disposal_nature")
+        case_type = _bounded_filter(case_type, "case_type")
+        limit = max(1, min(int(limit), MAX_LIMIT))
+        offset = max(0, min(int(offset), MAX_OFFSET))
+        max_fetch = MAX_OFFSET + MAX_LIMIT
 
         where = ["1=1"]
         params: list[Any] = []
@@ -1948,23 +2070,28 @@ class SqliteStore:
             db_tier = tier_map.get(tier, tier)
             where.append("jm.tier = ?")
             params.append(db_tier)
-        if court:
-            c_list = [court] if isinstance(court, str) else list(court)
+        if court_values:
             c_clauses = []
-            for c in c_list:
+            for c in court_values:
                 for variant in court_code_variants(c):
-                    c_clauses.append("(lower(jm.court_code) = lower(?) OR lower(jm.court_name) LIKE ?)")
-                    params.extend([variant, f"%{variant.lower()}%"])
+                    c_clauses.append(
+                        "(lower(jm.court_code) = lower(?) OR lower(jm.court_name) LIKE ? ESCAPE '!')"
+                    )
+                    params.extend([variant, f"%{_like_escape(variant.lower())}%"])
             where.append("(" + " OR ".join(c_clauses) + ")")
         if judge:
-            where.append("lower(coalesce(jm.judge_coram,'')) LIKE ?")
-            params.append(f"%{judge.strip().lower()}%")
+            where.append("lower(coalesce(jm.judge_coram,'')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(judge.strip().lower())}%")
         if author_judge:
-            where.append("lower(coalesce(jm.author_judge,'')) LIKE ?")
-            params.append(f"%{author_judge.strip().lower()}%")
+            where.append("lower(coalesce(jm.author_judge,'')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(author_judge.strip().lower())}%")
         if party:
-            plike = f"%{party.strip().lower()}%"
-            where.append("(lower(coalesce(jm.petitioner,'')) LIKE ? OR lower(coalesce(jm.respondent,'')) LIKE ? OR lower(jm.title) LIKE ?)")
+            plike = f"%{_like_escape(party.strip().lower())}%"
+            where.append(
+                "(lower(coalesce(jm.petitioner,'')) LIKE ? ESCAPE '!' "
+                "OR lower(coalesce(jm.respondent,'')) LIKE ? ESCAPE '!' "
+                "OR lower(jm.title) LIKE ? ESCAPE '!')"
+            )
             params.extend([plike, plike, plike])
         if min_bench_strength is not None:
             where.append("coalesce(jm.bench_strength, 0) >= ?")
@@ -1976,11 +2103,11 @@ class SqliteStore:
             where.append("jm.year <= ?")
             params.append(int(year_to))
         if disposal_nature:
-            where.append("lower(coalesce(jm.disposal_nature,'')) LIKE ?")
-            params.append(f"%{disposal_nature.strip().lower()}%")
+            where.append("lower(coalesce(jm.disposal_nature,'')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(disposal_nature.strip().lower())}%")
         if case_type:
-            where.append("lower(coalesce(jm.case_type,'')) LIKE ?")
-            params.append(f"%{case_type.strip().lower()}%")
+            where.append("lower(coalesce(jm.case_type,'')) LIKE ? ESCAPE '!'")
+            params.append(f"%{_like_escape(case_type.strip().lower())}%")
 
         has_structured_filter = any(
             [court, judge, author_judge, party, min_bench_strength is not None, disposal_nature, case_type]
@@ -1988,9 +2115,11 @@ class SqliteStore:
         j_tokens: list[str] = []
         if query and not has_structured_filter:
             _, raw_j_tokens = _extract_fts_tokens(query)
-            j_tokens = _distinct_lower(raw_j_tokens)
+            j_tokens = _distinct_lower(raw_j_tokens)[:MAX_SCORING_TOKENS]
         apply_trap_filter = len(j_tokens) >= 4
-        fetch_limit = max(limit * 4, 100) if apply_trap_filter else limit
+        fetch_limit = (
+            min(max(limit * 4, 100), max_fetch) if apply_trap_filter else limit
+        )
         fetch_offset = 0 if apply_trap_filter else offset
 
         rows = con.execute(

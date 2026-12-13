@@ -13,6 +13,7 @@ Hardened against:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import math
 import threading
@@ -32,24 +33,80 @@ _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 DEFAULT_MAX_KEYS = 50_000
 
 
+def _peer_is_trusted(peer: str, cidrs: tuple[str, ...]) -> bool:
+    """Return True when the socket peer is inside a configured proxy network."""
+    if not cidrs:
+        # Explicit opt-in with no CIDR allowlist: trust the peer because the
+        # operator configured a proxy hop count; safe by default because hops
+        # default to 0 and this branch requires an explicit setting.
+        return True
+    try:
+        address = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    for cidr in cidrs:
+        try:
+            if address in ipaddress.ip_network(cidr, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _get_remote_address(
     request: Request,
     *,
     trusted_proxy_hops: int | None = None,
+    trust_proxy_headers: bool | None = None,
+    trusted_proxy_cidrs: tuple[str, ...] | None = None,
 ) -> str:
-    """Extract the client IP using right-most trusted proxy hop from X-Forwarded-For."""
+    """Extract the client IP, honouring X-Forwarded-For only from a trusted proxy.
+
+    Defaults are fail-safe: hops=0 means the header is ignored and the socket
+    peer is the key. When a deployment explicitly configures one or more proxy
+    hops, the header is honoured only if the immediate peer is in the configured
+    proxy CIDRs and the header carries at least that many entries. A shorter
+    chain is ignored instead of clamping to the attacker-controlled left-most
+    element.
+    """
+    settings = get_rate_limit_settings()
     hops = (
-        get_rate_limit_settings().trusted_proxy_hops
+        settings.trusted_proxy_hops
         if trusted_proxy_hops is None
         else max(0, int(trusted_proxy_hops))
     )
+    trust_headers = (
+        (settings.trust_proxy_headers or hops > 0)
+        if trust_proxy_headers is None
+        else bool(trust_proxy_headers)
+    )
+    cidrs = (
+        settings.trusted_proxy_cidrs
+        if trusted_proxy_cidrs is None
+        else tuple(trusted_proxy_cidrs)
+    )
+    peer = request.client.host if request.client else "unknown"
+
+    if hops <= 0 or not trust_headers:
+        return peer
+
     forwarded = request.headers.get("x-forwarded-for")
-    if forwarded and hops > 0:
-        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
-        if parts:
-            idx = max(0, len(parts) - hops)
-            return parts[idx]
-    return request.client.host if request.client else "unknown"
+    if not forwarded:
+        return peer
+    parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+    if len(parts) < hops:
+        return peer
+    if not _peer_is_trusted(peer, cidrs):
+        log.warning(
+            "Ignoring X-Forwarded-For from untrusted peer %s (not in trusted proxy CIDRs)",
+            peer,
+        )
+        return peer
+    candidate = parts[len(parts) - hops]
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return peer
 
 
 class RateLimitDecision(NamedTuple):
@@ -185,7 +242,11 @@ class RateLimitMiddleware:
         mcp_per_min: int = 30,
         analytics_per_min: int = 20,
         chat_per_min: int = 15,
+        heavy_per_min: int = 20,
+        health_per_min: int = 120,
         trusted_proxy_hops: int | None = None,
+        trust_proxy_headers: bool | None = None,
+        trusted_proxy_cidrs: tuple[str, ...] | None = None,
         backend: RateLimitBackend | None = None,
     ) -> None:
         self.app = app
@@ -193,43 +254,65 @@ class RateLimitMiddleware:
         self.mcp_per_min = mcp_per_min
         self.analytics_per_min = analytics_per_min
         self.chat_per_min = chat_per_min
+        self.heavy_per_min = heavy_per_min
+        self.health_per_min = health_per_min
         self.trusted_proxy_hops = trusted_proxy_hops
+        self.trust_proxy_headers = trust_proxy_headers
+        self.trusted_proxy_cidrs = trusted_proxy_cidrs
         self._backend = backend or InMemoryBackend()
         self._fallback = InMemoryBackend()
         self._redis_failed = False
 
     def _is_mcp_request(self, request: Request) -> bool:
         return (
-            "/mcp" in request.url.path or request.url.path == "/api/audit-brief"
+            "/mcp" in request.url.path
+            or request.url.path in ("/api/audit-brief", "/api/mcp-preview/call")
         ) and request.method == "POST"
 
     def _is_analytics_request(self, request: Request) -> bool:
         return request.url.path.startswith("/api/analytics")
 
+    def _is_heavy_request(self, request: Request) -> bool:
+        """Cold-tier judgment reads are charged to the heavy bucket."""
+        if request.url.path != "/api/judgments":
+            return False
+        tier = (request.query_params.get("tier") or "supreme_court").strip().lower()
+        return tier in {"hc", "high_court", "tribunal", "district", "district_court", "all"}
+
     def _is_chat_request(self, request: Request) -> bool:
         return request.url.path.startswith("/preview") and request.method == "POST"
+
+    def _is_health_request(self, request: Request) -> bool:
+        return request.url.path == "/health"
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         request = Request(scope)
-        ip = _get_remote_address(request, trusted_proxy_hops=self.trusted_proxy_hops)
-
-        if request.url.path == "/health":
-            await self.app(scope, receive, send)
-            return
+        ip = _get_remote_address(
+            request,
+            trusted_proxy_hops=self.trusted_proxy_hops,
+            trust_proxy_headers=self.trust_proxy_headers,
+            trusted_proxy_cidrs=self.trusted_proxy_cidrs,
+        )
 
         if not request.headers.get("x-forwarded-for") and ip in _LOOPBACK:
             await self.app(scope, receive, send)
             return
 
-        if self._is_chat_request(request):
+        if self._is_health_request(request):
+            bucket = "health"
+            limit = self.health_per_min
+        elif self._is_chat_request(request):
             bucket = "chat"
             limit = self.chat_per_min
         elif self._is_analytics_request(request):
             bucket = "analytics"
             limit = self.analytics_per_min
+        elif self._is_heavy_request(request):
+            bucket = "heavy"
+            limit = self.heavy_per_min
         elif self._is_mcp_request(request):
             bucket = "mcp"
             limit = self.mcp_per_min
@@ -387,16 +470,23 @@ def register_rate_limiting(app: Any) -> None:
         mcp_per_min=settings.mcp_per_min,
         analytics_per_min=settings.analytics_per_min,
         chat_per_min=settings.chat_per_min,
+        heavy_per_min=settings.heavy_per_min,
+        health_per_min=settings.health_per_min,
         trusted_proxy_hops=settings.trusted_proxy_hops,
+        trust_proxy_headers=settings.trust_proxy_headers,
+        trusted_proxy_cidrs=settings.trusted_proxy_cidrs,
         backend=backend,
     )
 
     log.info(
         "Rate limiting enabled: %d req/min/IP (reads), %d req/min/IP (MCP), "
-        "%d req/min/IP (analytics), %d req/min/IP (chat), %d byte body cap",
+        "%d req/min/IP (analytics), %d req/min/IP (heavy), %d req/min/IP (chat), "
+        "%d req/min/IP (health), %d byte body cap",
         settings.read_per_min,
         settings.mcp_per_min,
         settings.analytics_per_min,
+        settings.heavy_per_min,
         settings.chat_per_min,
+        settings.health_per_min,
         settings.body_size_max_bytes,
     )

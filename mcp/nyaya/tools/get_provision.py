@@ -6,6 +6,7 @@ from datetime import date as Date
 from typing import Any
 
 from ..exceptions import InvalidFilter, NotFound
+from ..limits import MAX_FILTER_LENGTH, validate_text_length
 from ..models import PointInTimeMeta, ProvisionResponse, StatutoryLink
 from ..storage import get_backend
 from ._error import structured_errors
@@ -13,10 +14,24 @@ from ._util import (
     apply_point_in_time,
     effective_commercial_safe,
     ensure_framed,
+    frame_metadata,
     parse_optional_date,
     resolve_act_and_ref,
     run_sync,
+    validate_citation_inputs,
 )
+
+
+def _frame_optional(
+    value: str | None,
+    *,
+    doc_id: str,
+    provenance,
+    max_chars: int = 512,
+) -> str | None:
+    if not value:
+        return value
+    return frame_metadata(value, doc_id=doc_id, provenance=provenance, max_chars=max_chars)
 
 
 def get_provision(
@@ -30,6 +45,8 @@ def get_provision(
     commercial_safe_only: bool = False,
 ) -> ProvisionResponse:
     """Fetch a single statutory section, Constitution article/schedule, CPC order/rule, or regulation."""
+    validate_citation_inputs(act=act, ref=ref, citation=citation, section=section)
+    validate_text_length(jurisdiction, MAX_FILTER_LENGTH, field="jurisdiction")
     as_of_date = parse_optional_date(as_of, field="as_of")
     backend = get_backend()
     cs_only = effective_commercial_safe(commercial_safe_only)
@@ -96,16 +113,23 @@ def get_provision(
 
     return ProvisionResponse(
         act=rec.act,
-        act_full_name=rec.act_full_name,
+        act_full_name=frame_metadata(
+            rec.act_full_name,
+            doc_id=rec.doc_id,
+            provenance=rec.provenance,
+            max_chars=512,
+        ),
         jurisdiction=rec.jurisdiction,
         kind=rec.kind,
         ref=rec.ref,
         requested_sub_ref=req_sub,
         sub_ref_found=sub_found,
-        title=rec.title,
+        title=_frame_optional(rec.title, doc_id=rec.doc_id, provenance=rec.provenance),
         chapter_num=rec.chapter_num,
-        chapter_title=rec.chapter_title,
-        part=rec.part,
+        chapter_title=_frame_optional(
+            rec.chapter_title, doc_id=rec.doc_id, provenance=rec.provenance
+        ),
+        part=_frame_optional(rec.part, doc_id=rec.doc_id, provenance=rec.provenance, max_chars=256),
         text=ensure_framed(raw_text, doc_id=rec.doc_id, provenance=rec.provenance),
         validity=validity,
         top_links=framed_links,

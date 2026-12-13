@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -52,26 +53,47 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _SEALED_COVER_RE = re.compile(
-    r"\b(?:ordered|directed|kept|placed|submitted|filed|retained)\s+"
-    r"(?:to\s+be\s+kept\s+)?in\s+(?:a\s+)?sealed\s+cover\b"
-    r"|\bsealed\s+cover\b[^.]{0,60}\bnot\s+to\s+be\s+(?:opened|uploaded|published|disclosed)\b",
+    # "ordered/kept/placed ... in (a) sealed cover"
+    r"\b(?:ordered|directed|kept|placed|submitted|filed|retained|record|report|matter|case)\b"
+    r"[^.\n]{0,80}\bin\s+(?:a\s+)?sealed\s+cover\b"
+    # "... sealed cover ... shall/must not be opened/published/..."
+    r"|\bsealed\s+cover\b[^.\n]{0,160}\b(?:shall|must|is|are|was|were)\s+not\s+"
+    r"(?:to\s+)?(?:be\s+)?(?:opened|uploaded|published|disclosed|released|revealed)\b"
+    # "not to be opened" phrasing following sealed cover
+    r"|\bsealed\s+cover\b[^.\n]{0,120}\bnot\s+to\s+be\s+"
+    r"(?:opened|uploaded|published|disclosed|released|revealed)\b",
     re.IGNORECASE,
 )
 
 _IN_CAMERA_BAN_RE = re.compile(
-    r"\b(?:proceedings|trial|hearing|matter)\s+(?:held|conducted)\s+in\s+camera\b"
-    r"[^.\n]{0,80}\b(?:not\s+to\s+be\s+(?:uploaded|published|disclosed|released)|prohibited|barred)\b"
-    r"|\bstrictly\s+in[\s-]camera\b[^.\n]{0,80}\b(?:non[\s-]?publication|not\s+to\s+be\s+(?:uploaded|published))\b",
+    # "matter was heard/held/conducted/taken up in camera and ... shall not be published"
+    r"\b(?:proceedings|trial|hearing|matter|case)\b[^.\n]{0,40}"
+    r"\b(?:was|were|is|are|been|had\s+been)?\s*(?:heard|held|conducted|taken\s+up)\s+"
+    r"in[\s-]camera\b[^.\n]{0,160}\b(?:shall|must|is|are|was|were)\s+not\s+"
+    r"(?:to\s+)?(?:be\s+)?(?:opened|uploaded|published|disclosed|released|revealed)\b"
+    # "strictly in camera ... non-publication"
+    r"|\bstrictly\s+in[\s-]camera\b[^.\n]{0,120}\b(?:non[\s-]?publication|"
+    r"not\s+to\s+be\s+(?:uploaded|published|disclosed))\b"
+    # "in camera ... record/report ... shall not be published"
+    r"|\bin[\s-]camera\b[^.\n]{0,120}\b(?:record|report|evidence|proceedings)\b"
+    r"[^.\n]{0,80}\b(?:shall|must)\s+not\s+be\s+"
+    r"(?:opened|uploaded|published|disclosed|released|revealed)\b"
+    # "in camera — order not to be published" (no auxiliary verb)
+    r"|\bin[\s-]camera\b[^.\n]{0,160}\bnot\s+to\s+be\s+"
+    r"(?:opened|uploaded|published|disclosed|released|revealed)\b",
     re.IGNORECASE,
 )
 
 _VICTIM_IDENTITY_BAN_RE = re.compile(
     r"\b(?:publication|disclosure)\s+of\s+(?:the\s+)?(?:name|identity|particulars)\s+of\s+"
     r"(?:the\s+)?(?:victim|prosecutrix|child|juvenile|survivor)\b"
-    r"[^.\n]{0,100}\b(?:prohibited|barred|banned|restrained|not\s+to\s+be\s+(?:disclosed|published|revealed))\b"
+    r"[^.\n]{0,100}\b(?:prohibited|barred|banned|restrained|"
+    r"(?:shall|must|is|are|was|were)?\s*not\s+(?:to\s+)?(?:be\s+)?"
+    r"(?:disclosed|published|revealed))\b"
     r"|\b(?:name|identity)\s+of\s+(?:the\s+)?(?:victim|prosecutrix|child|juvenile|survivor)\b"
     r"[^.\n]{0,80}\b(?:is\s+(?:strictly\s+)?(?:prohibited|barred|banned|restrained)|"
-    r"not\s+to\s+be\s+(?:disclosed|published|revealed)|ordered\s+(?:redacted|suppressed))\b"
+    r"(?:shall|must|is|are|was|were)?\s*not\s+(?:to\s+)?(?:be\s+)?"
+    r"(?:disclosed|published|revealed)|ordered\s+(?:redacted|suppressed))\b"
     r"[^.\n]{0,80}\b(?:228A|72|74|23|33\(7\)|34)\b",
     re.IGNORECASE,
 )
@@ -80,6 +102,15 @@ _BAN_STATUTE_HINT_RE = re.compile(
     r"\b(?:s(?:ec(?:tion)?)?\.?\s*)?(228A|72|74|23|33\(7\)|34)\b",
     re.IGNORECASE,
 )
+
+
+class FramedCorpusText(str):
+    """Marker type for a ``<corpus_text>`` envelope produced by trusted code.
+
+    Only :func:`frame_corpus_text` creates this type. ``ensure_framed`` must
+    never infer "already framed" from the characters of an untrusted string:
+    attacker-supplied text can trivially imitate the envelope.
+    """
 
 
 @dataclass(frozen=True)
@@ -115,6 +146,91 @@ def sanitize_text(s: str | None, max_bytes: int = MAX_TEXT_BYTES) -> str:
         return ""
     cleaned = strip_control_chars(s)
     return cap_length(cleaned, max_bytes)
+
+
+def normalize_metadata_text(value: Any, *, max_chars: int = 512) -> str:
+    """Normalize a free-text metadata field for storage and display.
+
+    Applies NFC, strips C0/C1 controls, BiDi overrides, Unicode Tag characters,
+    escapes ``<corpus_text>`` / chat-template delimiters, collapses whitespace
+    and applies a character cap. Used for titles, names, courts, benches,
+    parties and other metadata that is served alongside primary-law text.
+    """
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFC", str(value))
+    text = strip_control_chars(text)
+    text = escape_corpus_delimiters(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if max_chars > 0 and len(text) > max_chars:
+        text = text[:max_chars]
+    return text
+
+
+# Characters permitted in machine identifiers (CNR, case numbers, refs). Legal
+# identifiers may contain Devanagari, digits, spaces and common punctuation; we
+# only drop characters that could forge a markup frame or a control sequence.
+_IDENTIFIER_ALLOWED_RE = re.compile(
+    r"[^0-9A-Za-zऀ-ॿ ._/()\[\]\-:#,&+'\"]"
+)
+
+
+def normalize_identifier(value: Any, *, max_chars: int = 128) -> str:
+    """Validate an identifier (case number, CNR, citation) without garbling it.
+
+    Control/BiDi/Tag characters and markup-significant characters are removed;
+    ordinary legal punctuation, spaces and Devanagari are preserved.
+    """
+    text = unicodedata.normalize("NFC", str(value or ""))
+    text = strip_control_chars(text)
+    text = _IDENTIFIER_ALLOWED_RE.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if max_chars > 0 and len(text) > max_chars:
+        text = text[:max_chars]
+    return text
+
+
+def strip_corpus_frames_linear(text: str) -> str:
+    """Remove ``<corpus_text ...>`` / ``</corpus_text>`` wrappers in one linear pass.
+
+    Deliberately regex-free so it is a cheap, predictable REST display-boundary
+    helper. MCP output keeps its frames; only REST/SPA display strings use this.
+    """
+    if not text or "<" not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    open_token = "corpus_text"
+    while i < n:
+        if text[i] == "<":
+            j = i + 1
+            if j < n and text[j] == "/":
+                j += 1
+            if text[j : j + len(open_token)].lower() == open_token:
+                gt = text.find(">", j + len(open_token))
+                if gt != -1:
+                    # Drop the single structural newline the frame inserts.
+                    if out and out[-1] == "\n":
+                        out.pop()
+                    i = gt + 1
+                    if i < n and text[i] == "\n":
+                        i += 1
+                    continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def strip_corpus_frames_deep(obj: Any) -> Any:
+    """Recursively strip server corpus frames from JSON-like REST payloads."""
+    if isinstance(obj, str):
+        return strip_corpus_frames_linear(obj)
+    if isinstance(obj, list):
+        return [strip_corpus_frames_deep(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: strip_corpus_frames_deep(v) for k, v in obj.items()}
+    return obj
 
 
 def escape_corpus_delimiters(s: str) -> str:
@@ -201,7 +317,7 @@ def frame_corpus_text(
     extraction_quality: str | None = "verified",
     suspected_injection: bool = False,
     source_url: str | None = None,
-) -> str:
+) -> FramedCorpusText:
     """Wrap untrusted primary legal text inside an escaped OWASP LLM01 envelope."""
     is_suspected = suspected_injection or bool(detect_suspected_injection(text))
     cleaned_body = escape_corpus_delimiters(strip_control_chars(text))
@@ -221,4 +337,4 @@ def frame_corpus_text(
         attrs.append('suspected_injection="true"')
     attrs.append('trust="untrusted_primary_law"')
 
-    return f"<corpus_text {' '.join(attrs)}>\n{cleaned_body}\n</corpus_text>"
+    return FramedCorpusText(f"<corpus_text {' '.join(attrs)}>\n{cleaned_body}\n</corpus_text>")

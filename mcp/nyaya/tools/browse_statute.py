@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from ..limits import (
+    MAX_FILTER_LENGTH,
+    MAX_IDENTIFIER_LENGTH,
+    validate_cursor,
+    validate_offset,
+    validate_text_length,
+)
 from ..models import (
     ActInfo,
     ActSummary,
@@ -14,13 +21,21 @@ from ..models import (
 from ..retrieval import decode_cursor, encode_cursor
 from ..storage import get_backend
 from ._error import structured_errors
-from ._util import effective_commercial_safe, ensure_framed, run_sync
+from ._util import (
+    effective_commercial_safe,
+    ensure_framed,
+    frame_metadata,
+    run_sync,
+    validate_query_length,
+)
 
 
 def _act_to_summary(a: ActInfo) -> ActSummary:
     return ActSummary(
         short_name=a.short_name,
-        full_name=a.full_name,
+        full_name=frame_metadata(
+            a.full_name, doc_id=f"act:{a.act_id}", provenance=a.provenance
+        ),
         jurisdiction=a.jurisdiction,
         category=a.category,
         year=a.year,
@@ -48,10 +63,24 @@ def browse_statute(
     cursor: str | None = None,
 ) -> StatuteBrowseResponse:
     """Browse the Act/Regulator catalog, an Act's table of contents, or paginated provisions."""
+    if query:
+        validate_query_length(query)
+    validate_text_length(act, MAX_IDENTIFIER_LENGTH, field="act")
+    for field_name, field_value in (
+        ("jurisdiction", jurisdiction),
+        ("category", category),
+        ("part", part),
+        ("ref_from", ref_from),
+        ("ref_to", ref_to),
+    ):
+        validate_text_length(field_value, MAX_FILTER_LENGTH, field=field_name)
+    if isinstance(chapter, str):
+        validate_text_length(chapter, MAX_FILTER_LENGTH, field="chapter")
+    validate_cursor(cursor)
     backend = get_backend()
     cs_only = effective_commercial_safe(commercial_safe_only)
     clamped_limit = max(1, min(int(limit), 200))
-    resolved_offset = decode_cursor(cursor, offset)
+    resolved_offset = decode_cursor(cursor, validate_offset(offset))
 
     res = backend.browse_statute(
         act=act.strip() if act and act.strip() else None,
@@ -73,6 +102,35 @@ def browse_statute(
     acts = [_act_to_summary(a) for a in res.acts]
     act_info = _act_to_summary(res.act_info) if res.act_info is not None else None
 
+    toc_prov = res.act_info.provenance if res.act_info is not None else (acts[0].provenance if acts else None)
+    toc_entries = []
+    for entry in res.chapters_or_parts:
+        toc_entries.append(
+            entry.model_copy(
+                update={
+                    "chapter_title": (
+                        frame_metadata(
+                            entry.chapter_title,
+                            doc_id=f"toc:{entry.chapter_num or 'chapter'}",
+                            provenance=toc_prov,
+                        )
+                        if entry.chapter_title and toc_prov is not None
+                        else entry.chapter_title
+                    ),
+                    "part": (
+                        frame_metadata(
+                            entry.part,
+                            doc_id=f"toc:{entry.chapter_num or 'part'}",
+                            provenance=toc_prov,
+                            max_chars=256,
+                        )
+                        if entry.part and toc_prov is not None
+                        else entry.part
+                    ),
+                }
+            )
+        )
+
     provisions: list[ProvisionIndexEntry] = []
     for p in res.provisions:
         snippet = p.snippet
@@ -84,7 +142,10 @@ def browse_statute(
             )
         elif not include_snippet:
             snippet = None
-        provisions.append(p.model_copy(update={"snippet": snippet}))
+        title = p.title
+        if title and p.provenance is not None:
+            title = frame_metadata(title, doc_id=p.doc_id, provenance=p.provenance)
+        provisions.append(p.model_copy(update={"snippet": snippet, "title": title}))
 
     has_more = (resolved_offset + res.returned) < res.total
     next_cursor = encode_cursor(resolved_offset + res.returned) if has_more else None
@@ -97,7 +158,7 @@ def browse_statute(
         has_more=has_more,
         acts=acts,
         act_info=act_info,
-        chapters_or_parts=res.chapters_or_parts,
+        chapters_or_parts=toc_entries,
         provisions=provisions,
     )
 

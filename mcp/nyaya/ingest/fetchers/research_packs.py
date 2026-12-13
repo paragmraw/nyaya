@@ -30,7 +30,7 @@ from ..lockfile import (
     load_and_validate_lockfile,
 )
 from ..state import IngestState
-from .http import SafeHttpFetcher
+from .http import SafeHttpFetcher, SecurityError
 
 DDL_BANNED_DEMOGRAPHIC_COLUMNS = frozenset(
     {
@@ -44,6 +44,38 @@ DDL_BANNED_DEMOGRAPHIC_COLUMNS = frozenset(
         "petitioner_caste",
     }
 )
+
+# Zip-bomb bounds for untrusted research archives (F82). These are generous for
+# the ~5 GiB DDL bundle while still bounding disk/CPU from a high-ratio archive.
+MAX_ZIP_MEMBERS = 10_000
+MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
+MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 12 * 1024 * 1024 * 1024
+MAX_ZIP_COMPRESSION_RATIO = 250.0
+
+# Sources whose fetches must resolve to an immutable revision / pinned digest.
+PIN_MANAGED_SOURCE_IDS = frozenset(
+    {
+        "ildc",
+        "opennyai_legal_nlp",
+        "overthelex_decisions",
+        "india_public_courts",
+    }
+)
+
+
+def safe_int(value: Any) -> int | None:
+    """Coerce an untrusted scalar to ``int`` without raising."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        value = text
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 RESEARCH_SOURCE_IDS: tuple[str, ...] = (
     "justicehub_khoj",
@@ -204,6 +236,30 @@ class ResearchPacksFetcher:
             )
         return self.lockfile.get_source(source_id)
 
+    @staticmethod
+    def _pinned_url(entry: SourceEntry, target_url: str, *, explicit: bool) -> str:
+        """Rewrite a mutable HF ``resolve/main`` URL to the pinned commit.
+
+        Explicit caller URLs (tests, user overrides) are left untouched; the
+        configured source URI is always resolved to its immutable revision when
+        one is pinned.
+        """
+        if explicit or not entry.revision:
+            return target_url
+        if "/resolve/main/" in target_url:
+            return target_url.replace(
+                "/resolve/main/", f"/resolve/{entry.revision}/", 1
+            )
+        return target_url
+
+    @staticmethod
+    def _pin_for_filename(entry: SourceEntry, fname: str) -> str | None:
+        for key in (fname, Path(fname).name):
+            value = entry.file_sha256.get(key)
+            if value:
+                return value
+        return entry.sha256
+
     def fetch_source(
         self,
         source_id: str,
@@ -217,11 +273,15 @@ class ResearchPacksFetcher:
         fixture: bool = False,
     ) -> ResearchFetchResult:
         entry = self.get_source_entry(source_id)
-        target_url = url or entry.uri
-        sha_to_check = expected_sha256 if expected_sha256 is not None else (entry.sha256 if verify_sha256 else None)
-        fname = Path(urlsplit(target_url).path).name
-        if not fname or "." not in fname:
-            fname = f"{source_id}.json"
+        target_url = self._pinned_url(entry, url or entry.uri, explicit=url is not None)
+        raw_name = Path(urlsplit(target_url).path).name
+        is_artifact = bool(raw_name) and "." in raw_name
+        fname = raw_name if is_artifact else f"{source_id}.json"
+        sha_to_check = (
+            expected_sha256
+            if expected_sha256 is not None
+            else (self._pin_for_filename(entry, fname) if verify_sha256 else None)
+        )
 
         resolved_dir: Path | None = None
         if dest_dir is not None:
@@ -259,6 +319,21 @@ class ResearchPacksFetcher:
                 dest_path=dest_path,
                 sha256=digest,
                 byte_count=len(payload),
+            )
+
+        explicit_url = url is not None
+        has_immutable_revision = bool(
+            entry.revision or entry.dataset_revisions or entry.pin_source
+        )
+        if (
+            verify_sha256
+            and source_id in PIN_MANAGED_SOURCE_IDS
+            and not sha_to_check
+            and (explicit_url or not has_immutable_revision)
+        ):
+            raise SecurityError(
+                f"Source {source_id!r} is not pinned to an immutable revision/sha256 "
+                "in sources.lock.yaml; refusing mutable upstream content."
             )
 
         if self.state is not None and sha_to_check and dest_path is not None and dest_path.is_file():
@@ -344,14 +419,34 @@ class ResearchPacksFetcher:
         return found
 
     @staticmethod
-    def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> list[Path]:
-        """Extract ``.parquet``, ``.csv``, ``.json``, ``.jsonl`` safely (zip-slip guarded)."""
+    def _safe_extract_zip(
+        archive_path: Path,
+        dest_dir: Path,
+        *,
+        max_members: int = MAX_ZIP_MEMBERS,
+        max_member_bytes: int = MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES,
+        max_total_bytes: int = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+        max_ratio: float = MAX_ZIP_COMPRESSION_RATIO,
+    ) -> list[Path]:
+        """Extract supported members safely, bounding zip-slip and zip bombs.
+
+        Enforces a member-count cap, a per-member uncompressed byte cap, a total
+        uncompressed byte cap and a compression-ratio cap while streaming (so a
+        high-ratio archive cannot fill the runner's disk).
+        """
         extracted: list[Path] = []
         root = dest_dir.resolve()
+        total_written = 0
+        member_count = 0
         with zipfile.ZipFile(archive_path, "r") as zf:
             for member in zf.infolist():
                 if member.is_dir():
                     continue
+                member_count += 1
+                if member_count > max_members:
+                    raise ValueError(
+                        f"Zip archive has too many members (> {max_members})"
+                    )
                 rel = Path(member.filename)
                 if rel.is_absolute() or ".." in rel.parts:
                     raise ValueError(f"Unsafe zip member path {member.filename!r}")
@@ -360,16 +455,54 @@ class ResearchPacksFetcher:
                     raise ValueError(f"Zip member escapes target directory: {member.filename!r}")
                 if target.suffix.lower() not in {".parquet", ".csv", ".json", ".jsonl"}:
                     continue
+
+                declared_size = int(member.file_size)
+                if declared_size > max_member_bytes:
+                    raise ValueError(
+                        f"Zip member {member.filename!r} declares {declared_size} "
+                        f"uncompressed bytes (> {max_member_bytes})"
+                    )
+                if declared_size > 0:
+                    compress_size = int(member.compress_size)
+                    if compress_size <= 0 or declared_size / compress_size > max_ratio:
+                        raise ValueError(
+                            f"Zip member {member.filename!r} exceeds compression ratio cap "
+                            f"({max_ratio})"
+                        )
+                if total_written + declared_size > max_total_bytes:
+                    raise ValueError(
+                        f"Zip archive exceeds total uncompressed byte cap ({max_total_bytes})"
+                    )
+
                 target.parent.mkdir(parents=True, exist_ok=True)
                 tmp_target = target.with_suffix(target.suffix + ".part")
+                written = 0
                 try:
                     with zf.open(member, "r") as src, tmp_target.open("wb") as dst:
                         while chunk := src.read(65536):
+                            written += len(chunk)
+                            if written > max_member_bytes:
+                                raise ValueError(
+                                    f"Zip member {member.filename!r} exceeded per-member "
+                                    f"uncompressed cap ({max_member_bytes})"
+                                )
+                            if total_written + written > max_total_bytes:
+                                raise ValueError(
+                                    "Zip archive exceeded total uncompressed byte cap "
+                                    f"({max_total_bytes})"
+                                )
                             dst.write(chunk)
+                    compress_size = int(member.compress_size)
+                    if written > 0 and (compress_size <= 0 or written / compress_size > max_ratio):
+                        raise ValueError(
+                            f"Zip member {member.filename!r} exceeded compression ratio cap "
+                            f"({max_ratio})"
+                        )
                     tmp_target.replace(target)
                 except Exception:
                     tmp_target.unlink(missing_ok=True)
                     raise
+                total_written += written
                 extracted.append(target)
         return extracted
 
@@ -444,7 +577,16 @@ class ResearchPacksFetcher:
         fixture: bool = False,
     ) -> ResearchFetchResult:
         """Sync ``therajasekhar/india-public-courts`` ``data/courts.parquet`` from HuggingFace."""
-        target_url = url or INDIA_PUBLIC_COURTS_URL
+        entry = self.lockfile.get_source("india_public_courts")
+        target_url = self._pinned_url(
+            entry, url or INDIA_PUBLIC_COURTS_URL, explicit=url is not None
+        )
+        fname = Path(urlsplit(target_url).path).name or "courts.parquet"
+        sha_to_check = (
+            expected_sha256
+            if expected_sha256 is not None
+            else self._pin_for_filename(entry, fname)
+        )
         raw_dir = Path(work_dir) / "raw" / "india_public_courts"
         dest_path = raw_dir / "courts.parquet"
 
@@ -453,7 +595,7 @@ class ResearchPacksFetcher:
                 source_id="india_public_courts",
                 uri=target_url,
                 dest_path=dest_path,
-                sha256=expected_sha256 or "",
+                sha256=sha_to_check or "",
                 dry_run=True,
             )
 
@@ -488,10 +630,16 @@ class ResearchPacksFetcher:
                 byte_count=len(payload),
             )
 
+        if not sha_to_check:
+            raise SecurityError(
+                "Source 'india_public_courts' has no pinned sha256 in sources.lock.yaml; "
+                "refusing mutable upstream content."
+            )
+
         digest = self.http_fetcher.download_to_file(
             target_url,
             dest_path,
-            expected_sha256=expected_sha256,
+            expected_sha256=sha_to_check,
         )
         return ResearchFetchResult(
             source_id="india_public_courts",
@@ -677,8 +825,8 @@ class ResearchPacksFetcher:
             item["text"] = text
             item["source_id"] = "ildc"
             item["source_url"] = str(item.get("source_url") or entry.uri)
-            if item.get("year") is not None and str(item["year"]).strip() != "":
-                item["year"] = int(item["year"])
+            if item.get("year") is not None:
+                item["year"] = safe_int(item["year"])
             normalized.append(item)
         return tag_ildc_research_rows(normalized)
 

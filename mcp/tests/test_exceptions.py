@@ -1,4 +1,4 @@
-"""Unit tests for the canonical 9 v2 ``NyayaError`` hierarchy."""
+"""Unit tests for the canonical 10 v2 ``NyayaError`` hierarchy."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from nyaya.exceptions import (
     NotFound,
     NyayaError,
     PdfFetchError,
+    PermissionDenied,
     QueryTimeout,
     QueryTooBroad,
     StorageUnavailable,
@@ -19,6 +20,7 @@ from nyaya.exceptions import (
 )
 
 EXPECTED_CODES = {
+    "permission_denied": PermissionDenied,
     "not_found": NotFound,
     "ambiguous_reference": AmbiguousReference,
     "text_unavailable_metadata_only": TextUnavailableMetadataOnly,
@@ -31,8 +33,8 @@ EXPECTED_CODES = {
 }
 
 
-def test_exact_9_nyaya_error_subclasses() -> None:
-    """Exactly 9 canonical NyayaError subclasses exist."""
+def test_exact_10_nyaya_error_subclasses() -> None:
+    """Exactly 10 canonical NyayaError subclasses exist."""
     subclasses = set(NyayaError.__subclasses__())
     assert subclasses == set(EXPECTED_CODES.values())
     assert {cls.code for cls in subclasses} == set(EXPECTED_CODES.keys())

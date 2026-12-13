@@ -7,14 +7,18 @@ from collections.abc import Sequence
 from datetime import date as Date
 from typing import Any, Literal
 
+from ..auth import is_http_request, operator_authenticated
 from ..citations import canonicalize_court
 from ..config import get_settings
+from ..exceptions import PermissionDenied
+from ..limits import MAX_FILTER_LENGTH, validate_text_length
 from ..models import CauseListResponse, SourceProvenance
+from ..sanitize import normalize_identifier, normalize_metadata_text
 from ..storage import get_backend
 from ..storage.cause_list_store import CauseListEntry, CauseListStore, _is_valid_iso_date
 from ..storage.live_docket import get_live_docket_adapter
 from ._error import structured_errors
-from ._util import ensure_framed, parse_optional_date, run_sync
+from ._util import frame_metadata, parse_optional_date, run_sync
 
 _store_lock = threading.Lock()
 _cause_list_store: CauseListStore | None = None
@@ -53,36 +57,55 @@ def _entry_provenance(entry: CauseListEntry, *, source_mode: str, fallback_date:
 
 def _frame_entry(entry: CauseListEntry, *, source_mode: str, fallback_date: Date | None) -> CauseListEntry:
     prov = _entry_provenance(entry, source_mode=source_mode, fallback_date=fallback_date)
-    doc_base = f"causelist:{entry.court}:{entry.cause_list_date}:{entry.case_number or entry.item_number or 'item'}"
+    court = normalize_identifier(entry.court, max_chars=64) or normalize_metadata_text(
+        entry.court, max_chars=64
+    )
+    case_number = (
+        normalize_identifier(entry.case_number, max_chars=128) if entry.case_number else None
+    )
+    cnr = normalize_identifier(entry.cnr, max_chars=64) if entry.cnr else None
+    item_number = (
+        normalize_identifier(entry.item_number, max_chars=64) if entry.item_number else None
+    )
+    source_url = normalize_metadata_text(entry.source_url, max_chars=2048)
+    doc_base = f"causelist:{court}:{entry.cause_list_date}:{case_number or item_number or 'item'}"
 
     framed_parties = (
-        ensure_framed(entry.parties, doc_id=f"{doc_base}:parties", provenance=prov)
+        frame_metadata(entry.parties, doc_id=f"{doc_base}:parties", provenance=prov, max_chars=2000)
         if entry.parties
         else None
     )
     framed_purpose = (
-        ensure_framed(entry.purpose, doc_id=f"{doc_base}:purpose", provenance=prov)
+        frame_metadata(entry.purpose, doc_id=f"{doc_base}:purpose", provenance=prov)
         if entry.purpose
         else None
     )
     framed_bench = (
-        ensure_framed(entry.bench, doc_id=f"{doc_base}:bench", provenance=prov)
+        frame_metadata(entry.bench, doc_id=f"{doc_base}:bench", provenance=prov)
         if entry.bench
         else None
     )
     framed_judge = (
-        ensure_framed(entry.judge, doc_id=f"{doc_base}:judge", provenance=prov)
+        frame_metadata(entry.judge, doc_id=f"{doc_base}:judge", provenance=prov)
         if entry.judge
         else None
     )
     framed_advocates = [
-        ensure_framed(adv, doc_id=f"{doc_base}:adv{idx}", provenance=prov)
+        frame_metadata(adv, doc_id=f"{doc_base}:adv{idx}", provenance=prov, max_chars=256)
         for idx, adv in enumerate(entry.advocates)
         if adv
     ]
 
     return entry.model_copy(
         update={
+            # Court/case identifiers are validated and control-stripped, then
+            # served plain so downstream filtering keeps working; free-text
+            # prose is framed as untrusted corpus data.
+            "court": court,
+            "case_number": case_number,
+            "cnr": cnr,
+            "item_number": item_number,
+            "source_url": source_url,
             "parties": framed_parties,
             "purpose": framed_purpose,
             "bench": framed_bench,
@@ -117,6 +140,19 @@ def get_cause_list(
     limit: int = 25,
 ) -> CauseListResponse:
     """Search Supreme Court / High Court / Tribunal daily cause lists locally or via BYO live docket adapter."""
+    for field_name, value in (
+        ("court", court),
+        ("bench", bench),
+        ("judge", judge),
+        ("party", party),
+        ("advocate", advocate),
+        ("case_number", case_number),
+        ("cnr", cnr),
+    ):
+        if value:
+            validate_text_length(
+                str(value), MAX_FILTER_LENGTH, field=field_name
+            )
     parsed_date = parse_optional_date(date, field="date")
     date_str = parsed_date.isoformat() if parsed_date else None
     clamped_limit = max(1, min(int(limit), 100))
@@ -127,6 +163,21 @@ def get_cause_list(
     latest_date: str | None = None
 
     if live:
+        settings = get_settings()
+        if (
+            is_http_request.get()
+            and not operator_authenticated.get()
+            and not settings.live_docket_public
+        ):
+            raise PermissionDenied(
+                "live cause-list queries spend the operator's licensed docket credential "
+                "and are not open to anonymous HTTP callers.",
+                hint=(
+                    "Use the local cause-list store (live=false), or configure "
+                    "NYAYA_OPERATOR_API_KEY and send X-Nyaya-API-Key / Bearer, or set "
+                    "NYAYA_LIVE_DOCKET_PUBLIC=1 to accept anonymous use."
+                ),
+            )
         adapter = get_live_docket_adapter()
         raw_entries = adapter.search_cause_lists(
             court=court,
@@ -229,7 +280,10 @@ def get_cause_list(
         "entries": framed,
     }
     if "covered_forums" in CauseListResponse.model_fields:
-        response_kwargs["covered_forums"] = covered_forums
+        response_kwargs["covered_forums"] = [
+            normalize_identifier(forum, max_chars=64) or normalize_metadata_text(forum, max_chars=64)
+            for forum in covered_forums
+        ]
     if "latest_date" in CauseListResponse.model_fields:
         response_kwargs["latest_date"] = latest_date
     return CauseListResponse(**response_kwargs)

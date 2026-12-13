@@ -469,7 +469,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="core",
         help="Data pack to sync when running `nyaya-mcp sync`.",
     )
-    parser.add_argument("--host", default="0.0.0.0", help="HTTP bind host (default: 0.0.0.0).")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help=(
+            "HTTP bind host (default: 127.0.0.1). Use 0.0.0.0 only inside a "
+            "container or behind a trusted reverse proxy."
+        ),
+    )
     parser.add_argument("--port", type=int, default=None, help="HTTP bind port (default: PORT env or 8000).")
     return parser
 
@@ -552,8 +559,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         host=args.host,
         port=settings.port,
         log_level=settings.log_level.lower(),
-        timeout_keep_alive=30,
-        limit_concurrency=64,
+        timeout_keep_alive=10,
+        limit_concurrency=128,
     )
     return 0
 
