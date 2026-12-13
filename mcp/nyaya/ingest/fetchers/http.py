@@ -168,6 +168,10 @@ class SafeHttpFetcher:
         self._host_failures: dict[str, int] = {}
         self._open_circuits: set[str] = set()
 
+    def allows_domain(self, host: str) -> bool:
+        """Return ``True`` when ``host`` exactly matches an allowlisted domain."""
+        return host in self.allowed_domains
+
     def _get_client(self) -> httpx.Client:
         with self._client_lock:
             if self._client is None or self._client.is_closed:

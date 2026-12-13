@@ -572,7 +572,7 @@ class CadOfficialFetcher:
     def _is_archive_subdomain(self, host: str) -> bool:
         return (
             host == "archive.org" or host.endswith(".archive.org")
-        ) and "archive.org" in self.http_fetcher.allowed_domains
+        ) and self.http_fetcher.allows_domain("archive.org")
 
     def _fetcher_for_url(self, url: str) -> SafeHttpFetcher:
         parsed = urlsplit(url)

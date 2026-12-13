@@ -168,6 +168,13 @@ def test_lockfile_computes_commercial_safe_when_omitted() -> None:
     assert parsed_cs.commercial_safe is True
 
 
+def test_safe_http_fetcher_allows_domain_matches_exact_host_only() -> None:
+    fetcher = SafeHttpFetcher(allowed_domains=["archive.org"])
+    assert fetcher.allows_domain("archive.org") is True
+    assert fetcher.allows_domain("ia803108.us.archive.org") is False
+    assert fetcher.allows_domain("evilarchive.org") is False
+
+
 def test_safe_http_fetcher_blocks_cross_domain_redirect_and_verifies_sha256(
     tmp_path: Path,
 ) -> None:

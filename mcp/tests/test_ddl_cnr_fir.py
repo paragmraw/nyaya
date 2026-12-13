@@ -294,12 +294,11 @@ def test_research_packs_sync_ddl_courts_and_daksh(tmp_path: Path) -> None:
     daksh_sha = hashlib.sha256(daksh_csv_bytes).hexdigest()
 
     def _handler(req: httpx.Request) -> httpx.Response:
-        url_str = str(req.url)
-        if "therajasekhar/india-public-courts" in url_str:
+        if req.url.host == "huggingface.co" and "therajasekhar/india-public-courts" in req.url.path:
             return httpx.Response(200, content=courts_bytes)
-        if "dropbox.com" in url_str:
+        if req.url.host == "www.dropbox.com":
             return httpx.Response(200, content=ddl_zip_bytes)
-        if "dakshindia.org" in url_str:
+        if req.url.host == "www.dakshindia.org":
             return httpx.Response(200, content=daksh_csv_bytes)
         return httpx.Response(404)
 
