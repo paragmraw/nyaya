@@ -15,19 +15,16 @@ from nyaya import storage
 from nyaya.models import JudgmentContent, JudgmentExcerpt, JudgmentMeta
 from nyaya.storage.sqlite_store import SqliteStore
 from nyaya.tools.get_judgment import resolve_judgment_across_tiers
-from tests.fixtures.mini_corpus.builder import MINI_SQLITE_DDL, build_mini_corpus
+from tests.fixtures.mini_corpus.builder import MINI_SQLITE_DDL
+
+pytestmark = pytest.mark.slow
 
 vc_mod = importlib.import_module("nyaya.tools.verify_citations")
 
 
-@pytest.fixture(scope="module")
-def corpus_paths(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    return build_mini_corpus(tmp_path_factory.mktemp("perf_sqlite_corpus"))
-
-
 @pytest.fixture
-def sqlite_store(corpus_paths: dict[str, Path]):
-    store = SqliteStore(corpus_paths["sqlite"])
+def sqlite_store(mini_corpus_paths: dict[str, Path]):
+    store = SqliteStore(mini_corpus_paths["sqlite"])
     try:
         yield store
     finally:
@@ -327,8 +324,10 @@ def test_get_cross_refs_union_all_and_batched_provision_refs(tmp_path: Path) -> 
         store.close()
 
 
-def test_verify_citations_uses_count_helper_and_caches_within_call(corpus_paths: dict[str, Path]) -> None:
-    store = SqliteStore(corpus_paths["sqlite"])
+def test_verify_citations_uses_count_helper_and_caches_within_call(
+    mini_corpus_paths: dict[str, Path],
+) -> None:
+    store = SqliteStore(mini_corpus_paths["sqlite"])
     storage.set_backend(store)
     try:
         calls: list[str] = []
@@ -358,8 +357,10 @@ def test_verify_citations_uses_count_helper_and_caches_within_call(corpus_paths:
 
 
 @pytest.mark.asyncio
-async def test_verify_citations_pdf_candidates_concurrent(corpus_paths: dict[str, Path]) -> None:
-    store = SqliteStore(corpus_paths["sqlite"])
+async def test_verify_citations_pdf_candidates_concurrent(
+    mini_corpus_paths: dict[str, Path],
+) -> None:
+    store = SqliteStore(mini_corpus_paths["sqlite"])
     storage.set_backend(store)
 
     in_flight = 0
@@ -416,8 +417,10 @@ async def test_verify_citations_pdf_candidates_concurrent(corpus_paths: dict[str
         storage.close_all()
 
 
-def test_resolve_judgment_across_tiers_short_circuits_sc_citations(corpus_paths: dict[str, Path]) -> None:
-    store = SqliteStore(corpus_paths["sqlite"])
+def test_resolve_judgment_across_tiers_short_circuits_sc_citations(
+    mini_corpus_paths: dict[str, Path],
+) -> None:
+    store = SqliteStore(mini_corpus_paths["sqlite"])
     storage.set_backend(store)
 
     lance_calls: list[str] = []
@@ -480,9 +483,9 @@ def test_resolve_judgment_id_title_with_embedded_statute_citation(tmp_path: Path
 
 
 async def test_verify_citations_cache_hit_updates_parsed_dict(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
 ) -> None:
-    store = SqliteStore(corpus_paths["sqlite"])
+    store = SqliteStore(mini_corpus_paths["sqlite"])
     storage.set_backend(store)
     try:
         resp = await vc_mod.verify_citations(
@@ -500,10 +503,12 @@ async def test_verify_citations_cache_hit_updates_parsed_dict(
         storage.close_all()
 
 
-def test_sqlite_store_closed_guard_prevents_conn_leak(corpus_paths: dict[str, Path]) -> None:
+def test_sqlite_store_closed_guard_prevents_conn_leak(
+    mini_corpus_paths: dict[str, Path],
+) -> None:
     from nyaya.exceptions import StorageUnavailable
 
-    store = SqliteStore(corpus_paths["sqlite"])
+    store = SqliteStore(mini_corpus_paths["sqlite"])
     store.close()
     with pytest.raises(StorageUnavailable):
         store._conn()

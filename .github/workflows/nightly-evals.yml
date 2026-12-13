@@ -1,0 +1,97 @@
+name: Nightly Evals & Benchmarks
+
+on:
+  schedule:
+    - cron: "0 3 * * *"  # Daily at 03:00 UTC
+  workflow_dispatch:
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PYTHONUNBUFFERED: "1"
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.11.25"
+          enable-cache: true
+          prune-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --extra http --extra ingest --dev --locked
+
+      - name: Run golden retrieval eval
+        id: retrieval_eval
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/eval-logs"
+          uv run python eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus | tee "${{ runner.temp }}/eval-logs/retrieval-eval.log"
+
+      - name: Run new-pillar coverage & relevance eval
+        id: coverage_eval
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/eval-logs"
+          uv run python tests/eval_coverage_relevance.py | tee "${{ runner.temp }}/eval-logs/coverage-relevance.log"
+
+      - name: Run warm performance benchmarks
+        id: bench_perf
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/eval-logs"
+          uv run python tests/bench_performance.py | tee "${{ runner.temp }}/eval-logs/bench-performance.log"
+
+      - name: Write eval summary
+        if: always()
+        env:
+          OUTCOME_RETRIEVAL: ${{ steps.retrieval_eval.outcome }}
+          OUTCOME_COVERAGE: ${{ steps.coverage_eval.outcome }}
+          OUTCOME_BENCH: ${{ steps.bench_perf.outcome }}
+          LOG_DIR: ${{ runner.temp }}/eval-logs
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os
+          import pathlib
+
+          print("## Nightly Evals & Benchmarks Summary")
+          print(
+              "- **Outcomes:** "
+              f"retrieval_eval=`{os.environ.get('OUTCOME_RETRIEVAL', '')}`, "
+              f"coverage_relevance=`{os.environ.get('OUTCOME_COVERAGE', '')}`, "
+              f"bench_performance=`{os.environ.get('OUTCOME_BENCH', '')}`"
+          )
+          log_dir = pathlib.Path(os.environ.get("LOG_DIR", ""))
+          for title, fname in (
+              ("Golden Retrieval Eval", "retrieval-eval.log"),
+              ("Coverage & Relevance Eval", "coverage-relevance.log"),
+              ("Performance Benchmarks", "bench-performance.log"),
+          ):
+              path = log_dir / fname
+              if path.is_file():
+                  lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                  tail = "\n".join(lines[-25:])
+                  print(f"\n### {title}\n```text\n{tail}\n```")
+          PY
+
+      - name: Upload eval logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-eval-logs
+          path: ${{ runner.temp }}/eval-logs/*.log
+          if-no-files-found: ignore

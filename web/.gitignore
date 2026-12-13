@@ -38,3 +38,6 @@ next-env.d.ts
 
 # Playwright MCP session artifacts (local only).
 /.playwright-mcp/
+/coverage/
+/playwright-report/
+/test-results/

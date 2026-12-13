@@ -17,6 +17,7 @@ WORKFLOW_FILES = (
     "ci.yml",
     "security.yml",
     "release-pypi.yml",
+    "nightly-evals.yml",
 )
 
 
@@ -46,7 +47,7 @@ def _get_on_block(parsed: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 1. Node 24 GitHub Actions across all 5 workflows
+# 1. Node 24 GitHub Actions across all workflows
 # ---------------------------------------------------------------------------
 
 
@@ -214,13 +215,25 @@ def test_ingest_refresh_hardening_structure() -> None:
     assert "baseline-manifest.json" in raw
 
     # Split build steps with individual timeouts, strict shell, and required flags
-    required_ids = ("sync", "build_sqlite", "build_lance", "build_parquet", "gate", "publish")
+    required_ids = (
+        "sync",
+        "build_sqlite",
+        "build_lance",
+        "build_parquet",
+        "gate",
+        "retrieval_eval",
+        "publish",
+    )
     for step_id in required_ids:
         assert step_id in by_id, f"Missing step id {step_id!r} in ingest-refresh.yml"
         step = by_id[step_id]
         assert int(step.get("timeout-minutes", 0)) > 0, f"Step {step_id} missing timeout-minutes"
         run_script = str(step.get("run", ""))
         assert "set -euo pipefail" in run_script, f"Step {step_id} missing set -euo pipefail"
+
+    step_ids_in_order = [str(s["id"]) for s in steps if isinstance(s, dict) and "id" in s]
+    assert step_ids_in_order.index("gate") < step_ids_in_order.index("retrieval_eval")
+    assert step_ids_in_order.index("retrieval_eval") < step_ids_in_order.index("publish")
 
     assert int(by_id["sync"]["timeout-minutes"]) == 45
     assert "--summary-out" in str(by_id["sync"]["run"])
@@ -250,6 +263,14 @@ def test_ingest_refresh_hardening_structure() -> None:
     assert "--lance-tables" in gate_run
     assert "gate-report.json" in gate_run
 
+    eval_step = by_id["retrieval_eval"]
+    assert int(eval_step["timeout-minutes"]) == 15
+    assert "inputs.dry_run != true" in str(eval_step.get("if", ""))
+    eval_run = str(eval_step["run"])
+    assert "nyaya-core.sqlite" in eval_run
+    assert 'eval/retrieval_eval.py --fixture "$NYAYA_BUILD_DIR"' in eval_run
+    assert "retrieval-eval.txt" in eval_run
+
     assert int(by_id["publish"]["timeout-minutes"]) == 30
     pub_run = str(by_id["publish"]["run"])
     for secret_name in (
@@ -272,7 +293,14 @@ def test_ingest_refresh_hardening_structure() -> None:
     upload_step = upload_steps[0]
     assert "always()" in str(upload_step.get("if", ""))
     upload_paths = str((upload_step.get("with") or {}).get("path", ""))
-    for artifact_name in ("gate-report.json", "gate-pass.json", "sync-summary.json"):
+    assert "OUTCOME_EVAL" in raw
+    assert "${{ steps.retrieval_eval.outcome }}" in raw
+    for artifact_name in (
+        "gate-report.json",
+        "gate-pass.json",
+        "sync-summary.json",
+        "retrieval-eval.txt",
+    ):
         assert artifact_name in upload_paths
 
 
@@ -304,3 +332,107 @@ def test_cause_list_refresh_hardening_structure() -> None:
     assert "total_entries" in runs
     assert "error_items" in runs
     assert 'INPUT_FIXTURE" = "true"' in runs
+
+
+# ---------------------------------------------------------------------------
+# 5. CI Matrix, Packaging Smoke, Release Gate, Nightly Evals & .railway TS
+# ---------------------------------------------------------------------------
+
+
+def test_ci_workflow_matrix_packaging_web_and_docker_e2e() -> None:
+    _, ci_yml = _load_workflow("ci.yml")
+    jobs = ci_yml["jobs"]
+
+    python_runs = "\n".join(str(s.get("run", "")) for s in jobs["python"]["steps"])
+    assert "uv run mypy nyaya/ eval/" in python_runs
+    assert "uv run pytest -n auto --cov=nyaya" in python_runs
+    assert "uv run python scripts/export_schemas.py --check" in python_runs
+
+    matrix_job = jobs["python-matrix"]
+    assert matrix_job["strategy"]["fail-fast"] is False
+    includes = matrix_job["strategy"]["matrix"]["include"]
+    pairs = {(item["os"], str(item["python-version"])) for item in includes}
+    assert pairs == {
+        ("ubuntu-latest", "3.11"),
+        ("ubuntu-latest", "3.13"),
+        ("windows-latest", "3.12"),
+    }
+    matrix_runs = "\n".join(str(s.get("run", "")) for s in matrix_job["steps"])
+    assert "uv sync --extra http --extra ingest --dev" in matrix_runs
+    assert 'uv run pytest -n auto -m "not slow"' in matrix_runs
+
+    pkg_job = jobs["packaging-smoke"]
+    assert pkg_job["runs-on"] == "ubuntu-latest"
+    pkg_runs = "\n".join(str(s.get("run", "")) for s in pkg_job["steps"])
+    assert "uv build" in pkg_runs
+    assert "uv venv /tmp/pkg-smoke" in pkg_runs
+    assert "dist/*.whl" in pkg_runs
+    assert "/tmp/pkg-smoke/bin/nyaya-mcp" in pkg_runs
+    assert "tools/list" in pkg_runs
+    assert "len(tools) == 15" in pkg_runs
+
+    web_runs = "\n".join(str(s.get("run", "")) for s in jobs["web"]["steps"])
+    assert "npm run typecheck" in web_runs
+    assert "npm run test:ui:coverage" in web_runs
+    assert "../.railway" in web_runs
+    assert "tsc -p tsconfig.json --noEmit" in web_runs
+
+    docker_steps = jobs["docker"]["steps"]
+    docker_runs = "\n".join(str(s.get("run", "")) for s in docker_steps)
+    assert "npx playwright install --with-deps chromium" in docker_runs
+    assert "npm run test:e2e" in docker_runs
+    e2e_steps = [s for s in docker_steps if "npm run test:e2e" in str(s.get("run", ""))]
+    assert len(e2e_steps) == 1
+    assert (e2e_steps[0].get("env") or {}).get("PLAYWRIGHT_BASE_URL") == "http://127.0.0.1:8000"
+
+
+def test_release_pypi_verifies_built_wheel_before_publish() -> None:
+    _, rel_yml = _load_workflow("release-pypi.yml")
+    steps = rel_yml["jobs"]["publish-pypi"]["steps"]
+    build_idx = next(i for i, s in enumerate(steps) if "uv build" in str(s.get("run", "")))
+    verify_idx = next(i for i, s in enumerate(steps) if s.get("id") == "verify-wheel")
+    publish_idx = next(
+        i
+        for i, s in enumerate(steps)
+        if str(s.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")
+    )
+    assert build_idx < verify_idx < publish_idx
+    verify_run = str(steps[verify_idx].get("run", ""))
+    assert "uv venv /tmp/pkg-smoke" in verify_run
+    assert "dist/*.whl" in verify_run
+    assert "/tmp/pkg-smoke/bin/nyaya-mcp" in verify_run
+    assert "tools/list" in verify_run
+    assert "len(tools) == 15" in verify_run
+
+
+def test_nightly_evals_workflow_structure() -> None:
+    _, parsed = _load_workflow("nightly-evals.yml")
+    on_block = _get_on_block(parsed)
+    assert on_block["schedule"] == [{"cron": "0 3 * * *"}]
+    assert "workflow_dispatch" in on_block
+
+    eval_job = parsed["jobs"]["evals"]
+    steps = eval_job["steps"]
+    runs = "\n".join(str(s.get("run", "")) for s in steps)
+    assert "uv run python eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus" in runs
+    assert "uv run python tests/eval_coverage_relevance.py" in runs
+    assert "uv run python tests/bench_performance.py" in runs
+    assert "GITHUB_STEP_SUMMARY" in runs
+
+    upload_steps = [
+        s for s in steps if str(s.get("uses", "")) == "actions/upload-artifact@v7"
+    ]
+    assert len(upload_steps) == 1
+
+
+def test_railway_tsconfig_exists_and_is_strict() -> None:
+    tsconfig_path = REPO_ROOT / ".railway" / "tsconfig.json"
+    assert tsconfig_path.is_file(), f"Missing {tsconfig_path}"
+    cfg = json.loads(tsconfig_path.read_text(encoding="utf-8"))
+    co = cfg["compilerOptions"]
+    assert co["noEmit"] is True
+    assert co["moduleResolution"] == "bundler"
+    assert co["target"] == "ES2022"
+    assert co["skipLibCheck"] is True
+    assert co["strict"] is True
+    assert cfg["include"] == ["railway.ts"]

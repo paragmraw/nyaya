@@ -39,7 +39,9 @@ from nyaya.preview.mcp_bridge import (
     build_grounded_corpus_fallback,
 )
 from nyaya.server import create_http_app
-from tests.test_tools_contract import _build_rich_memory_backend
+from tests.conftest import _build_rich_memory_backend
+
+pytestmark = pytest.mark.integration
 
 
 def _build_chaos_backend():
@@ -459,7 +461,7 @@ async def test_chaos_08_one_slow_tool_times_out_while_sibling_succeeds(
 
     async def _slow_search(name: str, args: dict[str, Any], **kwargs: Any):
         if name == "search_statutes":
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(1.2)
         return await orig_call_tool(name, args, **kwargs)
 
     monkeypatch.setattr(mcp, "call_tool", _slow_search)
@@ -489,7 +491,7 @@ async def test_chaos_08_one_slow_tool_times_out_while_sibling_succeeds(
     settings = PreviewSettings(
         api_key="k",
         base_url="https://example.test/v1",
-        per_tool_timeout_s=0.15,
+        per_tool_timeout_s=0.45,
         turn_budget_s=60.0,
     )
     llm = OpenAICompatClient(settings, client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)))

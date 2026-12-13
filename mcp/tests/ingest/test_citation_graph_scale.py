@@ -13,6 +13,7 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from nyaya.ingest.builders.citation_graph import (
     build_citation_edges_for_corpus,
@@ -25,6 +26,8 @@ from nyaya.ingest.extract.citations import (
 )
 from nyaya.storage.sqlite_store import SCHEMA_DDL
 from tests.fixtures.mini_corpus.builder import make_minimal_pdf
+
+pytestmark = pytest.mark.slow
 
 
 def test_classify_citation_treatment_signals() -> None:

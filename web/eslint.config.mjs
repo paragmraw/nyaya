@@ -15,7 +15,15 @@ import jsxA11y from "eslint-plugin-jsx-a11y";
 const config = [
   ...next,
   {
-    ignores: ["node_modules/**", ".next/**", "out/**", "next-env.d.ts"],
+    ignores: [
+      "node_modules/**",
+      ".next/**",
+      "out/**",
+      "next-env.d.ts",
+      "coverage/**",
+      "playwright-report/**",
+      "test-results/**",
+    ],
   },
   {
     files: ["**/*.{ts,tsx}"],

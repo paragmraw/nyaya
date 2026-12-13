@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import duckdb
+import pytest
 
 from nyaya.ingest.builders.lance_fts import build_lance_fts_tables
 from nyaya.ingest.builders.parquet_compact import build_compacted_parquets
@@ -12,6 +13,8 @@ from nyaya.ingest.builders.sqlite_core import build_sqlite_core, create_mini_ing
 from nyaya.storage.lance_store import LanceStore
 from nyaya.storage.manifest import load_manifest, verify_partition_sha256
 from nyaya.storage.sqlite_store import SqliteStore
+
+pytestmark = pytest.mark.slow
 
 
 def test_builders_end_to_end_sqlite_lance_and_parquet(tmp_path: Path) -> None:

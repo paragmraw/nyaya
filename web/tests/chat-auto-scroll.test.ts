@@ -10,7 +10,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createAutoScroller, type ScrollElement } from "../src/lib/chat/auto-scroll";
 
-function fakeEl(): ScrollElement & { listeners: Map<string, (ev?: unknown) => void>; setTop: (n: number) => void } {
+function fakeEl(): ScrollElement & { listeners: Map<string, (ev?: unknown) => void> } {
   const el = {
     scrollHeight: 1000,
     scrollTop: 0,
@@ -23,7 +23,7 @@ function fakeEl(): ScrollElement & { listeners: Map<string, (ev?: unknown) => vo
       el.listeners.delete(type);
     },
   };
-  return el as unknown as typeof el;
+  return el;
 }
 
 function bottomOf(el: ReturnType<typeof fakeEl>): number {

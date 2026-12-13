@@ -25,6 +25,8 @@ from nyaya.storage.pdf_fetcher import (
 from nyaya.tools.get_judgments_batch import get_judgments_batch
 from tests.fixtures.mini_corpus.builder import make_minimal_pdf
 
+pytestmark = pytest.mark.slow
+
 
 def _prov() -> SourceProvenance:
     return SourceProvenance(

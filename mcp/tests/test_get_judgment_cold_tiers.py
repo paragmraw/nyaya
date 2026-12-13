@@ -31,7 +31,7 @@ from nyaya.storage.sqlite_store import SqliteStore
 from nyaya.tools.get_judgment import get_judgment, resolve_judgment_across_tiers
 from nyaya.tools.get_judgments_batch import get_judgments_batch
 from nyaya.tools.verify_citations import verify_citations
-from tests.fixtures.mini_corpus.builder import _write_zstd_parquet, build_mini_corpus
+from tests.fixtures.mini_corpus.builder import _write_zstd_parquet
 
 
 def _build_cold_tier_corpus(root: Path) -> dict[str, Path]:
@@ -716,8 +716,10 @@ def test_enrich_corpus_status_updates_as_of_from_manifest(
     assert enriched_newer.as_of == Date(2026, 12, 1)
 
 
-def test_resolve_judgment_across_tiers_handles_storage_unavailable(tmp_path: Path) -> None:
-    paths = build_mini_corpus(tmp_path / "mini")
+def test_resolve_judgment_across_tiers_handles_storage_unavailable(
+    mini_corpus_paths: dict[str, Path],
+) -> None:
+    paths = mini_corpus_paths
     storage.set_backend(InMemoryCorpusBackend.from_sample_data())
 
     class _BrokenLance:

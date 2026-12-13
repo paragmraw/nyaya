@@ -31,6 +31,39 @@ jobs:
       - name: Build distribution artifacts
         run: uv build
 
+      - name: Verify built wheel (zero extras stdio smoke test)
+        id: verify-wheel
+        env:
+          UV_PYTHON: "3.12"
+        run: |
+          set -euo pipefail
+          uv venv /tmp/pkg-smoke
+          uv pip install --python /tmp/pkg-smoke/bin/python dist/*.whl
+          TMP_DATA_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DATA_DIR" /tmp/pkg-smoke' EXIT
+          uv run --locked --extra ingest --no-dev python -m tests.fixtures.mini_corpus.builder "$TMP_DATA_DIR"
+          env -u NVIDIA_API_KEY -u OPENAI_API_KEY -u NYAYA_BUCKET_ENDPOINT /tmp/pkg-smoke/bin/python - <<PY
+          import json, subprocess
+          p = subprocess.Popen(
+              ['/tmp/pkg-smoke/bin/nyaya-mcp', '--transport', 'stdio', '--data-dir', '$TMP_DATA_DIR', '--no-download', '--offline-only'],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+          )
+          assert p.stdin and p.stdout and p.stderr
+          p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2024-11-05', 'capabilities': {}, 'clientInfo': {'name': 'release-smoke', 'version': '2.0'}}}) + '\n')
+          p.stdin.flush()
+          r1 = json.loads(p.stdout.readline())
+          assert r1.get('id') == 1 and 'result' in r1, r1
+          p.stdin.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}) + '\n' + json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}}) + '\n')
+          p.stdin.flush()
+          r2 = json.loads(p.stdout.readline())
+          tools = r2['result']['tools']
+          assert r2.get('id') == 2 and len(tools) == 15, f'expected 15 tools, got {len(tools)}'
+          p.stdin.close()
+          rc = p.wait(timeout=30)
+          assert rc == 0, f'nyaya-mcp exited with {rc}: {p.stderr.read()}'
+          print(f'OK: release wheel stdio smoke test passed ({len(tools)} tools)')
+          PY
+
       - name: Publish to PyPI via Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
         with:

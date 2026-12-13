@@ -13,17 +13,11 @@ from nyaya.models import JudgmentMeta, SourceProvenance
 from nyaya.storage import close_all, get_backend, set_backend
 from nyaya.storage.memory_backend import InMemoryCorpusBackend
 from nyaya.storage.sqlite_store import SqliteStore, _fts_query
-from tests.fixtures.mini_corpus.builder import build_mini_corpus
-
-
-@pytest.fixture(scope="module")
-def corpus_paths(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    return build_mini_corpus(tmp_path_factory.mktemp("sqlite_corpus"))
 
 
 @pytest.fixture
-def sqlite_store(corpus_paths: dict[str, Path]):
-    store = SqliteStore(corpus_paths["sqlite"])
+def sqlite_store(mini_corpus_paths: dict[str, Path]):
+    store = SqliteStore(mini_corpus_paths["sqlite"])
     try:
         yield store
     finally:

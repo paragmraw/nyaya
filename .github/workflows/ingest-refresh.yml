@@ -316,6 +316,18 @@ jobs:
             exit 1
           fi
 
+      - name: Run pre-publish retrieval eval
+        id: retrieval_eval
+        if: ${{ inputs.dry_run != true }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          if [ -f "$NYAYA_BUILD_DIR/nyaya-core.sqlite" ]; then
+            uv run --no-sync python eval/retrieval_eval.py --fixture "$NYAYA_BUILD_DIR" | tee "$NYAYA_BUILD_DIR/retrieval-eval.txt"
+          else
+            echo "::notice::Delta build without nyaya-core.sqlite; skipping pre-publish retrieval eval."
+          fi
+
       - name: Atomic blue/green publish
         id: publish
         if: ${{ inputs.dry_run != true && (github.event_name == 'schedule' || inputs.publish_target != 'none') }}
@@ -377,6 +389,7 @@ jobs:
           OUTCOME_LANCE: ${{ steps.build_lance.outcome }}
           OUTCOME_PARQUET: ${{ steps.build_parquet.outcome }}
           OUTCOME_GATE: ${{ steps.gate.outcome }}
+          OUTCOME_EVAL: ${{ steps.retrieval_eval.outcome }}
           OUTCOME_PUBLISH: ${{ steps.publish.outcome }}
         run: |
           set -euo pipefail
@@ -400,6 +413,7 @@ jobs:
               f"lance=`{os.environ.get('OUTCOME_LANCE', '')}`, "
               f"parquet=`{os.environ.get('OUTCOME_PARQUET', '')}`, "
               f"gate=`{os.environ.get('OUTCOME_GATE', '')}`, "
+              f"eval=`{os.environ.get('OUTCOME_EVAL', '')}`, "
               f"publish=`{os.environ.get('OUTCOME_PUBLISH', '')}`"
           )
           sync_path = build_dir / "sync-summary.json"
@@ -427,4 +441,5 @@ jobs:
             ${{ env.NYAYA_BUILD_DIR }}/gate-report.json
             ${{ env.NYAYA_BUILD_DIR }}/gate-pass.json
             ${{ env.NYAYA_BUILD_DIR }}/sync-summary.json
+            ${{ env.NYAYA_BUILD_DIR }}/retrieval-eval.txt
           if-no-files-found: ignore

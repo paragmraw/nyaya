@@ -7,10 +7,13 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pytest
 
 from nyaya.storage.duckdb_store import DuckDBStore
 from nyaya.storage.manifest import load_manifest
 from tests.fixtures.mini_corpus.builder import _write_zstd_parquet
+
+pytestmark = pytest.mark.slow
 
 
 def _make_hc_table(rows: list[dict[str, Any]], *, include_wide_col: bool = False) -> pa.Table:

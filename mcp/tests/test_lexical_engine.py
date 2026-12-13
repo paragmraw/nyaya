@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from nyaya.config import Settings
 from nyaya.models import JudgmentSearchQuery, StatuteSearchQuery
 from nyaya.retrieval import build_retrieval_engine
@@ -14,7 +12,6 @@ from nyaya.storage.duckdb_store import DuckDBStore
 from nyaya.storage.lance_store import LanceStore
 from nyaya.storage.manifest import load_manifest
 from nyaya.storage.sqlite_store import SqliteStore
-from tests.fixtures.mini_corpus.builder import build_mini_corpus
 
 
 def _make_settings(root: Path, cache: Path) -> Settings:
@@ -38,21 +35,16 @@ def _make_settings(root: Path, cache: Path) -> Settings:
     )
 
 
-@pytest.fixture(scope="module")
-def corpus_paths(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    return build_mini_corpus(tmp_path_factory.mktemp("lexical_corpus"))
-
-
 def test_exact_citation_top_3_floor_and_rrf_fusion(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
-    settings = _make_settings(corpus_paths["root"], tmp_path / "cache")
-    sqlite = SqliteStore(corpus_paths["sqlite"])
-    lance = LanceStore(local_dir=corpus_paths["lancedb"], offline_only=True)
+    settings = _make_settings(mini_corpus_paths["root"], tmp_path / "cache")
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
+    lance = LanceStore(local_dir=mini_corpus_paths["lancedb"], offline_only=True)
     duck = DuckDBStore(
-        manifest=load_manifest(corpus_paths["manifest"]),
-        base_dir=corpus_paths["root"],
+        manifest=load_manifest(mini_corpus_paths["manifest"]),
+        base_dir=mini_corpus_paths["root"],
         temp_dir=tmp_path / "duck_tmp",
         offline_only=True,
     )
@@ -78,12 +70,12 @@ def test_exact_citation_top_3_floor_and_rrf_fusion(
 
 
 def test_promote_definitions_boosts_definition_provisions(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
-    settings = _make_settings(corpus_paths["root"], tmp_path / "cache")
-    sqlite = SqliteStore(corpus_paths["sqlite"])
-    lance = LanceStore(local_dir=corpus_paths["lancedb"], offline_only=True)
+    settings = _make_settings(mini_corpus_paths["root"], tmp_path / "cache")
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
+    lance = LanceStore(local_dir=mini_corpus_paths["lancedb"], offline_only=True)
     engine = build_retrieval_engine(settings, sqlite, lance=lance)
     try:
         resp = engine.search_statutes(
@@ -102,15 +94,15 @@ def test_promote_definitions_boosts_definition_provisions(
 
 
 def test_pari_materia_equivalent_expansion_and_authority_ranking(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
-    settings = _make_settings(corpus_paths["root"], tmp_path / "cache")
-    sqlite = SqliteStore(corpus_paths["sqlite"])
-    lance = LanceStore(local_dir=corpus_paths["lancedb"], offline_only=True)
+    settings = _make_settings(mini_corpus_paths["root"], tmp_path / "cache")
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
+    lance = LanceStore(local_dir=mini_corpus_paths["lancedb"], offline_only=True)
     duck = DuckDBStore(
-        manifest=load_manifest(corpus_paths["manifest"]),
-        base_dir=corpus_paths["root"],
+        manifest=load_manifest(mini_corpus_paths["manifest"]),
+        base_dir=mini_corpus_paths["root"],
         temp_dir=tmp_path / "duck_tmp",
         offline_only=True,
     )
@@ -152,11 +144,11 @@ def test_pari_materia_equivalent_expansion_and_authority_ranking(
 
 
 def test_degraded_sources_when_lance_unavailable(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
-    settings = _make_settings(corpus_paths["root"], tmp_path / "cache")
-    sqlite = SqliteStore(corpus_paths["sqlite"])
+    settings = _make_settings(mini_corpus_paths["root"], tmp_path / "cache")
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
     missing_lance = LanceStore(local_dir=tmp_path / "missing_lancedb", offline_only=True)
     engine = build_retrieval_engine(settings, sqlite, lance=missing_lance)
     try:
@@ -184,12 +176,12 @@ def test_paragraph_bm25_ranking() -> None:
 
 
 def test_lance_state_and_regulator_exact_match_ranks_first(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
-    settings = _make_settings(corpus_paths["root"], tmp_path / "cache")
-    sqlite = SqliteStore(corpus_paths["sqlite"])
-    lance = LanceStore(local_dir=corpus_paths["lancedb"], offline_only=True)
+    settings = _make_settings(mini_corpus_paths["root"], tmp_path / "cache")
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
+    lance = LanceStore(local_dir=mini_corpus_paths["lancedb"], offline_only=True)
     engine = build_retrieval_engine(settings, sqlite, lance=lance)
     try:
         mofa_resp = engine.search_statutes(
@@ -219,12 +211,12 @@ def test_lance_state_and_regulator_exact_match_ranks_first(
 
 
 def test_lance_multitoken_guard_rejects_single_token_noise_keeps_real_queries(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
     """Out-of-corpus queries that OR-match only 1 token in LanceDB are filtered out, while real queries remain."""
-    settings = _make_settings(corpus_paths["root"], tmp_path / "cache")
-    sqlite = SqliteStore(corpus_paths["sqlite"])
+    settings = _make_settings(mini_corpus_paths["root"], tmp_path / "cache")
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
 
     class _NoisyLanceStore:
         def search_state_regulators(self, query: str, **_kwargs):
@@ -246,7 +238,7 @@ def test_lance_multitoken_guard_rejects_single_token_noise_keeps_real_queries(
             return []
 
     noisy_engine = build_retrieval_engine(settings, sqlite, lance=_NoisyLanceStore())  # type: ignore[arg-type]
-    real_lance = LanceStore(local_dir=corpus_paths["lancedb"], offline_only=True)
+    real_lance = LanceStore(local_dir=mini_corpus_paths["lancedb"], offline_only=True)
     real_engine = build_retrieval_engine(settings, sqlite, lance=real_lance)
     try:
         noise_resp = noisy_engine.search_statutes(
@@ -269,7 +261,7 @@ def test_lance_multitoken_guard_rejects_single_token_noise_keeps_real_queries(
 
 
 def test_p0_shorthand_precision_dedup_and_landmark_ranking(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
     from datetime import date as Date
@@ -352,12 +344,12 @@ def test_p0_shorthand_precision_dedup_and_landmark_ranking(
     assert ranked[0].case_id == "sc:landmark"
 
     # 4. Precision traps on search_statutes & search_judgments + CNR deduplication
-    settings = _make_settings(corpus_paths["root"], tmp_path / "cache")
-    sqlite = SqliteStore(corpus_paths["sqlite"])
-    lance = LanceStore(local_dir=corpus_paths["lancedb"], offline_only=True)
+    settings = _make_settings(mini_corpus_paths["root"], tmp_path / "cache")
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
+    lance = LanceStore(local_dir=mini_corpus_paths["lancedb"], offline_only=True)
     duck = DuckDBStore(
-        manifest=load_manifest(corpus_paths["manifest"]),
-        base_dir=corpus_paths["root"],
+        manifest=load_manifest(mini_corpus_paths["manifest"]),
+        base_dir=mini_corpus_paths["root"],
         temp_dir=tmp_path / "duck_tmp_p0",
         offline_only=True,
     )
@@ -391,7 +383,7 @@ def test_p0_shorthand_precision_dedup_and_landmark_ranking(
 
 
 def test_hc_display_name_strict_anticipatory_bail_and_court_interleaving(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
     from datetime import date as Date
@@ -531,11 +523,12 @@ def test_hc_display_name_strict_anticipatory_bail_and_court_interleaving(
     import shutil
     import sqlite3
 
-    settings = _make_settings(corpus_paths["root"], tmp_path / "cache")
+    settings = _make_settings(mini_corpus_paths["root"], tmp_path / "cache")
     local_sqlite = tmp_path / "nyaya_test.sqlite"
-    shutil.copy2(corpus_paths["sqlite"], local_sqlite)
+    shutil.copy2(mini_corpus_paths["sqlite"], local_sqlite)
     # Insert a plain regular bail row in SQLite FTS that OR-matches "bail" in "anticipatory bail"
-    with sqlite3.connect(local_sqlite) as con:
+    con = sqlite3.connect(local_sqlite)
+    try:
         con.execute(
             """
             INSERT OR REPLACE INTO judgments_meta (
@@ -555,6 +548,8 @@ def test_hc_display_name_strict_anticipatory_bail_and_court_interleaving(
             "INSERT INTO judgments_meta_fts(judgments_meta_fts) VALUES('rebuild')"
         )
         con.commit()
+    finally:
+        con.close()
     sqlite = SqliteStore(local_sqlite)
 
     stub_lance = _StubLance()

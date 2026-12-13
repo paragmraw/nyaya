@@ -23,20 +23,14 @@ from nyaya.storage.duckdb_store import (
     normalize_duckdb_endpoint,
 )
 from nyaya.storage.manifest import CorpusManifest, load_manifest, resolve_partitions
-from tests.fixtures.mini_corpus.builder import build_mini_corpus
-
-
-@pytest.fixture(scope="module")
-def corpus_paths(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    return build_mini_corpus(tmp_path_factory.mktemp("duck_corpus"))
 
 
 @pytest.fixture
-def duckdb_store(corpus_paths: dict[str, Path], tmp_path: Path):
-    manifest = load_manifest(corpus_paths["manifest"])
+def duckdb_store(mini_corpus_paths: dict[str, Path], tmp_path: Path):
+    manifest = load_manifest(mini_corpus_paths["manifest"])
     store = DuckDBStore(
         manifest=manifest,
-        base_dir=corpus_paths["root"],
+        base_dir=mini_corpus_paths["root"],
         temp_dir=tmp_path / "duck_tmp",
         offline_only=True,
     )
@@ -91,16 +85,16 @@ def test_duckdb_autoinstall_disabled_on_init(duckdb_store: DuckDBStore) -> None:
 
 def test_manifest_partition_pruning_and_duckdb_search(
     duckdb_store: DuckDBStore,
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
 ) -> None:
-    manifest = load_manifest(corpus_paths["manifest"])
+    manifest = load_manifest(mini_corpus_paths["manifest"])
     parts = resolve_partitions(
         manifest,
         "high_court",
         court="7_26",
         year_from=2022,
         year_to=2025,
-        base_dir=corpus_paths["root"],
+        base_dir=mini_corpus_paths["root"],
     )
     assert len(parts) == 1
     assert "court=7_26" in parts[0]
@@ -134,16 +128,15 @@ def test_duckdb_query_too_broad_and_commercial_blocked(duckdb_store: DuckDBStore
 
 
 def test_duckdb_analytics_closed_schema_and_timeout(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
-    manifest = load_manifest(corpus_paths["manifest"])
+    manifest = load_manifest(mini_corpus_paths["manifest"])
     store = DuckDBStore(
         manifest=manifest,
-        base_dir=corpus_paths["root"],
+        base_dir=mini_corpus_paths["root"],
         temp_dir=tmp_path / "duck_tmp",
         offline_only=True,
-        query_timeout_s=0.02,
     )
     try:
         res = store.aggregate("high_court", "court", filters={"year_from": 2020, "year_to": 2025})
@@ -154,6 +147,7 @@ def test_duckdb_analytics_closed_schema_and_timeout(
             store.aggregate("high_court", "drop_table_hack", filters={"court": "7_26"})
 
         # Trigger con.interrupt() timeout using a deliberately slow cross-product query
+        store.query_timeout_s = 0.02
         with pytest.raises(QueryTimeout):
             store._execute_with_timeout(
                 "SELECT count(*) FROM range(5000000) a, range(5000000) b"
@@ -191,14 +185,14 @@ def _bucket_settings(
 
 def test_fetch_bucket_manifest_caches_and_loads_ext_dir(
     tmp_path: Path,
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ext_dir = tmp_path / "duckdb_ext"
     ext_dir.mkdir()
     settings = _bucket_settings(tmp_path, duckdb_ext_dir=ext_dir)
     settings.data_dir.mkdir(parents=True)
-    manifest_raw = corpus_paths["manifest"].read_text(encoding="utf-8")
+    manifest_raw = mini_corpus_paths["manifest"].read_text(encoding="utf-8")
 
     executed_sql: list[tuple[str, Any]] = []
 
@@ -237,10 +231,10 @@ def test_fetch_bucket_manifest_caches_and_loads_ext_dir(
 
 def test_load_optional_manifest_precedence_and_fallback(
     tmp_path: Path,
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manifest_raw = corpus_paths["manifest"].read_text(encoding="utf-8")
+    manifest_raw = mini_corpus_paths["manifest"].read_text(encoding="utf-8")
     settings = _bucket_settings(tmp_path, manifest_url="https://example.invalid/manifest.json")
     settings.data_dir.mkdir(parents=True)
 
@@ -259,7 +253,7 @@ def test_load_optional_manifest_precedence_and_fallback(
 
     # 2. Removing local manifest tries bucket, then falls back cleanly to manifest_url
     (settings.data_dir / "manifest.json").unlink()
-    fallback_manifest = load_manifest(corpus_paths["manifest"])
+    fallback_manifest = load_manifest(mini_corpus_paths["manifest"])
     monkeypatch.setattr(
         storage_pkg,
         "load_manifest",
@@ -278,7 +272,7 @@ def test_load_optional_manifest_precedence_and_fallback(
 
 
 def test_duckdb_store_health_and_manifest_counts(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
     unconf = DuckDBStore(manifest=None, offline_only=True)
@@ -288,8 +282,8 @@ def test_duckdb_store_health_and_manifest_counts(
     remote_unavail = DuckDBStore(manifest=None, settings=_bucket_settings(tmp_path), offline_only=False)
     assert remote_unavail.health() == {"status": "unavailable"}
 
-    manifest = load_manifest(corpus_paths["manifest"])
-    store = DuckDBStore(manifest=manifest, base_dir=corpus_paths["root"], offline_only=True)
+    manifest = load_manifest(mini_corpus_paths["manifest"])
+    store = DuckDBStore(manifest=manifest, base_dir=mini_corpus_paths["root"], offline_only=True)
     try:
         h = store.health()
         assert h["status"] == "ok"
@@ -324,7 +318,7 @@ def test_select_diverse_partitions_round_robin_and_manifest_jurisdiction() -> No
 
 
 def test_duckdb_word_boundary_query_and_state_normalization(
-    corpus_paths: dict[str, Path],
+    mini_corpus_paths: dict[str, Path],
     tmp_path: Path,
 ) -> None:
     import json
@@ -333,7 +327,7 @@ def test_duckdb_word_boundary_query_and_state_normalization(
 
     from tests.fixtures.mini_corpus.builder import _write_zstd_parquet
 
-    manifest = load_manifest(corpus_paths["manifest"])
+    manifest = load_manifest(mini_corpus_paths["manifest"])
     mh_parts = resolve_partitions(
         manifest,
         "district_court",
@@ -341,7 +335,7 @@ def test_duckdb_word_boundary_query_and_state_normalization(
         year_from=2015,
         year_to=2016,
         commercial_safe_only=False,
-        base_dir=corpus_paths["root"],
+        base_dir=mini_corpus_paths["root"],
     )
     assert len(mh_parts) == 1
     assert "state=MH" in mh_parts[0]

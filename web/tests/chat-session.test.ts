@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ChatMessage } from "../src/lib/api";
-import { createChatSession, type ChatSessionPatch } from "../src/lib/chat/session";
+import { createChatSession, type ChatFetchResult, type ChatSessionPatch } from "../src/lib/chat/session";
 
 // ─── Fakes ─────────────────────────────────────────────────────────
 
@@ -22,7 +22,7 @@ function block(event: string, data: unknown): Uint8Array {
 }
 
 // A fully-buffered SSE response (all events arrive, stream closes).
-function sseResponse(events: Array<[string, unknown]>): unknown {
+function sseResponse(events: Array<[string, unknown]>): ChatFetchResult {
   const chunks = events.map(([e, d]) => block(e, d));
   return {
     ok: true,
@@ -35,7 +35,7 @@ function sseResponse(events: Array<[string, unknown]>): unknown {
   };
 }
 
-function errorResponse(status: number, body: unknown): unknown {
+function errorResponse(status: number, body: unknown): ChatFetchResult {
   return { ok: false, status, statusText: String(status), json: () => Promise.resolve(body) };
 }
 

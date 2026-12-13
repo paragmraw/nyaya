@@ -34,11 +34,14 @@ jobs:
         run: uv run ruff check nyaya/ tests/ eval/
 
       - name: Type check MCP (mypy)
-        run: uv run mypy nyaya/
+        run: uv run mypy nyaya/ eval/
+
+      - name: Check API schema contract sync
+        run: uv run python scripts/export_schemas.py --check
 
       - name: Test MCP with coverage
         # Coverage floor (>= 78%) is enforced across the v2 test suite.
-        run: uv run pytest --cov=nyaya --cov-report=term-missing --cov-report=xml --cov-fail-under=78
+        run: uv run pytest -n auto --cov=nyaya --cov-report=term-missing --cov-report=xml --cov-fail-under=78
 
       - name: Offline retrieval eval
         run: uv run python eval/retrieval_eval.py --fixture tests/fixtures/mini_corpus
@@ -84,6 +87,99 @@ jobs:
       - name: Verify MCP lockfile is up to date
         run: uv lock --check
 
+  python-matrix:
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.12"
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.11.25"
+          enable-cache: true
+          prune-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --extra http --extra ingest --dev
+
+      - name: Test MCP matrix (non-slow)
+        run: uv run pytest -n auto -m "not slow"
+
+  packaging-smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.11.25"
+          enable-cache: true
+          prune-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Build wheel
+        run: uv build
+
+      - name: Smoke test wheel (zero extras)
+        env:
+          UV_PYTHON: "3.12"
+        run: |
+          set -euo pipefail
+          uv venv /tmp/pkg-smoke
+          uv pip install --python /tmp/pkg-smoke/bin/python dist/*.whl
+          TMP_DATA_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DATA_DIR" /tmp/pkg-smoke' EXIT
+          uv run --locked --extra ingest --no-dev python -m tests.fixtures.mini_corpus.builder "$TMP_DATA_DIR"
+          env -u NVIDIA_API_KEY -u OPENAI_API_KEY -u NYAYA_BUCKET_ENDPOINT /tmp/pkg-smoke/bin/python - <<PY
+          import json, subprocess
+          p = subprocess.Popen(
+              ['/tmp/pkg-smoke/bin/nyaya-mcp', '--transport', 'stdio', '--data-dir', '$TMP_DATA_DIR', '--no-download', '--offline-only'],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+          )
+          assert p.stdin and p.stdout and p.stderr
+          p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2024-11-05', 'capabilities': {}, 'clientInfo': {'name': 'ci-pkg-smoke', 'version': '2.0'}}}) + '\n')
+          p.stdin.flush()
+          r1 = json.loads(p.stdout.readline())
+          assert r1.get('id') == 1 and 'result' in r1, r1
+          p.stdin.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized'}) + '\n' + json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}}) + '\n')
+          p.stdin.flush()
+          r2 = json.loads(p.stdout.readline())
+          tools = r2['result']['tools']
+          assert r2.get('id') == 2 and len(tools) == 15, f'expected 15 tools, got {len(tools)}'
+          p.stdin.close()
+          rc = p.wait(timeout=30)
+          assert rc == 0, f'nyaya-mcp exited with {rc}: {p.stderr.read()}'
+          print(f'OK: wheel-only zero-extras stdio smoke test passed ({len(tools)} tools)')
+          PY
+
   web:
     runs-on: ubuntu-latest
     permissions:
@@ -110,8 +206,17 @@ jobs:
         # Next.js 16 removed `next lint`; use ESLint directly with the flat config.
         run: npx eslint .
 
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Typecheck Railway IaC
+        run: cd ../.railway && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund) && npx --prefix ../web tsc -p tsconfig.json --noEmit
+
       - name: Test (node:test via tsx)
         run: npm test
+
+      - name: Test UI components & hooks with coverage
+        run: npm run test:ui:coverage
 
       - name: Build (static export)
         run: npm run build
@@ -131,7 +236,7 @@ jobs:
       - name: Smoke-run hardened image (zero secrets, read-only, 1 GB RAM)
         run: |
           docker volume create nyaya-smoke-cache
-          trap 'docker rm -f nyaya-smoke >/dev/null 2>&1 || true; docker volume rm nyaya-smoke-cache >/dev/null 2>&1 || true' EXIT
+          trap 'docker rm -f nyaya-smoke >/dev/null 2>&1 || true; docker volume rm nyaya-smoke-cache >/dev/null 2>&1 || true' ERR
           docker run -d --name nyaya-smoke \
             --read-only --memory=1g --pids-limit=256 \
             --cap-drop=ALL --security-opt no-new-privileges:true \
@@ -164,6 +269,33 @@ jobs:
             -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"2.0"}}}')
           echo "POST /mcp initialize -> $mcp_code"
           [ "$mcp_code" = "200" ] || { cat /tmp/mcp-init.out; docker logs nyaya-smoke; exit 1; }
+
+      - name: Set up Node 26 for Playwright E2E
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies for E2E
+        working-directory: web
+        run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E smoke tests
+        working-directory: web
+        env:
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:8000
+        run: npm run test:e2e
+
+      - name: Cleanup Docker smoke container
+        if: always()
+        run: |
+          docker rm -f nyaya-smoke >/dev/null 2>&1 || true
+          docker volume rm nyaya-smoke-cache >/dev/null 2>&1 || true
 
       - name: Trivy image scan
         # Scan the just-verified image; fails the job on HIGH/CRITICAL vulns

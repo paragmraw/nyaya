@@ -1,0 +1,2129 @@
+{
+  "api_version": "2.2.0",
+  "endpoints": {
+    "ActsApiResponse": "GET /api/acts",
+    "AnalyticsApiResponse": "GET /api/analytics",
+    "BriefAuditApiResponse": "POST /api/audit-brief",
+    "CorpusStatusApiResponse": "GET /api/corpus-status",
+    "HealthResponse": "GET /health",
+    "JudgmentsApiResponse": "GET /api/judgments",
+    "McpCallApiResponse": "POST /api/mcp-preview/call",
+    "PreviewHealthResponse": "GET /preview/health",
+    "ToolsApiResponse": "GET /api/tools"
+  },
+  "schema_version": "1.0",
+  "schemas": {
+    "ActsApiResponse": {
+      "$defs": {
+        "ActItemApi": {
+          "description": "Act item serialized by ``GET /api/acts`` (``ActInfo`` plus flattened provenance).",
+          "properties": {
+            "act_id": {
+              "title": "Act Id",
+              "type": "string"
+            },
+            "act_number": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Act Number"
+            },
+            "as_of": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "As Of"
+            },
+            "category": {
+              "default": "central_act",
+              "title": "Category",
+              "type": "string"
+            },
+            "commencement_date": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Commencement Date"
+            },
+            "commercial_safe": {
+              "title": "Commercial Safe",
+              "type": "boolean"
+            },
+            "full_name": {
+              "title": "Full Name",
+              "type": "string"
+            },
+            "jurisdiction": {
+              "default": "Central",
+              "title": "Jurisdiction",
+              "type": "string"
+            },
+            "kind": {
+              "title": "Kind",
+              "type": "string"
+            },
+            "license_spdx": {
+              "title": "License Spdx",
+              "type": "string"
+            },
+            "provenance": {
+              "$ref": "#/$defs/SourceProvenance"
+            },
+            "provision_count": {
+              "default": 0,
+              "title": "Provision Count",
+              "type": "integer"
+            },
+            "repeal_date": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repeal Date"
+            },
+            "replaced_by_act": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Replaced By Act"
+            },
+            "short_name": {
+              "title": "Short Name",
+              "type": "string"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "status": {
+              "default": "in_force",
+              "enum": [
+                "in_force",
+                "repealed",
+                "partially_repealed",
+                "not_yet_commenced",
+                "superseded"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "storage_tier": {
+              "default": "sqlite_core",
+              "enum": [
+                "sqlite_core",
+                "lance_bucket"
+              ],
+              "title": "Storage Tier",
+              "type": "string"
+            },
+            "year": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Year"
+            }
+          },
+          "required": [
+            "act_id",
+            "short_name",
+            "full_name",
+            "provenance",
+            "kind",
+            "source",
+            "license_spdx",
+            "commercial_safe"
+          ],
+          "title": "ActItemApi",
+          "type": "object"
+        },
+        "SourceProvenance": {
+          "properties": {
+            "as_of": {
+              "format": "date",
+              "title": "As Of",
+              "type": "string"
+            },
+            "commercial_safe": {
+              "title": "Commercial Safe",
+              "type": "boolean"
+            },
+            "content_sha256": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Content Sha256"
+            },
+            "license_spdx": {
+              "title": "License Spdx",
+              "type": "string"
+            },
+            "source_id": {
+              "title": "Source Id",
+              "type": "string"
+            },
+            "source_name": {
+              "title": "Source Name",
+              "type": "string"
+            },
+            "source_url": {
+              "title": "Source Url",
+              "type": "string"
+            },
+            "terms_status": {
+              "enum": [
+                "cleared",
+                "attribution_required",
+                "non_commercial_only",
+                "upstream_unknown"
+              ],
+              "title": "Terms Status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source_id",
+            "source_name",
+            "source_url",
+            "license_spdx",
+            "commercial_safe",
+            "terms_status",
+            "as_of"
+          ],
+          "title": "SourceProvenance",
+          "type": "object"
+        }
+      },
+      "description": "Response payload for ``GET /api/acts``.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/ActItemApi"
+          },
+          "title": "Items",
+          "type": "array"
+        },
+        "limit": {
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset": {
+          "title": "Offset",
+          "type": "integer"
+        },
+        "total": {
+          "title": "Total",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "limit",
+        "offset"
+      ],
+      "title": "ActsApiResponse",
+      "type": "object"
+    },
+    "AnalyticsApiResponse": {
+      "$defs": {
+        "AnalyticsBucket": {
+          "properties": {
+            "count": {
+              "title": "Count",
+              "type": "integer"
+            },
+            "key": {
+              "title": "Key",
+              "type": "string"
+            },
+            "samples": {
+              "items": {
+                "$ref": "#/$defs/JudgmentCard"
+              },
+              "title": "Samples",
+              "type": "array"
+            },
+            "share_pct": {
+              "title": "Share Pct",
+              "type": "number"
+            }
+          },
+          "required": [
+            "key",
+            "count",
+            "share_pct"
+          ],
+          "title": "AnalyticsBucket",
+          "type": "object"
+        },
+        "AnalyticsRowApi": {
+          "description": "Compact row item returned in ``GET /api/analytics`` ``rows``.",
+          "properties": {
+            "count": {
+              "title": "Count",
+              "type": "integer"
+            },
+            "key": {
+              "title": "Key",
+              "type": "string"
+            },
+            "share_pct": {
+              "title": "Share Pct",
+              "type": "number"
+            }
+          },
+          "required": [
+            "key",
+            "count",
+            "share_pct"
+          ],
+          "title": "AnalyticsRowApi",
+          "type": "object"
+        },
+        "JudgmentCard": {
+          "properties": {
+            "acts_cited": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Acts Cited",
+              "type": "array"
+            },
+            "author_judge": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Author Judge"
+            },
+            "authority_level": {
+              "default": "unspecified",
+              "enum": [
+                "binding_sc",
+                "binding_home_hc",
+                "persuasive_other_hc",
+                "tribunal",
+                "district",
+                "unspecified"
+              ],
+              "title": "Authority Level",
+              "type": "string"
+            },
+            "bench": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Bench"
+            },
+            "bench_strength": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Bench Strength"
+            },
+            "case_id": {
+              "title": "Case Id",
+              "type": "string"
+            },
+            "case_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Case Type"
+            },
+            "cited_by_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cited By Count"
+            },
+            "cnr": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cnr"
+            },
+            "coram": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Coram",
+              "type": "array"
+            },
+            "court": {
+              "title": "Court",
+              "type": "string"
+            },
+            "court_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Court Code"
+            },
+            "court_tier": {
+              "enum": [
+                "supreme_court",
+                "high_court",
+                "tribunal",
+                "district_court",
+                "all"
+              ],
+              "title": "Court Tier",
+              "type": "string"
+            },
+            "decision_date": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Decision Date"
+            },
+            "disposal_nature": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Disposal Nature"
+            },
+            "matched_via": {
+              "default": "direct",
+              "enum": [
+                "direct",
+                "pari_materia_equivalent",
+                "metadata"
+              ],
+              "title": "Matched Via",
+              "type": "string"
+            },
+            "neutral_citation": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Neutral Citation"
+            },
+            "provenance": {
+              "$ref": "#/$defs/SourceProvenance"
+            },
+            "reporter_citations": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Reporter Citations",
+              "type": "array"
+            },
+            "snippet": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Snippet"
+            },
+            "text_availability": {
+              "default": "metadata_only",
+              "enum": [
+                "indexed_bm25",
+                "on_demand_s3_pdf",
+                "metadata_only"
+              ],
+              "title": "Text Availability",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "case_id",
+            "title",
+            "court",
+            "court_tier",
+            "provenance"
+          ],
+          "title": "JudgmentCard",
+          "type": "object"
+        },
+        "SourceProvenance": {
+          "properties": {
+            "as_of": {
+              "format": "date",
+              "title": "As Of",
+              "type": "string"
+            },
+            "commercial_safe": {
+              "title": "Commercial Safe",
+              "type": "boolean"
+            },
+            "content_sha256": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Content Sha256"
+            },
+            "license_spdx": {
+              "title": "License Spdx",
+              "type": "string"
+            },
+            "source_id": {
+              "title": "Source Id",
+              "type": "string"
+            },
+            "source_name": {
+              "title": "Source Name",
+              "type": "string"
+            },
+            "source_url": {
+              "title": "Source Url",
+              "type": "string"
+            },
+            "terms_status": {
+              "enum": [
+                "cleared",
+                "attribution_required",
+                "non_commercial_only",
+                "upstream_unknown"
+              ],
+              "title": "Terms Status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source_id",
+            "source_name",
+            "source_url",
+            "license_spdx",
+            "commercial_safe",
+            "terms_status",
+            "as_of"
+          ],
+          "title": "SourceProvenance",
+          "type": "object"
+        }
+      },
+      "description": "Response payload for ``GET /api/analytics``.",
+      "properties": {
+        "as_of": {
+          "anyOf": [
+            {
+              "format": "date",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "As Of"
+        },
+        "buckets": {
+          "items": {
+            "$ref": "#/$defs/AnalyticsBucket"
+          },
+          "title": "Buckets",
+          "type": "array"
+        },
+        "commercial_safe": {
+          "title": "Commercial Safe",
+          "type": "boolean"
+        },
+        "completeness_caveat": {
+          "default": "",
+          "title": "Completeness Caveat",
+          "type": "string"
+        },
+        "dataset": {
+          "title": "Dataset",
+          "type": "string"
+        },
+        "group_by": {
+          "title": "Group By",
+          "type": "string"
+        },
+        "license_spdx": {
+          "title": "License Spdx",
+          "type": "string"
+        },
+        "rows": {
+          "items": {
+            "$ref": "#/$defs/AnalyticsRowApi"
+          },
+          "title": "Rows",
+          "type": "array"
+        },
+        "total_cases": {
+          "title": "Total Cases",
+          "type": "integer"
+        },
+        "total_matched": {
+          "title": "Total Matched",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "dataset",
+        "group_by",
+        "total_cases",
+        "total_matched",
+        "commercial_safe",
+        "license_spdx"
+      ],
+      "title": "AnalyticsApiResponse",
+      "type": "object"
+    },
+    "BriefAuditApiResponse": {
+      "$defs": {
+        "AuditFinding": {
+          "properties": {
+            "candidates": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "title": "Candidates",
+              "type": "array"
+            },
+            "canonical_record": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Canonical Record"
+            },
+            "cited_by_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cited By Count"
+            },
+            "cited_by_larger_bench_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cited By Larger Bench Count"
+            },
+            "coverage_note": {
+              "default": "",
+              "title": "Coverage Note",
+              "type": "string"
+            },
+            "matched_excerpt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Matched Excerpt"
+            },
+            "matched_para_num": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Matched Para Num"
+            },
+            "parsed": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Parsed"
+            },
+            "provenance": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SourceProvenance"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "raw_citation": {
+              "title": "Raw Citation",
+              "type": "string"
+            },
+            "span": {
+              "anyOf": [
+                {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ],
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Span"
+            },
+            "status": {
+              "enum": [
+                "VERIFIED",
+                "VERIFIED_REPEALED",
+                "VERIFIED_STRUCK_DOWN_OR_READ_DOWN",
+                "NOT_FOUND_IN_CORPUS",
+                "INVALID_STATUTORY_REF",
+                "AMBIGUOUS",
+                "QUOTE_VERIFIED",
+                "QUOTE_MISMATCH",
+                "COMMERCIAL_LICENSE_BLOCKED"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "validity": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StatutoryValidity"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "raw_citation",
+            "status"
+          ],
+          "title": "AuditFinding",
+          "type": "object"
+        },
+        "InvalidatingJudgment": {
+          "properties": {
+            "case_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Case Id"
+            },
+            "case_name": {
+              "title": "Case Name",
+              "type": "string"
+            },
+            "citation": {
+              "title": "Citation",
+              "type": "string"
+            },
+            "coram_size": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Coram Size"
+            },
+            "decision_date": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Decision Date"
+            },
+            "effect": {
+              "enum": [
+                "struck_down",
+                "read_down",
+                "partially_struck_down",
+                "kept_in_abeyance"
+              ],
+              "title": "Effect",
+              "type": "string"
+            },
+            "holding_summary": {
+              "title": "Holding Summary",
+              "type": "string"
+            },
+            "neutral_citation": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Neutral Citation"
+            }
+          },
+          "required": [
+            "citation",
+            "case_name",
+            "effect",
+            "holding_summary"
+          ],
+          "title": "InvalidatingJudgment",
+          "type": "object"
+        },
+        "ProvisionRef": {
+          "properties": {
+            "act": {
+              "title": "Act",
+              "type": "string"
+            },
+            "jurisdiction": {
+              "default": "Central",
+              "title": "Jurisdiction",
+              "type": "string"
+            },
+            "kind": {
+              "default": "section",
+              "enum": [
+                "section",
+                "article",
+                "schedule",
+                "amendment",
+                "order_rule",
+                "preamble",
+                "regulation",
+                "circular",
+                "rule",
+                "cad_debate"
+              ],
+              "title": "Kind",
+              "type": "string"
+            },
+            "ref": {
+              "title": "Ref",
+              "type": "string"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Title"
+            }
+          },
+          "required": [
+            "act",
+            "ref"
+          ],
+          "title": "ProvisionRef",
+          "type": "object"
+        },
+        "SourceProvenance": {
+          "properties": {
+            "as_of": {
+              "format": "date",
+              "title": "As Of",
+              "type": "string"
+            },
+            "commercial_safe": {
+              "title": "Commercial Safe",
+              "type": "boolean"
+            },
+            "content_sha256": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Content Sha256"
+            },
+            "license_spdx": {
+              "title": "License Spdx",
+              "type": "string"
+            },
+            "source_id": {
+              "title": "Source Id",
+              "type": "string"
+            },
+            "source_name": {
+              "title": "Source Name",
+              "type": "string"
+            },
+            "source_url": {
+              "title": "Source Url",
+              "type": "string"
+            },
+            "terms_status": {
+              "enum": [
+                "cleared",
+                "attribution_required",
+                "non_commercial_only",
+                "upstream_unknown"
+              ],
+              "title": "Terms Status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source_id",
+            "source_name",
+            "source_url",
+            "license_spdx",
+            "commercial_safe",
+            "terms_status",
+            "as_of"
+          ],
+          "title": "SourceProvenance",
+          "type": "object"
+        },
+        "StatutoryValidity": {
+          "properties": {
+            "amendment_count": {
+              "default": 0,
+              "title": "Amendment Count",
+              "type": "integer"
+            },
+            "commencement_date": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Commencement Date"
+            },
+            "invalidating_judgment": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/InvalidatingJudgment"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "repeal_date": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Repeal Date"
+            },
+            "replaced_by": {
+              "items": {
+                "$ref": "#/$defs/ProvisionRef"
+              },
+              "title": "Replaced By",
+              "type": "array"
+            },
+            "replaces": {
+              "items": {
+                "$ref": "#/$defs/ProvisionRef"
+              },
+              "title": "Replaces",
+              "type": "array"
+            },
+            "status": {
+              "default": "in_force",
+              "enum": [
+                "in_force",
+                "repealed",
+                "omitted",
+                "struck_down",
+                "read_down",
+                "partially_struck_down",
+                "kept_in_abeyance",
+                "substituted",
+                "unverified"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "transitional_note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Transitional Note"
+            },
+            "verified_as_of": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Verified As Of"
+            }
+          },
+          "title": "StatutoryValidity",
+          "type": "object"
+        }
+      },
+      "description": "Response payload for ``POST /api/audit-brief``.",
+      "properties": {
+        "checked_as_of": {
+          "format": "date",
+          "title": "Checked As Of",
+          "type": "string"
+        },
+        "duration_ms": {
+          "title": "Duration Ms",
+          "type": "number"
+        },
+        "findings": {
+          "items": {
+            "$ref": "#/$defs/AuditFinding"
+          },
+          "title": "Findings",
+          "type": "array"
+        },
+        "jsonrpc_request": {
+          "additionalProperties": true,
+          "title": "Jsonrpc Request",
+          "type": "object"
+        },
+        "jsonrpc_response": {
+          "additionalProperties": true,
+          "title": "Jsonrpc Response",
+          "type": "object"
+        },
+        "precedent_status": {
+          "const": "unverified_automated",
+          "default": "unverified_automated",
+          "title": "Precedent Status",
+          "type": "string"
+        },
+        "summary": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Summary",
+          "type": "object"
+        }
+      },
+      "required": [
+        "checked_as_of",
+        "duration_ms"
+      ],
+      "title": "BriefAuditApiResponse",
+      "type": "object"
+    },
+    "CorpusStatusApiResponse": {
+      "$defs": {
+        "CorpusCounts": {
+          "properties": {
+            "amendments": {
+              "default": 0,
+              "title": "Amendments",
+              "type": "integer"
+            },
+            "articles": {
+              "default": 0,
+              "title": "Articles",
+              "type": "integer"
+            },
+            "cad_debates": {
+              "default": 0,
+              "title": "Cad Debates",
+              "type": "integer"
+            },
+            "cause_lists": {
+              "default": 0,
+              "title": "Cause Lists",
+              "type": "integer"
+            },
+            "central_acts": {
+              "default": 0,
+              "title": "Central Acts",
+              "type": "integer"
+            },
+            "citation_edges": {
+              "default": 0,
+              "title": "Citation Edges",
+              "type": "integer"
+            },
+            "concordance_mappings": {
+              "default": 0,
+              "title": "Concordance Mappings",
+              "type": "integer"
+            },
+            "district_court_records": {
+              "default": 0,
+              "title": "District Court Records",
+              "type": "integer"
+            },
+            "hc_judgments": {
+              "default": 0,
+              "title": "Hc Judgments",
+              "type": "integer"
+            },
+            "judicial_invalidations": {
+              "default": 0,
+              "title": "Judicial Invalidations",
+              "type": "integer"
+            },
+            "legislation_jurisdictions": {
+              "default": 0,
+              "title": "Legislation Jurisdictions",
+              "type": "integer"
+            },
+            "populated_tribunals": {
+              "default": 0,
+              "title": "Populated Tribunals",
+              "type": "integer"
+            },
+            "provisions": {
+              "default": 0,
+              "title": "Provisions",
+              "type": "integer"
+            },
+            "regulators": {
+              "default": 0,
+              "title": "Regulators",
+              "type": "integer"
+            },
+            "sc_judgments": {
+              "default": 0,
+              "title": "Sc Judgments",
+              "type": "integer"
+            },
+            "schedules": {
+              "default": 0,
+              "title": "Schedules",
+              "type": "integer"
+            },
+            "state_acts": {
+              "default": 0,
+              "title": "State Acts",
+              "type": "integer"
+            },
+            "tribunal_orders": {
+              "default": 0,
+              "title": "Tribunal Orders",
+              "type": "integer"
+            },
+            "tribunals": {
+              "default": 0,
+              "title": "Tribunals",
+              "type": "integer"
+            }
+          },
+          "title": "CorpusCounts",
+          "type": "object"
+        },
+        "SourceProvenance": {
+          "properties": {
+            "as_of": {
+              "format": "date",
+              "title": "As Of",
+              "type": "string"
+            },
+            "commercial_safe": {
+              "title": "Commercial Safe",
+              "type": "boolean"
+            },
+            "content_sha256": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Content Sha256"
+            },
+            "license_spdx": {
+              "title": "License Spdx",
+              "type": "string"
+            },
+            "source_id": {
+              "title": "Source Id",
+              "type": "string"
+            },
+            "source_name": {
+              "title": "Source Name",
+              "type": "string"
+            },
+            "source_url": {
+              "title": "Source Url",
+              "type": "string"
+            },
+            "terms_status": {
+              "enum": [
+                "cleared",
+                "attribution_required",
+                "non_commercial_only",
+                "upstream_unknown"
+              ],
+              "title": "Terms Status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source_id",
+            "source_name",
+            "source_url",
+            "license_spdx",
+            "commercial_safe",
+            "terms_status",
+            "as_of"
+          ],
+          "title": "SourceProvenance",
+          "type": "object"
+        },
+        "SourceStatusEntry": {
+          "properties": {
+            "provenance": {
+              "$ref": "#/$defs/SourceProvenance"
+            },
+            "record_count": {
+              "default": 0,
+              "title": "Record Count",
+              "type": "integer"
+            },
+            "source_id": {
+              "title": "Source Id",
+              "type": "string"
+            },
+            "text_availability": {
+              "default": "indexed_bm25",
+              "title": "Text Availability",
+              "type": "string"
+            },
+            "year_coverage": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Year Coverage"
+            }
+          },
+          "required": [
+            "source_id",
+            "provenance"
+          ],
+          "title": "SourceStatusEntry",
+          "type": "object"
+        }
+      },
+      "description": "Response payload for ``GET /api/corpus-status`` (and ``/api/corpus-stats``).",
+      "properties": {
+        "as_of": {
+          "anyOf": [
+            {
+              "format": "date",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "As Of"
+        },
+        "commercial_safe_locked": {
+          "default": false,
+          "title": "Commercial Safe Locked",
+          "type": "boolean"
+        },
+        "counts": {
+          "$ref": "#/$defs/CorpusCounts"
+        },
+        "court_detail": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Court Detail"
+        },
+        "licensing": {
+          "additionalProperties": true,
+          "title": "Licensing",
+          "type": "object"
+        },
+        "retrieval_mode": {
+          "default": "lexical_metadata_graph",
+          "enum": [
+            "lexical_metadata_graph",
+            "hybrid_rrf_graph"
+          ],
+          "title": "Retrieval Mode",
+          "type": "string"
+        },
+        "service_version": {
+          "default": "2.2.0",
+          "title": "Service Version",
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/SourceStatusEntry"
+          },
+          "title": "Sources",
+          "type": "array"
+        },
+        "tiers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Tiers",
+          "type": "object"
+        },
+        "version": {
+          "default": "2.2.0",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "title": "CorpusStatusApiResponse",
+      "type": "object"
+    },
+    "HealthResponse": {
+      "$defs": {
+        "CorpusCounts": {
+          "properties": {
+            "amendments": {
+              "default": 0,
+              "title": "Amendments",
+              "type": "integer"
+            },
+            "articles": {
+              "default": 0,
+              "title": "Articles",
+              "type": "integer"
+            },
+            "cad_debates": {
+              "default": 0,
+              "title": "Cad Debates",
+              "type": "integer"
+            },
+            "cause_lists": {
+              "default": 0,
+              "title": "Cause Lists",
+              "type": "integer"
+            },
+            "central_acts": {
+              "default": 0,
+              "title": "Central Acts",
+              "type": "integer"
+            },
+            "citation_edges": {
+              "default": 0,
+              "title": "Citation Edges",
+              "type": "integer"
+            },
+            "concordance_mappings": {
+              "default": 0,
+              "title": "Concordance Mappings",
+              "type": "integer"
+            },
+            "district_court_records": {
+              "default": 0,
+              "title": "District Court Records",
+              "type": "integer"
+            },
+            "hc_judgments": {
+              "default": 0,
+              "title": "Hc Judgments",
+              "type": "integer"
+            },
+            "judicial_invalidations": {
+              "default": 0,
+              "title": "Judicial Invalidations",
+              "type": "integer"
+            },
+            "legislation_jurisdictions": {
+              "default": 0,
+              "title": "Legislation Jurisdictions",
+              "type": "integer"
+            },
+            "populated_tribunals": {
+              "default": 0,
+              "title": "Populated Tribunals",
+              "type": "integer"
+            },
+            "provisions": {
+              "default": 0,
+              "title": "Provisions",
+              "type": "integer"
+            },
+            "regulators": {
+              "default": 0,
+              "title": "Regulators",
+              "type": "integer"
+            },
+            "sc_judgments": {
+              "default": 0,
+              "title": "Sc Judgments",
+              "type": "integer"
+            },
+            "schedules": {
+              "default": 0,
+              "title": "Schedules",
+              "type": "integer"
+            },
+            "state_acts": {
+              "default": 0,
+              "title": "State Acts",
+              "type": "integer"
+            },
+            "tribunal_orders": {
+              "default": 0,
+              "title": "Tribunal Orders",
+              "type": "integer"
+            },
+            "tribunals": {
+              "default": 0,
+              "title": "Tribunals",
+              "type": "integer"
+            }
+          },
+          "title": "CorpusCounts",
+          "type": "object"
+        }
+      },
+      "description": "Response payload for ``GET /health``.",
+      "properties": {
+        "backends": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Backends",
+          "type": "object"
+        },
+        "counts": {
+          "$ref": "#/$defs/CorpusCounts"
+        },
+        "service": {
+          "default": "nyaya",
+          "title": "Service",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "healthy",
+            "degraded"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "version": {
+          "default": "2.2.0",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "HealthResponse",
+      "type": "object"
+    },
+    "JudgmentsApiResponse": {
+      "$defs": {
+        "JudgmentItemApi": {
+          "description": "Judgment item serialized by ``GET /api/judgments`` (``JudgmentCard`` plus flattened license).",
+          "properties": {
+            "acts_cited": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Acts Cited",
+              "type": "array"
+            },
+            "author_judge": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Author Judge"
+            },
+            "authority_level": {
+              "default": "unspecified",
+              "enum": [
+                "binding_sc",
+                "binding_home_hc",
+                "persuasive_other_hc",
+                "tribunal",
+                "district",
+                "unspecified"
+              ],
+              "title": "Authority Level",
+              "type": "string"
+            },
+            "bench": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Bench"
+            },
+            "bench_strength": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Bench Strength"
+            },
+            "case_id": {
+              "title": "Case Id",
+              "type": "string"
+            },
+            "case_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Case Type"
+            },
+            "cited_by_count": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cited By Count"
+            },
+            "cnr": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cnr"
+            },
+            "commercial_safe": {
+              "title": "Commercial Safe",
+              "type": "boolean"
+            },
+            "coram": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Coram",
+              "type": "array"
+            },
+            "court": {
+              "title": "Court",
+              "type": "string"
+            },
+            "court_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Court Code"
+            },
+            "court_tier": {
+              "enum": [
+                "supreme_court",
+                "high_court",
+                "tribunal",
+                "district_court",
+                "all"
+              ],
+              "title": "Court Tier",
+              "type": "string"
+            },
+            "decision_date": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Decision Date"
+            },
+            "disposal_nature": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Disposal Nature"
+            },
+            "license_spdx": {
+              "title": "License Spdx",
+              "type": "string"
+            },
+            "matched_via": {
+              "default": "direct",
+              "enum": [
+                "direct",
+                "pari_materia_equivalent",
+                "metadata"
+              ],
+              "title": "Matched Via",
+              "type": "string"
+            },
+            "neutral_citation": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Neutral Citation"
+            },
+            "provenance": {
+              "$ref": "#/$defs/SourceProvenance"
+            },
+            "reporter_citations": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Reporter Citations",
+              "type": "array"
+            },
+            "snippet": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Snippet"
+            },
+            "text_availability": {
+              "default": "metadata_only",
+              "enum": [
+                "indexed_bm25",
+                "on_demand_s3_pdf",
+                "metadata_only"
+              ],
+              "title": "Text Availability",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "case_id",
+            "title",
+            "court",
+            "court_tier",
+            "provenance",
+            "license_spdx",
+            "commercial_safe"
+          ],
+          "title": "JudgmentItemApi",
+          "type": "object"
+        },
+        "SourceProvenance": {
+          "properties": {
+            "as_of": {
+              "format": "date",
+              "title": "As Of",
+              "type": "string"
+            },
+            "commercial_safe": {
+              "title": "Commercial Safe",
+              "type": "boolean"
+            },
+            "content_sha256": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Content Sha256"
+            },
+            "license_spdx": {
+              "title": "License Spdx",
+              "type": "string"
+            },
+            "source_id": {
+              "title": "Source Id",
+              "type": "string"
+            },
+            "source_name": {
+              "title": "Source Name",
+              "type": "string"
+            },
+            "source_url": {
+              "title": "Source Url",
+              "type": "string"
+            },
+            "terms_status": {
+              "enum": [
+                "cleared",
+                "attribution_required",
+                "non_commercial_only",
+                "upstream_unknown"
+              ],
+              "title": "Terms Status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source_id",
+            "source_name",
+            "source_url",
+            "license_spdx",
+            "commercial_safe",
+            "terms_status",
+            "as_of"
+          ],
+          "title": "SourceProvenance",
+          "type": "object"
+        }
+      },
+      "description": "Response payload for ``GET /api/judgments``.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/JudgmentItemApi"
+          },
+          "title": "Items",
+          "type": "array"
+        },
+        "limit": {
+          "title": "Limit",
+          "type": "integer"
+        },
+        "offset": {
+          "title": "Offset",
+          "type": "integer"
+        },
+        "total": {
+          "title": "Total",
+          "type": "integer"
+        },
+        "total_is_estimate": {
+          "default": false,
+          "title": "Total Is Estimate",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "total",
+        "limit",
+        "offset"
+      ],
+      "title": "JudgmentsApiResponse",
+      "type": "object"
+    },
+    "McpCallApiResponse": {
+      "description": "Response payload for ``POST /api/mcp-preview/call``.",
+      "properties": {
+        "duration_ms": {
+          "title": "Duration Ms",
+          "type": "number"
+        },
+        "is_error": {
+          "title": "Is Error",
+          "type": "boolean"
+        },
+        "jsonrpc_request": {
+          "additionalProperties": true,
+          "title": "Jsonrpc Request",
+          "type": "object"
+        },
+        "jsonrpc_response": {
+          "additionalProperties": true,
+          "title": "Jsonrpc Response",
+          "type": "object"
+        },
+        "result": {
+          "default": null,
+          "title": "Result"
+        },
+        "summary": {
+          "title": "Summary",
+          "type": "string"
+        },
+        "tool": {
+          "title": "Tool",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "is_error",
+        "duration_ms",
+        "summary"
+      ],
+      "title": "McpCallApiResponse",
+      "type": "object"
+    },
+    "PreviewHealthResponse": {
+      "description": "Response payload for GET /preview/health.",
+      "properties": {
+        "ai_enabled": {
+          "title": "Ai Enabled",
+          "type": "boolean"
+        },
+        "is_nvidia": {
+          "title": "Is Nvidia",
+          "type": "boolean"
+        },
+        "is_nvidia_provider": {
+          "title": "Is Nvidia Provider",
+          "type": "boolean"
+        },
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "provider_base_url": {
+          "title": "Provider Base Url",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "status": {
+          "enum": [
+            "healthy",
+            "degraded"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "tools_loaded": {
+          "title": "Tools Loaded",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "ai_enabled",
+        "model",
+        "provider_base_url",
+        "is_nvidia_provider",
+        "is_nvidia",
+        "tools_loaded"
+      ],
+      "title": "PreviewHealthResponse",
+      "type": "object"
+    },
+    "ToolsApiResponse": {
+      "$defs": {
+        "ToolInfoApi": {
+          "description": "Single MCP tool metadata item returned by ``GET /api/tools``.",
+          "properties": {
+            "category": {
+              "default": "meta",
+              "title": "Category",
+              "type": "string"
+            },
+            "description": {
+              "title": "Description",
+              "type": "string"
+            },
+            "input_schema": {
+              "additionalProperties": true,
+              "title": "Input Schema",
+              "type": "object"
+            },
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "open_world": {
+              "default": false,
+              "title": "Open World",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name",
+            "description"
+          ],
+          "title": "ToolInfoApi",
+          "type": "object"
+        }
+      },
+      "description": "Response payload for ``GET /api/tools``.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/ToolInfoApi"
+          },
+          "title": "Items",
+          "type": "array"
+        },
+        "prompts_count": {
+          "title": "Prompts Count",
+          "type": "integer"
+        },
+        "resources_count": {
+          "title": "Resources Count",
+          "type": "integer"
+        },
+        "total": {
+          "title": "Total",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "resources_count",
+        "prompts_count"
+      ],
+      "title": "ToolsApiResponse",
+      "type": "object"
+    }
+  }
+}

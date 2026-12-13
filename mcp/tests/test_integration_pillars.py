@@ -28,8 +28,9 @@ from nyaya.tools.get_cause_list import get_cause_list
 from nyaya.tools.get_judgments_batch import get_judgments_batch
 from nyaya.tools.get_provision import get_provision
 from nyaya.tools.get_provisions_batch import get_provisions_batch
-from tests.fixtures.mini_corpus.builder import build_mini_corpus
 from tests.test_tools_contract import EXPECTED_15_TOOLS, _build_rich_memory_backend
+
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
@@ -206,9 +207,10 @@ def test_retrieval_engine_hybrid_cad_and_tribunals(_built_core_and_lance, tmp_pa
     assert len(sc_hyb.results) >= 1
 
 
-async def test_fastmcp_lists_all_15_tools_and_mini_corpus_end_to_end(tmp_path: Path) -> None:
-    paths = build_mini_corpus(tmp_path)
-    store = SqliteStore(paths["sqlite"])
+async def test_fastmcp_lists_all_15_tools_and_mini_corpus_end_to_end(
+    mini_corpus_paths: dict[str, Path],
+) -> None:
+    store = SqliteStore(mini_corpus_paths["sqlite"])
     storage.set_backend(store)
     try:
         mcp = create_mcp(backend=store)

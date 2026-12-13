@@ -8,8 +8,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from nyaya import cli
 from tests.test_tools_contract import EXPECTED_15_TOOLS
+
+pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
 
 def test_mcp_app_import_and_create_mcp_never_calls_get_settings():

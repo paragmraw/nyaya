@@ -19,7 +19,6 @@ import httpx
 import lancedb
 import pytest
 
-from nyaya.config import Settings
 from nyaya.exceptions import QueryTooBroad, StorageUnavailable
 from nyaya.ingest.builders.lance_fts import build_lance_fts_tables
 from nyaya.ingest.builders.sqlite_core import create_mini_ingest_input
@@ -41,29 +40,8 @@ from nyaya.storage.lance_store import (
     LanceStore,
 )
 from nyaya.storage.sqlite_store import SqliteStore
-from tests.fixtures.mini_corpus.builder import build_mini_corpus
 
-
-def _make_settings(data_dir: Path, *, hybrid_search: bool = True) -> Settings:
-    return Settings(
-        data_dir=data_dir,
-        cache_dir=data_dir / "cache",
-        bucket_endpoint=None,
-        bucket_name=None,
-        bucket_access_key_id=None,
-        bucket_secret_access_key=None,
-        bucket_region="auto",
-        bucket_url_style="vhost",
-        manifest_url=None,
-        commercial_safe_only=False,
-        offline_only=True,
-        duckdb_ext_dir=None,
-        log_level="INFO",
-        port=8000,
-        redis_url=None,
-        trusted_proxy_hops=1,
-        hybrid_search=hybrid_search,
-    )
+pytestmark = pytest.mark.slow
 
 
 def _prov(source_id: str = "dattam-sc") -> SourceProvenance:
@@ -377,11 +355,11 @@ def test_lance_hybrid_search_parallel_fts_vector_query_vector_and_degradation(
 
 
 def test_search_statutes_precomputes_qvec_concurrent_fanout_and_double_compat(
-    tmp_path: Path,
+    mini_corpus_paths: dict[str, Path],
+    make_settings: Any,
 ) -> None:
-    paths = build_mini_corpus(tmp_path / "corpus")
-    sqlite = SqliteStore(paths["sqlite"])
-    settings = _make_settings(paths["root"], hybrid_search=True)
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
+    settings = make_settings(mini_corpus_paths["root"], hybrid_search=True)
 
     class _CountingEmbedder:
         dim = 4
@@ -501,11 +479,11 @@ def test_search_statutes_precomputes_qvec_concurrent_fanout_and_double_compat(
 
 
 def test_search_judgments_parallel_fanout_duckdb_and_batch_enrichment(
-    tmp_path: Path,
+    mini_corpus_paths: dict[str, Path],
+    make_settings: Any,
 ) -> None:
-    paths = build_mini_corpus(tmp_path / "corpus")
-    sqlite = SqliteStore(paths["sqlite"])
-    settings = _make_settings(paths["root"], hybrid_search=True)
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
+    settings = make_settings(mini_corpus_paths["root"], hybrid_search=True)
 
     class _CountingEmbedder:
         dim = 4
@@ -693,12 +671,14 @@ def test_search_judgments_parallel_fanout_duckdb_and_batch_enrichment(
         sqlite.close()
 
 
-def test_storage_close_all_and_set_backend_close_retrieval(tmp_path: Path) -> None:
+def test_storage_close_all_and_set_backend_close_retrieval(
+    mini_corpus_paths: dict[str, Path],
+    make_settings: Any,
+) -> None:
     from nyaya import storage
 
-    paths = build_mini_corpus(tmp_path / "storage_close")
-    sqlite = SqliteStore(paths["sqlite"])
-    settings = _make_settings(paths["root"], hybrid_search=False)
+    sqlite = SqliteStore(mini_corpus_paths["sqlite"])
+    settings = make_settings(mini_corpus_paths["root"], hybrid_search=False)
     engine = LexicalRetrievalEngine(settings, sqlite)
     closed_calls: list[str] = []
     orig_close = engine.close

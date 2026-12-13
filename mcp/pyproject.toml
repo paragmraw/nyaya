@@ -47,6 +47,7 @@ dev = [
     "pytest>=9.0.3,<10",
     "pytest-asyncio>=0.25,<1.5",
     "pytest-cov>=5.0,<7",
+    "pytest-xdist>=3.6,<4",
     "ruff>=0.6,<1",
     "mypy>=1.10,<2",
 ]
@@ -65,6 +66,7 @@ dev = [
     "pytest>=9.0.3,<10",
     "pytest-asyncio>=0.25,<1.5",
     "pytest-cov>=5.0,<7",
+    "pytest-xdist>=3.6,<4",
     "ruff>=0.6,<1",
     "mypy>=1.10,<2",
 ]
@@ -80,10 +82,13 @@ packages = ["nyaya"]
 # or from mcp/. Listing both keeps `pytest` working from either location.
 testpaths = ["tests", "mcp/tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers --tb=short -q"
 filterwarnings = [
     "ignore::DeprecationWarning:pydantic.*",
     "ignore:create_fts_index is deprecated:DeprecationWarning",
+    "ignore:Using `httpx` with `starlette\\.testclient` is deprecated:Warning",
+    "ignore:The anyio\\.abc\\.BlockingPortal alias is deprecated:Warning",
 ]
 markers = [
     "integration: requires an initialized ASGI app or external service",

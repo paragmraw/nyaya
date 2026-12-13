@@ -13,17 +13,11 @@ from nyaya.config import Settings
 from nyaya.exceptions import StorageUnavailable
 from nyaya.storage import _build_lance, build_lance_storage_options
 from nyaya.storage.lance_store import LanceStore
-from tests.fixtures.mini_corpus.builder import build_mini_corpus
-
-
-@pytest.fixture(scope="module")
-def corpus_paths(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    return build_mini_corpus(tmp_path_factory.mktemp("lance_corpus"))
 
 
 @pytest.fixture
-def lance_store(corpus_paths: dict[str, Path]) -> LanceStore:
-    return LanceStore(local_dir=corpus_paths["lancedb"], offline_only=True)
+def lance_store(mini_corpus_paths: dict[str, Path]) -> LanceStore:
+    return LanceStore(local_dir=mini_corpus_paths["lancedb"], offline_only=True)
 
 
 def test_lance_native_fts_search_across_3_tables(lance_store: LanceStore) -> None:
