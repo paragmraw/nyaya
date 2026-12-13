@@ -1350,8 +1350,12 @@ def build_sqlite_core(
             if act_id not in act_short_by_id:
                 return
             kind = str(p.get("kind") or "section")
-            ref = str(p["ref"])
-            ref_norm = str(p.get("ref_norm") or ref).upper()
+            # Strip control/BiDi/Tag and markup characters from identifiers
+            # before they are stored and later served by browse_statute.
+            ref = normalize_identifier(str(p["ref"]), max_chars=128)
+            ref_norm = normalize_identifier(
+                str(p.get("ref_norm") or ref).upper(), max_chars=128
+            )
             akr = (act_id, kind, ref_norm)
             if akr in inserted_act_kind_ref:
                 return

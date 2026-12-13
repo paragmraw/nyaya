@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import math
 import shutil
 import struct
 import subprocess
@@ -84,22 +85,50 @@ def render_pdf_page_to_png(
     scale: float = 2.0,
     max_side: int = MAX_OCR_BITMAP_SIDE,
 ) -> bytes:
-    """Render a ``pypdfium2`` ``PdfPage`` into RGB/RGBA PNG bytes without Pillow."""
+    """Render a ``pypdfium2`` ``PdfPage`` into RGB/RGBA PNG bytes without Pillow.
+
+    The render scale is reduced to fit ``max_side`` pixels on the longer edge
+    with no lower floor: a page whose geometry is huge is rendered smaller, not
+    at a guaranteed-minimum scale that would allocate a multi-gigabyte bitmap.
+    If the page geometry cannot be determined, the render fails closed, and the
+    produced bitmap is checked against the cap as defence in depth.
+    """
     eff_scale = float(scale)
+    if not math.isfinite(eff_scale) or eff_scale <= 0:
+        raise ValueError(f"Invalid OCR render scale {scale!r}.")
     if max_side > 0 and hasattr(page, "get_size"):
         try:
             w_pt, h_pt = page.get_size()
-            max_pt = max(float(w_pt), float(h_pt), 1.0)
-            if max_pt * eff_scale > max_side:
-                eff_scale = max(0.1, float(max_side) / max_pt)
-        except Exception:
-            pass
+            width_pt = float(w_pt)
+            height_pt = float(h_pt)
+        except Exception as exc:
+            raise ValueError(
+                "Cannot determine PDF page geometry; refusing an unbounded OCR render."
+            ) from exc
+        if (
+            not math.isfinite(width_pt)
+            or not math.isfinite(height_pt)
+            or width_pt <= 0
+            or height_pt <= 0
+        ):
+            raise ValueError(
+                f"Invalid PDF page geometry ({width_pt!r} x {height_pt!r}); refusing OCR render."
+            )
+        max_pt = max(width_pt, height_pt)
+        # No 0.1 floor: scale all the way down so the bitmap always fits the cap.
+        eff_scale = min(eff_scale, float(max_side) / max_pt)
     bitmap = page.render(scale=eff_scale, rev_byteorder=True)
     try:
+        width = int(bitmap.width)
+        height = int(bitmap.height)
+        if max_side > 0 and (width > max_side or height > max_side):
+            raise ValueError(
+                f"OCR bitmap {width}x{height} exceeds the {max_side}px safety cap."
+            )
         return encode_raw_pixels_to_png(
             bitmap.buffer,
-            width=int(bitmap.width),
-            height=int(bitmap.height),
+            width=width,
+            height=height,
             channels=int(bitmap.n_channels),
             stride=int(bitmap.stride),
         )

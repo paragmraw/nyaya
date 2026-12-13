@@ -215,10 +215,18 @@ def create_http_app(
             except Exception:
                 log.warning("storage cold-tier warm-up failed (will retry on first request)", exc_info=True)
 
+        async def _warm_health_snapshot() -> None:
+            # Resolving the storage key can lazily load the remote manifest;
+            # never let that run on the event loop (F31).
+            try:
+                key = await asyncio.to_thread(_health_cache_key)
+            except Exception:
+                log.warning("health cache key resolution failed", exc_info=True)
+                key = None
+            await health_cache.get(_collect_health, key=key)
+
         warmup_task = asyncio.create_task(_warmup_storage())
-        health_warmup_task = asyncio.create_task(
-            health_cache.get(_collect_health, key=_health_cache_key())
-        )
+        health_warmup_task = asyncio.create_task(_warm_health_snapshot())
         try:
             yield {}
         finally:
@@ -239,9 +247,14 @@ def create_http_app(
 
     @mcp_instance.custom_route("/health", methods=["GET"])
     async def health(_request: Request) -> JSONResponse:
-        counts, backends, status = await health_cache.get(
-            _collect_health, key=_health_cache_key()
-        )
+        # The key getter may trigger lazy storage/manifest initialization, so
+        # resolve it in a worker thread rather than on the ASGI event loop.
+        try:
+            key = await asyncio.to_thread(_health_cache_key)
+        except Exception:
+            log.warning("health cache key resolution failed", exc_info=True)
+            key = None
+        counts, backends, status = await health_cache.get(_collect_health, key=key)
         return JSONResponse(
             {
                 "status": status,
@@ -262,13 +275,18 @@ def create_http_app(
     )
 
     # Middleware order (innermost -> outermost):
-    # BodySizeLimit -> RateLimit -> Concurrency -> RequestDeadline -> RequestId
-    # -> SecurityHeaders -> OperatorAuth -> CORS
+    # OperatorAuth -> BodySizeLimit -> RateLimit -> Concurrency ->
+    # RequestDeadline -> RequestId -> SecurityHeaders -> CORS
+    #
+    # OperatorAuth is registered before register_rate_limiting so that the
+    # rate limiter wraps it: a rejected API-key guess consumes the same per-IP
+    # budget as a normal request instead of bypassing the limiter with an
+    # unthrottled 401 (F12).
+    app.add_middleware(OperatorAuthMiddleware)
     register_rate_limiting(app)
     register_concurrency_limits(app)
     app.add_middleware(RequestIdMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
-    app.add_middleware(OperatorAuthMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.allowed_origins),

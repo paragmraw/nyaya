@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 
@@ -208,3 +209,64 @@ def test_non_https_non_loopback_base_url_rejected(monkeypatch: pytest.MonkeyPatc
     settings = get_preview_settings()
     assert settings.base_url.startswith("http://127.0.0.1")
     reset_preview_settings_cache()
+
+
+async def test_non_reading_client_cannot_pin_a_preview_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client that stops reading is cut off at the wall-clock deadline."""
+    released: list[str] = []
+
+    async def fake_turn(req, settings, bridge, llm, *, rid):  # type: ignore[no-untyped-def]
+        yield {"type": "token", "text": "x"}
+
+    class FakeLLM:
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr(routes, "run_preview_turn", fake_turn)
+    monkeypatch.setattr(routes, "PREVIEW_STREAM_GRACE_S", 0.05)
+
+    settings = PreviewSettings(api_key="k", sse_keepalive_s=0, turn_budget_s=0.05)
+    generator = routes._stream_with_keepalive(
+        object(),  # type: ignore[arg-type]
+        settings,
+        None,  # type: ignore[arg-type]
+        FakeLLM(),  # type: ignore[arg-type]
+        rid="r",
+        request=_FakeRequest(),
+        on_release=lambda: released.append("generator"),
+    )
+    response = routes._GuardedStreamingResponse(
+        generator,
+        on_close=lambda: released.append("response"),
+        timeout_s=0.1,
+        media_type="text/event-stream",
+    )
+
+    async def send(message) -> None:  # type: ignore[no-untyped-def]
+        if message.get("type") == "http.response.start":
+            return
+        # The client never reads: the ASGI send blocks indefinitely.
+        await asyncio.sleep(3600)
+
+    async def receive():  # type: ignore[no-untyped-def]
+        await asyncio.sleep(3600)
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/preview/turn",
+        "raw_path": b"/preview/turn",
+        "query_string": b"",
+        "headers": [],
+        "server": ("testserver", 80),
+        "client": ("203.0.113.9", 12345),
+    }
+
+    await asyncio.wait_for(response(scope, receive, send), timeout=2.0)
+    assert "response" in released

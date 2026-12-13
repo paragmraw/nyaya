@@ -14,6 +14,12 @@ BLOCKED = [
     "The proceedings were held in camera and shall not be released.",
     "Strictly in-camera proceedings; non-publication is directed.",
     "The name of the victim shall not be disclosed under section 228A IPC.",
+    # PDF line wrapping inside a phrase must not defeat the detectors (F3).
+    "The report be kept in a sealed\ncover and shall not be published.",
+    "The documents are kept in a sealed\ncover; the same\nshall not be opened.",
+    "The trial was conducted in\ncamera; the record shall not be disclosed.",
+    "The name of the victim shall not be\ndisclosed under section 228A IPC.",
+    "The report be kept in a sealed cover and\nshall not be opened by anyone.",
 ]
 
 ALLOWED = [

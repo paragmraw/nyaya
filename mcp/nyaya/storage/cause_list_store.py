@@ -23,11 +23,18 @@ from ..exceptions import InvalidFilter, StorageUnavailable
 from ..ingest.lockfile import _BANNED_URI_SUBSTRINGS
 from ..limits import MAX_FILTER_LENGTH
 from ..models import CauseListEntry
+from ..sanitize import normalize_metadata_text
 
 log = logging.getLogger("nyaya.storage.cause_list_store")
 
 DEFAULT_BUCKET_CACHE_TTL_S = 900.0  # 15 minutes
 _BUCKET_CACHE_KEY_PREFIX = "current/cause_lists.jsonl"
+# Hard ceiling for the bucket cause-list body and for the entries derived from
+# it. A hostile/compromised upstream portal can otherwise inflate the JSONL
+# object without bound and every post-TTL refresh re-downloads and re-parses it.
+MAX_BUCKET_CAUSE_LIST_BYTES = 8 * 1024 * 1024  # 8 MiB
+MAX_CAUSE_LIST_ENTRIES = 50_000
+MAX_CAUSE_LIST_DATE_CHARS = 32
 _bucket_cache_lock = threading.Lock()
 _bucket_cache: dict[tuple[str, str, str], tuple[float, list[CauseListEntry]]] = {}
 
@@ -79,7 +86,10 @@ def _normalize_entry(
     default_source_url: str = "",
 ) -> CauseListEntry:
     if isinstance(raw, CauseListEntry):
-        return raw
+        # Re-run model values through the same sanitization as feed mappings, so
+        # a pre-built entry cannot smuggle control/BiDi/Tag characters into the
+        # served listing.
+        raw = raw.model_dump()
     date_val = raw.get("cause_list_date") or raw.get("date") or default_date
     parties = raw.get("parties")
     if not parties:
@@ -91,18 +101,39 @@ def _normalize_entry(
             parties = pet or resp
     advocates = _normalize_advocates(raw.get("advocates") or raw.get("counsel"))
     item_no = raw.get("item_number") or raw.get("item_no") or raw.get("sr_no")
+
+    def _meta(value: Any, *, max_chars: int) -> str:
+        return normalize_metadata_text(value, max_chars=max_chars)
+
+    bench_raw = raw.get("bench") or default_bench
+    judge_raw = raw.get("judge") or default_judge
+    item_text = (
+        _meta(item_no, max_chars=64)
+        if item_no is not None and str(item_no).strip()
+        else ""
+    )
     return CauseListEntry(
-        court=str(raw.get("court") or default_court),
-        cause_list_date=str(date_val)[:10] if date_val else "",
-        bench=str(raw["bench"]).strip() if raw.get("bench") else default_bench,
-        judge=str(raw["judge"]).strip() if raw.get("judge") else default_judge,
-        item_number=str(item_no).strip() if item_no is not None and str(item_no).strip() else None,
-        case_number=str(raw["case_number"]).strip() if raw.get("case_number") else None,
-        cnr=str(raw["cnr"]).strip() if raw.get("cnr") else None,
-        parties=str(parties).strip() if parties else None,
-        advocates=advocates,
-        purpose=str(raw["purpose"]).strip() if raw.get("purpose") else None,
-        source_url=str(raw.get("source_url") or default_source_url),
+        court=_meta(raw.get("court") or default_court, max_chars=128),
+        # The date is a short, machine-consumed field: strip control/BiDi/Tag
+        # characters before truncating to the ISO date portion.
+        cause_list_date=(
+            _meta(date_val, max_chars=MAX_CAUSE_LIST_DATE_CHARS)[:10] if date_val else ""
+        ),
+        bench=(_meta(bench_raw, max_chars=256) or None) if bench_raw else None,
+        judge=(_meta(judge_raw, max_chars=256) or None) if judge_raw else None,
+        item_number=item_text or None,
+        case_number=(
+            _meta(raw["case_number"], max_chars=128) or None
+            if raw.get("case_number")
+            else None
+        ),
+        cnr=(_meta(raw["cnr"], max_chars=64) or None) if raw.get("cnr") else None,
+        parties=(_meta(parties, max_chars=2_000) or None) if parties else None,
+        advocates=[clean for adv in advocates if (clean := _meta(adv, max_chars=256))],
+        purpose=(
+            _meta(raw["purpose"], max_chars=512) or None if raw.get("purpose") else None
+        ),
+        source_url=_meta(str(raw.get("source_url") or default_source_url), max_chars=2_048),
     )
 
 
@@ -338,6 +369,42 @@ def _build_bucket_https_url(settings: Settings, key: str) -> str | None:
     return f"{parsed.scheme}://{netloc}/{settings.bucket_name}/{clean_key}"
 
 
+def _read_httpx_text_bounded(
+    client: httpx.Client,
+    url: str,
+    *,
+    max_bytes: int | None = None,
+) -> str | None:
+    """Stream an HTTP response with a hard byte cap before decoding it."""
+    limit = MAX_BUCKET_CAUSE_LIST_BYTES if max_bytes is None else int(max_bytes)
+    with client.stream("GET", url) as resp:
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        cl_raw = (resp.headers.get("content-length") or "").strip()
+        if cl_raw.isdigit() and int(cl_raw) > limit:
+            log.warning(
+                "Bucket cause list %s Content-Length %s exceeds the %d-byte cap.",
+                url,
+                cl_raw,
+                limit,
+            )
+            return None
+        buf = bytearray()
+        for chunk in resp.iter_bytes(chunk_size=65_536):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > limit:
+                log.warning(
+                    "Bucket cause list %s exceeded the %d-byte safety cap.",
+                    url,
+                    limit,
+                )
+                return None
+        return bytes(buf).decode("utf-8", errors="replace")
+
+
 def fetch_bucket_cause_lists_text(
     settings: Settings,
     *,
@@ -355,11 +422,7 @@ def fetch_bucket_cause_lists_text(
             return None
         try:
             with httpx.Client(transport=transport, timeout=timeout_s, follow_redirects=False) as client:
-                resp = client.get(url)
-                if resp.status_code == 404:
-                    return None
-                resp.raise_for_status()
-                return resp.text
+                return _read_httpx_text_bounded(client, url)
         except Exception:
             log.warning("Failed to fetch bucket cause lists via httpx from %s", url, exc_info=True)
             return None
@@ -389,8 +452,26 @@ def fetch_bucket_cause_lists_text(
                 config=boto_cfg,
             )
             obj = s3.get_object(Bucket=settings.bucket_name, Key=_BUCKET_CACHE_KEY_PREFIX)
-            body = obj["Body"].read()
-            return body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else str(body)
+            content_length = obj.get("ContentLength") if isinstance(obj, Mapping) else None
+            if content_length is not None and int(content_length) > MAX_BUCKET_CAUSE_LIST_BYTES:
+                log.warning(
+                    "Bucket cause list ContentLength %s exceeds the %d-byte cap.",
+                    content_length,
+                    MAX_BUCKET_CAUSE_LIST_BYTES,
+                )
+                return None
+            body = obj["Body"]
+            try:
+                data = body.read(MAX_BUCKET_CAUSE_LIST_BYTES + 1)
+            except TypeError:  # test doubles exposing read() without a size
+                data = body.read()
+            if isinstance(data, (bytes, bytearray)) and len(data) > MAX_BUCKET_CAUSE_LIST_BYTES:
+                log.warning(
+                    "Bucket cause list exceeded the %d-byte safety cap.",
+                    MAX_BUCKET_CAUSE_LIST_BYTES,
+                )
+                return None
+            return data.decode("utf-8", errors="replace") if isinstance(data, (bytes, bytearray)) else str(data)
         except ImportError:
             pass
         except Exception:
@@ -422,9 +503,26 @@ def fetch_bucket_cause_lists_text(
                     con.execute("SET http_timeout=4000")
                     con.execute("SET http_retries=2")
                     con.execute(secret_sql)
-                    row = con.execute("SELECT content FROM read_text(?)", [s3_uri]).fetchone()
+                    try:
+                        row = con.execute(
+                            "SELECT content FROM read_text(?, maximum_object_size=?)",
+                            [s3_uri, MAX_BUCKET_CAUSE_LIST_BYTES],
+                        ).fetchone()
+                    except duckdb.Error:
+                        # Older DuckDB bindings lack maximum_object_size; fall
+                        # back to a read-then-check (still bounded before parse).
+                        row = con.execute(
+                            "SELECT content FROM read_text(?)", [s3_uri]
+                        ).fetchone()
                     if row and row[0]:
-                        return str(row[0])
+                        content = str(row[0])
+                        if len(content.encode("utf-8", errors="replace")) > MAX_BUCKET_CAUSE_LIST_BYTES:
+                            log.warning(
+                                "Bucket cause list exceeded the %d-byte safety cap.",
+                                MAX_BUCKET_CAUSE_LIST_BYTES,
+                            )
+                            return None
+                        return content
                 finally:
                     con.close()
         except Exception:
@@ -441,11 +539,7 @@ def fetch_bucket_cause_lists_text(
     if url:
         try:
             with httpx.Client(timeout=timeout_s, follow_redirects=False) as client:
-                resp = client.get(url)
-                if resp.status_code == 404:
-                    return None
-                resp.raise_for_status()
-                return resp.text
+                return _read_httpx_text_bounded(client, url)
         except Exception:
             log.warning("Failed to fetch public bucket cause lists from %s", url, exc_info=True)
     return None
@@ -639,13 +733,33 @@ class CauseListStore:
     def _load_jsonl_entries(self, jsonl_path: Path) -> list[CauseListEntry]:
         if not jsonl_path.is_file():
             return []
+        try:
+            if jsonl_path.stat().st_size > MAX_BUCKET_CAUSE_LIST_BYTES:
+                log.warning(
+                    "Cause-list JSONL %s exceeds the %d-byte safety cap; ignoring.",
+                    jsonl_path,
+                    MAX_BUCKET_CAUSE_LIST_BYTES,
+                )
+                return []
+        except OSError:
+            return []
         return self._parse_jsonl_payload(jsonl_path.read_text(encoding="utf-8"))
 
     @staticmethod
     def _parse_jsonl_payload(raw_text: str | bytes | None) -> list[CauseListEntry]:
         if raw_text is None:
             return []
-        text = raw_text.decode("utf-8", errors="replace") if isinstance(raw_text, bytes) else str(raw_text)
+        if isinstance(raw_text, bytes):
+            raw_bytes = raw_text
+        else:
+            raw_bytes = str(raw_text).encode("utf-8", errors="replace")
+        if len(raw_bytes) > MAX_BUCKET_CAUSE_LIST_BYTES:
+            log.warning(
+                "Cause-list payload exceeds the %d-byte safety cap; refusing to parse.",
+                MAX_BUCKET_CAUSE_LIST_BYTES,
+            )
+            return []
+        text = raw_bytes.decode("utf-8", errors="replace")
         if not text.strip():
             return []
         out: list[CauseListEntry] = []
@@ -653,6 +767,12 @@ class CauseListStore:
             stripped = line.strip()
             if not stripped:
                 continue
+            if len(out) >= MAX_CAUSE_LIST_ENTRIES:
+                log.warning(
+                    "Cause-list payload exceeds the %d-entry cap; truncating.",
+                    MAX_CAUSE_LIST_ENTRIES,
+                )
+                break
             try:
                 obj = json.loads(stripped)
             except json.JSONDecodeError:

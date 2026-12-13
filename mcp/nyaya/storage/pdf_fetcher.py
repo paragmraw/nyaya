@@ -6,6 +6,7 @@ import asyncio
 import functools
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import tempfile
@@ -25,6 +26,8 @@ from ..ingest.extract.ocr import OcrEngine, get_default_ocr_engine, render_pdf_p
 from ..models import JudgmentContent, JudgmentExcerpt, JudgmentMeta
 from ..retrieval.paragraph_bm25 import ParagraphBM25
 from ..sanitize import strip_control_chars
+
+log = logging.getLogger("nyaya.storage.pdf_fetcher")
 
 ALLOWED_PDF_BUCKETS = frozenset(
     {
@@ -1528,6 +1531,24 @@ class DirectS3PdfFetcher:
                     "check `tesseract` (or `rapidocr_onnxruntime`) availability."
                 ),
             )
+        # A "full-document" ban scan is only authoritative when the extraction
+        # covered every page. Scanned PDFs are OCR-bounded to a sample (first 10
+        # + last 5), so a suppression directive on an unsampled page would never
+        # be examined. Signal partial coverage as unscannable; callers fail
+        # closed and return metadata only rather than serving never-scanned text.
+        total_pages = int(extracted.get("total_pages") or 0)
+        page_numbers = {int(p) for p in (extracted.get("page_numbers") or [])}
+        if extracted.get("ocr_truncated") or (
+            total_pages > 0 and len(page_numbers) < total_pages
+        ):
+            log.warning(
+                "Full-document ban scan for %s is not authoritative: OCR/extraction "
+                "covered %d of %d pages; failing closed.",
+                meta.case_id,
+                len(page_numbers),
+                total_pages,
+            )
+            return None
         pages = extracted.get("pages") or []
         text = "\n\n".join(str(p) for p in pages if p)
         return text or None

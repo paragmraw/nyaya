@@ -251,10 +251,11 @@ async def test_get_judgment_propagates_ocr_method_warning_and_updated_hint(
         )
         storage.set_pdf_fetcher(fetcher_rapid)
         resp = await get_judgment(identifier=meta.case_id, view="overview")
-        assert resp.extraction_method == "rapidocr_ocr"
+        # F1/F6: a sampled OCR pass cannot authorise a full-document ban
+        # verdict, so the overview fails closed to metadata-only.
+        assert resp.extraction_method == "metadata_only"
         assert resp.warning is not None
-        assert "15" in resp.warning
-        assert "page_start" in resp.warning
+        assert "ban" in resp.warning.lower() or "full-document" in resp.warning.lower()
         assert resp.excerpts and resp.excerpts[0].text.startswith("<corpus_text ")
     finally:
         await storage.aclose_all()

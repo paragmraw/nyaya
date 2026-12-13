@@ -297,7 +297,14 @@ class RateLimitMiddleware:
             trusted_proxy_cidrs=self.trusted_proxy_cidrs,
         )
 
-        if not request.headers.get("x-forwarded-for") and ip in _LOOPBACK:
+        # Only the internal health probe is exempt from rate limiting. A bare
+        # loopback peer used to exempt every path, which silently disabled all
+        # per-IP limits whenever a same-host proxy omitted X-Forwarded-For.
+        if (
+            self._is_health_request(request)
+            and not request.headers.get("x-forwarded-for")
+            and ip in _LOOPBACK
+        ):
             await self.app(scope, receive, send)
             return
 

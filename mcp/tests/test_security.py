@@ -323,14 +323,17 @@ def test_chat_rate_limit_only_applies_to_post():
         assert r.status_code == 200
 
 
-def test_loopback_exempt_without_xff(monkeypatch):
+def test_loopback_exempts_health_only(monkeypatch):
+    """F36: loopback is trusted for /health, not for every API route."""
     monkeypatch.setattr(rl, "_get_remote_address", lambda request, **kw: "127.0.0.1")
     backend = InMemoryBackend()
     app = _make_app(RateLimitMiddleware, read_per_min=2, backend=backend)
     with TestClient(app) as client:
-        for _ in range(10):
+        for _ in range(2):
             r = client.post("/echo", json={"x": 1})
             assert r.status_code == 200
+        assert client.post("/echo", json={"x": 1}).status_code == 429
+        assert client.get("/health").status_code == 200
 
 
 def test_loopback_not_exempt_with_xff():

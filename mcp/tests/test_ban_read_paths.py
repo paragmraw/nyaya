@@ -20,6 +20,8 @@ from nyaya.models import (
     AnalyticsResult,
     CitationEdgeRecord,
     JudgmentCard,
+    JudgmentContent,
+    JudgmentExcerpt,
     JudgmentMeta,
     JudgmentSearchResponse,
     PrecedentEdge,
@@ -30,6 +32,7 @@ from nyaya.models import (
 
 cross_reference_mod = importlib.import_module("nyaya.tools.cross_reference")
 get_judgment_mod = importlib.import_module("nyaya.tools.get_judgment")
+batch_mod = importlib.import_module("nyaya.tools.get_judgments_batch")
 analytics_mod = importlib.import_module("nyaya.tools.judgment_analytics")
 search_mod = importlib.import_module("nyaya.tools.search_judgments")
 trace_mod = importlib.import_module("nyaya.tools.trace_precedent")
@@ -337,3 +340,66 @@ def test_trace_precedent_withholds_and_drops_banned_edges(
     assert len(resp.edges) == 1
     assert resp.edges[0].related_case.case_id == "sc:2024:clean-related"
     assert resp.edges[0].quoting_excerpt is None
+
+
+class _BudgetFetcher:
+    """Clean full-document text without any network or PDF parsing."""
+
+    def __init__(self) -> None:
+        self.scans = 0
+
+    async def fetch_document_text(self, meta: JudgmentMeta) -> str:
+        self.scans += 1
+        return f"Page 1. {CLEAN_TEXT}\nPage 2. More clean reasoning."
+
+    async def fetch_and_read(self, meta: JudgmentMeta, **kwargs: Any) -> JudgmentContent:
+        return JudgmentContent(
+            case_id=meta.case_id,
+            mode=kwargs.get("mode", "overview"),
+            extraction_quality="verified",
+            extraction_method="pypdfium2_s3_pdf",
+            excerpts=[JudgmentExcerpt(para_num=1, text=CLEAN_TEXT)],
+            total_paragraphs=1,
+            total_pages=2,
+            chars_per_page=40.0,
+        )
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def test_batch_cold_pdf_scan_budget_and_cache_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fetcher = _BudgetFetcher()
+    guard.clear_document_ban_cache()
+    monkeypatch.setattr("nyaya.storage.get_pdf_fetcher", lambda: fetcher)
+    monkeypatch.setattr(get_judgment_mod, "get_pdf_fetcher", lambda: fetcher)
+
+    def _resolve(ident: str, **kwargs: Any) -> list[JudgmentMeta]:
+        del kwargs
+        return [_meta(case_id=f"sc:2024:{ident}")]
+
+    monkeypatch.setattr(get_judgment_mod, "resolve_judgment_across_tiers", _resolve)
+
+    # The document-ban cache is reused across calls: a warm hit is free.
+    first = await batch_mod.get_judgments_batch(["cache-me"], view="overview")
+    assert first.returned == 1
+    assert fetcher.scans == 1
+    second = await batch_mod.get_judgments_batch(["cache-me"], view="overview")
+    assert second.returned == 1
+    assert fetcher.scans == 1
+
+    # A cold batch is bounded to MAX_BATCH_PDF_SCANS full-document scans; the
+    # remaining identifiers degrade to verified metadata with a clear warning.
+    guard.clear_document_ban_cache()
+    fetcher.scans = 0
+    identifiers = [f"cold-{i}" for i in range(6)]
+    resp = await batch_mod.get_judgments_batch(identifiers, view="overview")
+    assert resp.returned == 6
+    assert fetcher.scans == batch_mod.MAX_BATCH_PDF_SCANS
+    notes = [r.warning for r in resp.results if r.warning]
+    assert sum("budget exhausted" in note.lower() for note in notes) == 3
+    for item in resp.results:
+        for ex in item.excerpts:
+            assert ex.text.startswith("<corpus_text ")

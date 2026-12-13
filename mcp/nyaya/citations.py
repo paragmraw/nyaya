@@ -8,7 +8,6 @@ the native MCP preview agent.
 from __future__ import annotations
 
 import bisect
-import hashlib
 import json
 import logging
 import re
@@ -793,13 +792,10 @@ _MARKER_EXPR = r"(?P<marker>s(?:ec(?:tion)?s?|s)?|Reg(?:ulation)?s?|Rules?)"
 
 
 def _merged_alias_map(alias_map: Mapping[str, str] | None) -> dict[str, str]:
-    merged = dict(_DEFAULT_ALIAS_MAP)
-    if alias_map:
-        for k, v in alias_map.items():
-            clean_k = re.sub(r"\s+", " ", BIDI_RE.sub("", k).strip().lower())
-            if clean_k and v:
-                merged[clean_k] = v
-    return merged
+    """Return a fresh merged alias map (callers may mutate the copy)."""
+    if isinstance(alias_map, _MergedAliasMap):
+        return dict(alias_map)
+    return dict(_alias_context(alias_map).merged)
 
 
 class _OccupiedSpans:
@@ -858,65 +854,204 @@ def _resolve_act_alias(raw_act: str, aliases: Mapping[str, str]) -> str:
     return aliases.get(key, raw_act.strip())
 
 
-# Compiled alias alternations are expensive to build (tens of thousands of act
-# aliases) and were previously rebuilt on every parse. Cache them by a stable
-# digest of the alias map so a request cannot force repeated recompilation.
-_ALIAS_PATTERN_CACHE: dict[str, tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str] | None] | None] = {}
-_ALIAS_PATTERN_CACHE_ORDER: list[str] = []
-_MAX_ALIAS_PATTERN_CACHE = 8
-_MAX_ALIAS_ALTERNATIVES = 25_000
+# Alias-map normalization (whitespace/BiDi cleanup of every key), the first-word
+# index and the compiled act patterns are expensive for a populated core (tens
+# of thousands of act names). A single request parses 60-100 citation strings,
+# so cache all of it by alias-map object identity. The cache holds a reference
+# to the source map for as long as the entry lives, so an ``id()`` key cannot be
+# recycled for a different object.
+_MAX_ALIAS_CONTEXTS = 8
+# Only aliases that actually occur in the parsed text are compiled into the
+# alternation (F8/F20). Alternation cost then tracks the input rather than the
+# corpus alias count. These caps bound the lookup and compile work for
+# adversarial maps; normal legal text matches a handful of aliases.
+_MAX_MATCHED_ALIASES = 2_000
+_MAX_PUNCT_ALIASES = 2_048
+_MAX_ALIAS_SCAN_BUDGET = 200_000
+_MAX_COMPILED_PATTERNS = 16
+
+_ALNUM_RUN_RE = re.compile(r"[A-Za-z0-9]+")
 
 
-def _alias_digest(aliases: Mapping[str, str]) -> str:
-    h = hashlib.blake2b(digest_size=16)
-    for key, value in aliases.items():
-        h.update(key.encode("utf-8", "ignore"))
-        h.update(b"\x00")
-        h.update(str(value).encode("utf-8", "ignore"))
-        h.update(b"\x01")
-    return h.hexdigest()
+class _MergedAliasMap(dict[str, str]):
+    """Marker type: keys and whitespace already normalized, safe to reuse in place."""
+
+
+class _AliasContext:
+    """Normalized alias map plus lazily built lookup structures."""
+
+    __slots__ = ("source", "merged", "index", "patterns")
+
+    def __init__(self, source: Mapping[str, str] | None, merged: _MergedAliasMap) -> None:
+        self.source = source
+        self.merged = merged
+        self.index: tuple[dict[str, list[str]], list[str]] | None = None
+        self.patterns: dict[
+            tuple[str, ...],
+            tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str] | None],
+        ] = {}
+
+
+_ALIAS_CONTEXT_CACHE: dict[int, _AliasContext] = {}
+_ALIAS_CONTEXT_ORDER: list[int] = []
+
+
+def _store_alias_context(key: int, entry: _AliasContext) -> None:
+    if key in _ALIAS_CONTEXT_CACHE:
+        _ALIAS_CONTEXT_CACHE[key] = entry
+        return
+    _ALIAS_CONTEXT_CACHE[key] = entry
+    _ALIAS_CONTEXT_ORDER.append(key)
+    while len(_ALIAS_CONTEXT_ORDER) > _MAX_ALIAS_CONTEXTS:
+        evicted = _ALIAS_CONTEXT_ORDER.pop(0)
+        _ALIAS_CONTEXT_CACHE.pop(evicted, None)
+
+
+def _normalize_alias_map(alias_map: Mapping[str, str]) -> _MergedAliasMap:
+    merged = _MergedAliasMap(_DEFAULT_ALIAS_MAP)
+    for k, v in alias_map.items():
+        clean_k = re.sub(r"\s+", " ", BIDI_RE.sub("", str(k)).strip().lower())
+        if clean_k and v:
+            merged[clean_k] = v
+    return merged
+
+
+def _alias_context(alias_map: Mapping[str, str] | None) -> _AliasContext:
+    """Return the cached normalized map/index for ``alias_map`` (identity keyed)."""
+    if isinstance(alias_map, _MergedAliasMap):
+        entry = _ALIAS_CONTEXT_CACHE.get(id(alias_map))
+        if entry is not None and entry.merged is alias_map:
+            return entry
+        entry = _AliasContext(alias_map, alias_map)
+        _store_alias_context(id(alias_map), entry)
+        return entry
+
+    if alias_map is None:
+        entry = _ALIAS_CONTEXT_CACHE.get(0)
+        if entry is not None and entry.source is None:
+            return entry
+        entry = _AliasContext(None, _MergedAliasMap(_DEFAULT_ALIAS_MAP))
+        _store_alias_context(0, entry)
+        _store_alias_context(id(entry.merged), entry)
+        return entry
+
+    entry = _ALIAS_CONTEXT_CACHE.get(id(alias_map))
+    if entry is not None and entry.source is alias_map:
+        return entry
+    entry = _AliasContext(alias_map, _normalize_alias_map(alias_map))
+    _store_alias_context(id(alias_map), entry)
+    _store_alias_context(id(entry.merged), entry)
+    return entry
+
+
+def _alias_lookup_index(
+    context: _AliasContext,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Index aliases by their first alphanumeric run; keep punctuation-led ones aside."""
+    if context.index is not None:
+        return context.index
+    index: dict[str, list[str]] = {}
+    other: list[str] = []
+    for alias in context.merged:
+        run = _ALNUM_RUN_RE.match(alias)
+        if run is None:
+            other.append(alias)
+        else:
+            index.setdefault(run.group(0), []).append(alias)
+    for bucket in index.values():
+        # Longest first so a scan-budget cutoff never hides a specific long form.
+        bucket.sort(key=len, reverse=True)
+    # Bounded fallback for aliases that start with punctuation; over-inclusion is
+    # harmless because the compiled pattern's lookbehind still gates matches.
+    context.index = (index, other[:_MAX_PUNCT_ALIASES])
+    return context.index
+
+
+def _matched_aliases(text: str, context: _AliasContext) -> list[str]:
+    """Return the aliases (case-insensitively) present in ``text``.
+
+    A first-token/phrase lookup replaces compiling every corpus alias: work is
+    proportional to the input text rather than to the map size, so a 50,000-char
+    request cannot drive 25,000 alternation branches per position (F8). Short
+    common aliases such as ``IPC`` are always found, so they can no longer be
+    truncated away by a longest-first cut of the whole map (F20).
+    """
+    index, other = _alias_lookup_index(context)
+    lowered = text.lower()
+    found: dict[str, None] = {}
+    scanned = 0
+    for run in _ALNUM_RUN_RE.finditer(lowered):
+        bucket = index.get(run.group(0))
+        if not bucket:
+            continue
+        start = run.start()
+        for alias in bucket:
+            scanned += 1
+            if alias not in found and lowered.startswith(alias, start):
+                found[alias] = None
+            if scanned >= _MAX_ALIAS_SCAN_BUDGET:
+                break
+        if scanned >= _MAX_ALIAS_SCAN_BUDGET:
+            break
+    for alias in other:
+        if alias in lowered:
+            found.setdefault(alias, None)
+
+    matched = list(found)
+    if len(matched) > _MAX_MATCHED_ALIASES:
+        matched.sort(key=len, reverse=True)
+        del matched[_MAX_MATCHED_ALIASES:]
+    return matched
 
 
 def _compiled_alias_patterns(
     aliases: Mapping[str, str],
+    text: str,
 ) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str] | None] | None:
-    """Return cached ``(act_before, sec_before, bare_act)`` alias patterns."""
-    digest = _alias_digest(aliases)
-    if digest in _ALIAS_PATTERN_CACHE:
-        return _ALIAS_PATTERN_CACHE[digest]
+    """Return ``(act_before, sec_before, bare_act)`` compiled from aliases occurring in ``text``."""
+    context = _alias_context(aliases)
+    matched = _matched_aliases(text, context)
+    if not matched:
+        return None
 
-    act_keys = sorted(aliases.keys(), key=len, reverse=True)[:_MAX_ALIAS_ALTERNATIVES]
-    if not act_keys:
-        result = None
-    else:
-        act_alt = "|".join(re.escape(k) for k in act_keys)
-        act_before_re = re.compile(
-            rf"(?<![A-Za-z0-9])(?P<act>{act_alt})(?![A-Za-z0-9])(?:\s*,?\s*(?:18|19|20)\d{{2}})?\s*,?\s*{_MARKER_EXPR}\.?\s*{_CHAIN_EXPR}",
+    cache_key = tuple(matched)
+    cached = context.patterns.get(cache_key)
+    if cached is not None:
+        return cached
+
+    # Longest alias first so a short alias never shadows a more specific form.
+    act_keys = sorted(matched, key=len, reverse=True)
+    act_alt = "|".join(re.escape(k) for k in act_keys)
+    # Every whitespace run is bounded: the old prefix had two adjacent unbounded
+    # ``\s*`` runs around the optional year, which backtracked quadratically on
+    # "IPC" followed by a long run of spaces (F2).
+    act_before_re = re.compile(
+        rf"(?<![A-Za-z0-9])(?P<act>{act_alt})(?![A-Za-z0-9])"
+        rf"(?:\s{{0,16}},?\s{{0,16}}(?:18|19|20)\d{{2}})?"
+        rf"\s{{0,16}},?\s{{0,16}}{_MARKER_EXPR}\.?\s{{0,16}}{_CHAIN_EXPR}",
+        re.IGNORECASE,
+    )
+    sec_before_re = re.compile(
+        rf"\b{_MARKER_EXPR}\.?\s*{_CHAIN_EXPR}\s+(?:of\s+(?:the\s+)?)?(?P<act>{act_alt})(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+    bare_act_keys = [
+        k
+        for k in act_keys
+        if context.merged[k] != "Constitution" and context.merged[k] not in _REGULATOR_ACTS
+    ]
+    bare_act_re: re.Pattern[str] | None = None
+    if bare_act_keys:
+        bare_act_alt = "|".join(re.escape(k) for k in bare_act_keys)
+        bare_act_re = re.compile(
+            rf"(?<![A-Za-z0-9])(?P<act>{bare_act_alt})(?![A-Za-z0-9])\s+(?!(?:18|19|20)\d{{2}}(?![A-Za-z0-9]))(?P<base>\d{{1,4}}[A-Z]{{0,2}})(?!\s*(?:INSC\b|:|SCC\b|SCR\b|SCALE\b|JT\b|Cr\.?\s*LJ\b|CrLJ\b))(?P<sub>(?:\([0-9a-zA-Z]+\)){{0,4}})",
             re.IGNORECASE,
         )
-        sec_before_re = re.compile(
-            rf"\b{_MARKER_EXPR}\.?\s*{_CHAIN_EXPR}\s+(?:of\s+(?:the\s+)?)?(?P<act>{act_alt})(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        )
-        bare_act_keys = [
-            k
-            for k in act_keys
-            if aliases[k] != "Constitution" and aliases[k] not in _REGULATOR_ACTS
-        ]
-        bare_act_re: re.Pattern[str] | None = None
-        if bare_act_keys:
-            bare_act_alt = "|".join(re.escape(k) for k in bare_act_keys)
-            bare_act_re = re.compile(
-                rf"(?<![A-Za-z0-9])(?P<act>{bare_act_alt})(?![A-Za-z0-9])\s+(?!(?:18|19|20)\d{{2}}(?![A-Za-z0-9]))(?P<base>\d{{1,4}}[A-Z]{{0,2}})(?!\s*(?:INSC\b|:|SCC\b|SCR\b|SCALE\b|JT\b|Cr\.?\s*LJ\b|CrLJ\b))(?P<sub>(?:\([0-9a-zA-Z]+\)){{0,4}})",
-                re.IGNORECASE,
-            )
-        result = (act_before_re, sec_before_re, bare_act_re)
+    result = (act_before_re, sec_before_re, bare_act_re)
 
-    _ALIAS_PATTERN_CACHE[digest] = result
-    _ALIAS_PATTERN_CACHE_ORDER.append(digest)
-    while len(_ALIAS_PATTERN_CACHE_ORDER) > _MAX_ALIAS_PATTERN_CACHE:
-        evicted = _ALIAS_PATTERN_CACHE_ORDER.pop(0)
-        _ALIAS_PATTERN_CACHE.pop(evicted, None)
+    context.patterns[cache_key] = result
+    if len(context.patterns) > _MAX_COMPILED_PATTERNS:
+        del context.patterns[next(iter(context.patterns))]
     return result
 
 
@@ -929,7 +1064,7 @@ def parse_citations(
     if not text or not text.strip():
         return []
 
-    aliases = _merged_alias_map(alias_map)
+    aliases = _alias_context(alias_map).merged
     results: list[ParsedCitation] = []
     occupied = _OccupiedSpans()
 
@@ -1209,7 +1344,7 @@ def parse_citations(
             )
 
     # 12. Statute sections & regulator clauses (dual-order with chained sections)
-    compiled_patterns = _compiled_alias_patterns(aliases)
+    compiled_patterns = _compiled_alias_patterns(aliases, text)
     if compiled_patterns is not None:
         act_before_re, sec_before_re, bare_act_re = compiled_patterns
 
@@ -1495,7 +1630,9 @@ def _build_aliases_for_payloads(
     tool_payloads: Sequence[str],
     alias_map: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    merged = _merged_alias_map(alias_map)
+    # Keys are already normalized, so the copy is a cheap C-level dict build; the
+    # copy is then mutated with per-payload aliases without touching the cache.
+    merged = _MergedAliasMap(_alias_context(alias_map).merged)
     for content in tool_payloads:
         if not content or not content.strip():
             continue
@@ -1619,6 +1756,64 @@ def _marker_candidate_keys(
     return _keys_from_citation_str(ref_clean, aliases)
 
 
+_REF_MARKER_PREFIX_RE = re.compile(
+    r"^(?:s(?:ec(?:tion)?)?\.?\s*|art(?:icle)?\.?\s*|reg(?:ulation)?\.?\s*)",
+    re.IGNORECASE,
+)
+_JUDGMENT_MARKER_ACTS = frozenset({"judgment", "judgments", "case", "cases"})
+
+
+def _marker_payload_fully_parsed(
+    act: str,
+    ref: str,
+    aliases: Mapping[str, str],
+) -> bool:
+    """True when the marker payload has no unparsed alphanumeric residue (F24).
+
+    ``_marker_candidate_keys`` only returns keys parsed from the payload, so
+    fabricated text outside the first parsed citation span
+    (``[[act: IPC s.302, ref: 999]]``) never becomes a candidate and could ride
+    on the grounded portion. Require every alphanumeric character of the
+    payload to be either the act field or inside a parsed citation span.
+    """
+    act_clean = act.strip()
+    ref_clean = ref.strip()
+    if not ref_clean:
+        return False
+    # Whole-ref forms consumed by a strict anchored fallback in _extra_marker_keys.
+    if _CIRCULAR_OR_NOTIF_RE.fullmatch(ref_clean) or _AMEND_NUM_RE.fullmatch(ref_clean):
+        return True
+
+    payload = f"{act_clean} {ref_clean}" if act_clean else ref_clean
+    parsed = parse_citations(payload, alias_map=aliases)
+    if not parsed:
+        # No citation span: accept only forms where the whole ref is the key.
+        if act_clean.lower() in _JUDGMENT_MARKER_ACTS or (
+            canonicalize_court(act_clean) is not None and act_clean.lower() not in aliases
+        ):
+            return True
+        stripped = _REF_MARKER_PREFIX_RE.sub("", ref_clean).strip()
+        return bool(
+            _SINGLE_REF_RE.fullmatch(stripped)
+            or _CONST_ART_RE.fullmatch(ref_clean)
+            or _CONST_SCHED_RE.fullmatch(ref_clean)
+            or _CPC_ORDER_RULE_RE.fullmatch(ref_clean)
+            or _CPC_PLURAL_RE.fullmatch(ref_clean)
+            or _CPC_INVERTED_RE.fullmatch(ref_clean)
+        )
+
+    covered = bytearray(len(payload))
+    # The act field names the provision; its own text is expected residue.
+    for i in range(min(len(act_clean), len(payload))):
+        covered[i] = 1
+    for citation in parsed:
+        if citation.span:
+            start, end = citation.span
+            for i in range(max(start, 0), min(end, len(payload))):
+                covered[i] = 1
+    return not any(ch.isalnum() and not covered[i] for i, ch in enumerate(payload))
+
+
 def _repair_whitespace_around_markers(text: str) -> str:
     """Collapse marker-removal spacing debris between surviving citation markers."""
     punct_re = r"[ \t]+([.,;:!?])"
@@ -1679,8 +1874,14 @@ def verify_inline_markers(
             act_str, ref_str, aliases
         )
         # Every parsed candidate must be grounded. Accepting a partial match
-        # would let a fabricated citation ride along with a real one.
-        return bool(candidates) and candidates <= grounded_keys
+        # would let a fabricated citation ride along with a real one. The
+        # payload must also be fully consumed: text outside the parsed spans
+        # is unverified and would otherwise survive inside the marker (F24).
+        return (
+            bool(candidates)
+            and candidates <= grounded_keys
+            and _marker_payload_fully_parsed(act_str, ref_str, aliases)
+        )
 
     parts: list[str] = []
     pos = 0

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import sqlite3
 import threading
 from collections.abc import Iterable, Sequence
 from datetime import date as Date
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +62,8 @@ from ..models import (
     TraceDirection,
 )
 from ..sanitize import BIDI_RE, strip_control_chars
+
+log = logging.getLogger(__name__)
 
 SCHEMA_DDL = """
 PRAGMA foreign_keys = ON;
@@ -415,15 +419,25 @@ def _bounded_filter(value: str | None, field: str) -> str | None:
     return text
 
 
+@lru_cache(maxsize=8192)
+def _short_boundary_pattern(tok: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9])(?<![a-z0-9]'){re.escape(tok)}(?![a-z0-9])")
+
+
+@lru_cache(maxsize=8192)
+def _stem_boundary_pattern(stem: str) -> re.Pattern[str]:
+    return re.compile(rf"\b{re.escape(stem)}(?:{_INFLECTION_ALT})?\b")
+
+
 def _token_matches_boundary(tok: str, haystack: str) -> bool:
     """Match a lowercased token against a lowercased haystack with strict word boundaries."""
     tok = tok.lower()
     if not tok:
         return False
     if len(tok) < 6:
-        return bool(
-            re.search(rf"(?<![a-z0-9])(?<![a-z0-9]'){re.escape(tok)}(?![a-z0-9])", haystack)
-        )
+        # Compiled patterns are cached so a caller-supplied token list cannot
+        # force a re.compile() per candidate per token (F14/F15).
+        return bool(_short_boundary_pattern(tok).search(haystack))
     stems = [tok]
     for suf in _INFLECTION_SUFFIXES:
         if tok.endswith(suf):
@@ -431,7 +445,7 @@ def _token_matches_boundary(tok: str, haystack: str) -> bool:
             if len(stem) >= 5 and stem not in stems:
                 stems.append(stem)
     for stem in stems:
-        if re.search(rf"\b{re.escape(stem)}(?:{_INFLECTION_ALT})?\b", haystack):
+        if _stem_boundary_pattern(stem).search(haystack):
             return True
     return False
 
@@ -539,8 +553,10 @@ class SqliteStore:
         if conn is not None:
             return conn
         if not self.db_path.is_file():
+            # Never disclose the absolute path to a client-bound error message.
+            log.warning("SQLite core not found at %s", self.db_path)
             raise StorageUnavailable(
-                f"SQLite core not found at {self.db_path}",
+                "SQLite core is unavailable.",
                 degraded_capabilities=["sqlite_core"],
                 hint="Run `nyaya-mcp sync` or set NYAYA_DATA_DIR.",
             )
@@ -551,8 +567,9 @@ class SqliteStore:
             conn.execute("PRAGMA mmap_size=67108864")
             conn.execute("PRAGMA query_only=ON")
         except sqlite3.Error as exc:
+            log.error("Failed to open SQLite core: %s", exc, exc_info=True)
             raise StorageUnavailable(
-                f"Failed to open SQLite core: {exc}",
+                "SQLite core is unavailable.",
                 degraded_capabilities=["sqlite_core"],
             ) from exc
         with self._lock:
@@ -1625,6 +1642,8 @@ class SqliteStore:
         self,
         case_id: str,
         target_bench_strength: int | None = None,
+        *,
+        commercial_safe_only: bool | None = None,
     ) -> int:
         """Count citing judgments with bench strength strictly greater than target."""
         con = self._conn()
@@ -1636,10 +1655,18 @@ class SqliteStore:
             bench = int(row["bench_strength"]) if row and row["bench_strength"] is not None else 0
         else:
             bench = int(target_bench_strength)
+        cs_clause = ""
+        if self._effective_cs(commercial_safe_only):
+            edge_cols = self._table_columns(con, "citation_edges")
+            cs_clause = (
+                " AND commercial_safe = 1"
+                if "commercial_safe" in edge_cols
+                else _legacy_edge_cs_predicate()
+            )
         cnt_row = con.execute(
             "SELECT count(*) FROM citation_edges "
             "WHERE to_id = ? AND to_kind = 'judgment' AND from_kind = 'judgment' "
-            "AND coalesce(from_bench_str, 0) > ?",
+            "AND coalesce(from_bench_str, 0) > ?" + cs_clause,
             (case_id, bench),
         ).fetchone()
         return int(cnt_row[0]) if cnt_row else 0
@@ -1711,20 +1738,37 @@ class SqliteStore:
         limit = max(1, min(int(limit), 25))
         offset = max(0, min(int(offset), MAX_OFFSET))
 
+        edge_cols = self._table_columns(con, "citation_edges")
+        has_edge_cs = "commercial_safe" in edge_cols
+        # In commercial-safe mode the summary counts must exclude the same
+        # hidden edges the returned list does, otherwise they leak the size of
+        # the non-commercial citation graph.
+        cs_clause = (
+            (" AND commercial_safe = 1" if has_edge_cs else _legacy_edge_cs_predicate())
+            if cs_only
+            else ""
+        )
+
         cited_by_total = int(
             con.execute(
-                "SELECT count(*) FROM citation_edges WHERE to_id = ? AND to_kind = 'judgment' AND from_kind = 'judgment'",
+                "SELECT count(*) FROM citation_edges WHERE to_id = ? AND to_kind = 'judgment' AND from_kind = 'judgment'"
+                + cs_clause,
                 (target_meta.case_id,),
             ).fetchone()[0]
         )
         cites_total = int(
             con.execute(
-                "SELECT count(*) FROM citation_edges WHERE from_id = ? AND from_kind = 'judgment' AND to_kind = 'judgment'",
+                "SELECT count(*) FROM citation_edges WHERE from_id = ? AND from_kind = 'judgment' AND to_kind = 'judgment'"
+                + cs_clause,
                 (target_meta.case_id,),
             ).fetchone()[0]
         )
         target_bench = target_meta.bench_strength or 0
-        larger_cnt = self.count_larger_bench_citations(target_meta.case_id, target_bench)
+        larger_cnt = self.count_larger_bench_citations(
+            target_meta.case_id,
+            target_bench,
+            commercial_safe_only=cs_only,
+        )
 
         edges_rows: list[tuple[str, sqlite3.Row]] = []
         if direction in ("cited_by", "both"):

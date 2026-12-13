@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -70,6 +72,12 @@ _VALID_SPDX_LICENSES = frozenset(
     }
 )
 
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_sha256_digest(value: str) -> bool:
+    return bool(_SHA256_RE.fullmatch(value.strip()))
+
 
 def is_non_commercial_license(license_spdx: str) -> bool:
     """Return True if an SPDX identifier restricts commercial use."""
@@ -127,6 +135,13 @@ class SourceEntry(BaseModel):
     # Per-artifact sha256 pins (artifact filename -> digest). Used by Vaquill
     # packs and single-file research downloads.
     file_sha256: dict[str, str] = Field(default_factory=dict)
+    # Out-of-band SHA-256 of a single archive/bundle artifact (e.g. the DDL
+    # 81M district-court zip). Record the real digest with an explicit
+    # ``--update-pins`` run and verify it before extraction (F26).
+    archive_sha256: str | None = None
+    # Immutable Archive.org item identifiers (item key -> identifier) for
+    # multi-item sources such as the Constituent Assembly Debates (F27).
+    archive_item_ids: dict[str, str] = Field(default_factory=dict)
     # ``dataset_id`` / ``github:owner/repo`` -> immutable commit SHA for
     # multi-dataset sources (IL-TUR, NyayaAnumana, OpenNyAI).
     dataset_revisions: dict[str, str] = Field(default_factory=dict)
@@ -196,6 +211,12 @@ class SourceEntry(BaseModel):
                     f"Source {self.id!r} URI {self.uri!r} contains banned upstream {banned!r}."
                 )
 
+        if self.archive_sha256 is not None and not _is_sha256_digest(self.archive_sha256):
+            raise ValueError(
+                f"Source {self.id!r} archive_sha256 {self.archive_sha256!r} is not a "
+                "64-char hex SHA-256 digest."
+            )
+
         is_nc = is_non_commercial_license(lic) or self.terms_status == "non_commercial_only"
         if is_nc and self.commercial_safe is True:
             raise ValueError(
@@ -262,7 +283,13 @@ class Lockfile(BaseModel):
         if source_id in seen:
             return False
         src = self.get_source(source_id)
-        if src.sha256 or src.file_sha256 or src.revision or src.dataset_revisions:
+        if (
+            src.sha256
+            or src.archive_sha256
+            or src.file_sha256
+            or src.revision
+            or src.dataset_revisions
+        ):
             return True
         if src.pin_source:
             try:
@@ -303,3 +330,111 @@ def load_and_validate_lockfile(path: Path | str = DEFAULT_LOCKFILE_PATH) -> Lock
     if not isinstance(raw, dict):
         raise ValueError(f"Lockfile at {lock_path} must be a YAML mapping.")
     return Lockfile.model_validate(raw)
+
+
+def source_pins_required() -> bool:
+    """Return True when the run must fail closed on any missing source pin.
+
+    Operators and the CI ingest gate set ``NYAYA_REQUIRE_SOURCE_PINS=1`` so an
+    unpinned mutable upstream (DDL Dropbox share, Archive.org CAD item, ...)
+    cannot be fetched and published silently.
+    """
+    return os.environ.get("NYAYA_REQUIRE_SOURCE_PINS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def update_source_pins_requested(explicit: bool = False) -> bool:
+    """Return True when pins may be (re)recorded from a trusted fetch.
+
+    Pins are only written when the operator passes ``--update-pins`` explicitly
+    or sets ``NYAYA_UPDATE_SOURCE_PINS=1``; otherwise a missing pin either fails
+    closed (pin-required mode) or fetches unpinned for backward compatibility.
+    """
+    if explicit:
+        return True
+    return os.environ.get("NYAYA_UPDATE_SOURCE_PINS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def record_source_pin(
+    lockfile_path: Path | str,
+    source_id: str,
+    *,
+    archive_sha256: str | None = None,
+    file_sha256: dict[str, str] | None = None,
+    archive_item_ids: dict[str, str] | None = None,
+) -> bool:
+    """Merge freshly observed digests/identifiers into ``sources.lock.yaml``.
+
+    Only called from an explicit ``--update-pins`` path. The file is rewritten
+    atomically and re-validated before being replaced. Returns ``True`` when the
+    lockfile changed.
+    """
+    lock_path = Path(lockfile_path)
+    if not lock_path.is_file():
+        return False
+    raw = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return False
+    sources = raw.get("sources")
+    if not isinstance(sources, list):
+        return False
+    target: dict[str, Any] | None = None
+    for item in sources:
+        if isinstance(item, dict) and item.get("id") == source_id:
+            target = item
+            break
+    if target is None:
+        return False
+
+    changed = False
+    if archive_sha256:
+        digest = archive_sha256.strip().lower()
+        if not _is_sha256_digest(digest):
+            raise ValueError(f"Refusing to record invalid archive_sha256 {archive_sha256!r}.")
+        if target.get("archive_sha256") != digest:
+            target["archive_sha256"] = digest
+            changed = True
+    if file_sha256:
+        existing = target.get("file_sha256")
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        for name, digest in file_sha256.items():
+            clean = str(digest).strip().lower()
+            if not _is_sha256_digest(clean):
+                raise ValueError(f"Refusing to record invalid sha256 for {name!r}.")
+            if merged.get(name) != clean:
+                merged[name] = clean
+                changed = True
+        target["file_sha256"] = merged
+    if archive_item_ids:
+        existing_items = target.get("archive_item_ids")
+        merged_items = dict(existing_items) if isinstance(existing_items, dict) else {}
+        for key, item_id in archive_item_ids.items():
+            if merged_items.get(key) != item_id:
+                merged_items[key] = item_id
+                changed = True
+        target["archive_item_ids"] = merged_items
+
+    if not changed:
+        return False
+    # Re-validate the whole lockfile before writing so a bad edit never lands.
+    Lockfile.model_validate(raw)
+    tmp_path = lock_path.with_suffix(lock_path.suffix + ".tmp")
+    try:
+        tmp_path.write_text(
+            yaml.safe_dump(raw, sort_keys=False, allow_unicode=True),
+            encoding="utf-8",
+        )
+        tmp_path.replace(lock_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return True

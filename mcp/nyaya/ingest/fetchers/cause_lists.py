@@ -16,7 +16,7 @@ import re
 import socket
 import ssl
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date as Date
 from html.parser import HTMLParser
@@ -38,6 +38,30 @@ log = logging.getLogger("nyaya.ingest.cause_lists")
 
 DEFAULT_USER_AGENT = "NyayaMCP-CauseListBot/2.1 (+https://github.com/paragmraw/nyaya)"
 MAX_PORTAL_PDF_BYTES = 50 * 1024 * 1024
+# HTML/JSON feeds are parsed eagerly into pydantic objects, so they get a much
+# smaller body cap than PDFs (F16). The cap is enforced *before* parsing.
+MAX_PORTAL_FEED_BYTES = 8 * 1024 * 1024
+# Hard ceiling on CauseListEntry objects materialized from one feed/portal.
+MAX_PORTAL_FEED_ENTRIES = 5000
+# Per-entry advocate list cap (per-field lengths are capped separately).
+MAX_PORTAL_FEED_ADVOCATES = 32
+# Field-name -> maximum accepted length before pydantic object construction.
+_FEED_FIELD_LIMITS: dict[str, int] = {
+    "court": 64,
+    "cause_list_date": 32,
+    "date": 32,
+    "bench": 512,
+    "judge": 512,
+    "item_number": 64,
+    "item_no": 64,
+    "sr_no": 64,
+    "case_number": 128,
+    "cnr": 64,
+    "parties": 2000,
+    "purpose": 512,
+    "source_url": 2048,
+}
+_FEED_ITEM_KEYS = ("entries", "results", "data", "cause_list", "items")
 # Upper bound for a ``robots.txt`` body, including any transparent decompression
 # performed by httpx. Keeps an allowlisted portal from exhausting runner memory.
 MAX_ROBOTS_BYTES = 512 * 1024
@@ -70,6 +94,193 @@ def _scrub_surrogates(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _scrub_surrogates(item) for key, item in value.items()}
     return value
+
+
+def _cap_feed_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy one untrusted feed row with per-field length caps applied.
+
+    Runs before ``CauseListEntry`` construction so a single row cannot allocate
+    multi-megabyte strings from an 8 MiB body (F16).
+    """
+    capped: dict[str, Any] = dict(item)
+    for field_name, limit in _FEED_FIELD_LIMITS.items():
+        if field_name not in capped or capped[field_name] is None:
+            continue
+        capped[field_name] = str(capped[field_name])[:limit]
+    advocates = capped.get("advocates")
+    if advocates is None:
+        advocates = capped.get("counsel")
+    if isinstance(advocates, (list, tuple)):
+        capped["advocates"] = [str(a)[:256] for a in list(advocates)[:MAX_PORTAL_FEED_ADVOCATES]]
+    elif isinstance(advocates, str):
+        capped["advocates"] = advocates[:4096]
+    return capped
+
+
+def _truncate_html_rows(text: str, max_entries: int) -> str:
+    """Cut an HTML feed after ``max_entries`` data rows so the table parser
+    never materializes more rows than the entry cap (F16)."""
+    # One extra <tr> is the header row.
+    allowed_rows = max_entries + 1
+    for idx, match in enumerate(re.finditer(r"<tr\b", text, re.IGNORECASE), start=1):
+        if idx > allowed_rows:
+            return text[: match.start()]
+    return text
+
+
+def _truncate_jsonl(text: str, max_entries: int) -> str:
+    """Keep only the first ``max_entries`` non-empty JSONL lines."""
+    kept: list[str] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if len(kept) >= max_entries:
+            break
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _bound_feed_payload(
+    payload: Any,
+    *,
+    max_entries: int,
+    max_bytes: int,
+) -> Any:
+    """Bound an untrusted HTML/JSON/JSONL feed before it reaches the parser.
+
+    Enforces the body-size cap before any parse, truncates JSON arrays and HTML
+    tables to ``max_entries``, and caps per-field lengths. Returns a payload in
+    a shape ``parse_cause_list_feed`` accepts.
+    """
+    if isinstance(payload, bytes):
+        payload = payload.decode("utf-8", errors="replace")
+
+    if isinstance(payload, Sequence) and not isinstance(payload, str):
+        return [
+            _cap_feed_item(item)
+            for item in list(payload)[:max_entries]
+            if isinstance(item, Mapping)
+        ]
+
+    if isinstance(payload, Mapping):
+        out: dict[str, Any] = dict(payload)
+        found_list = False
+        for key in _FEED_ITEM_KEYS:
+            value = out.get(key)
+            if isinstance(value, list):
+                found_list = True
+                out[key] = [
+                    _cap_feed_item(item)
+                    for item in value[:max_entries]
+                    if isinstance(item, Mapping)
+                ]
+        # Truncate every list-valued feed key, not just the first: an empty
+        # first key must not leave a later huge list untouched.
+        return out if found_list else _cap_feed_item(out)
+
+    if not isinstance(payload, str):
+        return payload
+
+    # Body-size cap must happen before json.loads / HTML parser allocation.
+    if len(payload.encode("utf-8", errors="replace")) > max_bytes:
+        raise ValueError(
+            f"Cause-list feed body exceeded {max_bytes} bytes; refusing to parse."
+        )
+
+    stripped = payload.lstrip()
+    if stripped.startswith(("[", "{")):
+        try:
+            loaded = json.loads(payload)
+        except json.JSONDecodeError:
+            return _truncate_jsonl(payload, max_entries)
+        if isinstance(loaded, list):
+            return [
+                _cap_feed_item(item)
+                for item in loaded[:max_entries]
+                if isinstance(item, Mapping)
+            ]
+        if isinstance(loaded, Mapping):
+            out = dict(loaded)
+            for key in _FEED_ITEM_KEYS:
+                value = out.get(key)
+                if isinstance(value, list):
+                    out[key] = [
+                        _cap_feed_item(item)
+                        for item in value[:max_entries]
+                        if isinstance(item, Mapping)
+                    ]
+                    break
+            else:
+                out = _cap_feed_item(out)
+            return out
+        return []
+
+    return _truncate_html_rows(payload, max_entries)
+
+
+def _bound_feed_entries(
+    entries: Sequence[CauseListEntry],
+    *,
+    max_entries: int,
+) -> list[CauseListEntry]:
+    """Defense-in-depth: cap entry count and field lengths after parsing."""
+    bounded: list[CauseListEntry] = []
+    for entry in list(entries)[:max_entries]:
+        advocates = [
+            normalize_metadata_text(adv, max_chars=256)
+            for adv in list(entry.advocates)[:MAX_PORTAL_FEED_ADVOCATES]
+            if str(adv).strip()
+        ]
+        bounded.append(
+            entry.model_copy(
+                update={
+                    "court": normalize_metadata_text(entry.court, max_chars=64),
+                    "cause_list_date": normalize_identifier(
+                        entry.cause_list_date, max_chars=32
+                    ),
+                    "bench": (
+                        normalize_metadata_text(entry.bench, max_chars=512)
+                        if entry.bench is not None
+                        else None
+                    ),
+                    "judge": (
+                        normalize_metadata_text(entry.judge, max_chars=512)
+                        if entry.judge is not None
+                        else None
+                    ),
+                    "item_number": (
+                        normalize_identifier(entry.item_number, max_chars=64)
+                        if entry.item_number is not None
+                        else None
+                    ),
+                    "case_number": (
+                        normalize_identifier(entry.case_number, max_chars=128)
+                        if entry.case_number is not None
+                        else None
+                    ),
+                    "cnr": (
+                        normalize_identifier(entry.cnr, max_chars=64)
+                        if entry.cnr is not None
+                        else None
+                    ),
+                    "parties": (
+                        normalize_metadata_text(entry.parties, max_chars=2000)
+                        if entry.parties is not None
+                        else None
+                    ),
+                    "advocates": advocates,
+                    "purpose": (
+                        normalize_metadata_text(entry.purpose, max_chars=512)
+                        if entry.purpose is not None
+                        else None
+                    ),
+                    "source_url": normalize_metadata_text(
+                        entry.source_url, max_chars=2048
+                    ),
+                }
+            )
+        )
+    return bounded
 
 
 @dataclass(frozen=True)
@@ -324,7 +535,8 @@ _CASE_NUMBER_RE = re.compile(
     r"\b(?:W\.?P\.?(?:\([A-Za-z.]+\))?|SLP(?:\([A-Za-z.]+\))?|C\.?A\.?|"
     r"CRL\.?[AP]\.?|CRL\.?M\.?C\.?|FAO(?:\([A-Z]+\))?|RSA|RFA|CMP|CP(?:\([A-Z]+\))?|"
     r"Comp\.?\s*App\.?(?:\s*\([A-Za-z]+\)){0,3}|O\.?A\.?|M\.?A\.?|I\.?A\.?|E\.?A\.?|"
-    r"Appeal|Petition|Application)\s*(?:No\.?\s*)?[A-Za-z0-9./()-]*\d+[/\s-]+\d{4}\b",
+    r"Appeal|Petition|Application)\s*(?:No\.?\s*)?[A-Za-z0-9./()-]{0,32}\d{1,7}"
+    r"\s*[/-]\s*\d{4}\b",
     re.IGNORECASE,
 )
 _ADVOCATE_HINT_RE = re.compile(
@@ -385,8 +597,15 @@ def parse_cause_list_pdf_text(
     bench: str | None = None,
     judge: str | None = None,
     source_url: str = "",
+    max_entries: int | None = None,
+    budget_check: Callable[[], None] | None = None,
 ) -> list[CauseListEntry]:
-    """Parse extracted cause-list PDF text into structured ``CauseListEntry`` items."""
+    """Parse extracted cause-list PDF text into structured ``CauseListEntry`` items.
+
+    ``max_entries`` bounds how many entries are constructed, and
+    ``budget_check`` (called periodically) lets the portal fetcher abort a
+    parse that outstays its wall-clock budget (F11/F16).
+    """
     if not text or not text.strip():
         return []
 
@@ -407,6 +626,9 @@ def parse_cause_list_pdf_text(
     def _flush_current() -> None:
         nonlocal current
         if current is None:
+            return
+        if max_entries is not None and len(entries) >= max_entries:
+            current = None
             return
         if current.get("case_number") or current.get("parties"):
             adv_raw = current.get("advocates") or []
@@ -443,7 +665,11 @@ def parse_cause_list_pdf_text(
             )
         current = None
 
-    for raw_line in text.splitlines():
+    for line_index, raw_line in enumerate(text.splitlines()):
+        if budget_check is not None and line_index % 512 == 0:
+            budget_check()
+        if max_entries is not None and len(entries) >= max_entries:
+            break
         line = raw_line.strip()
         if not line:
             continue
@@ -622,6 +848,8 @@ class CauseListPortalFetcher:
         max_retries: int = 2,
         retry_backoff_s: float = 1.0,
         max_bytes: int = MAX_PORTAL_PDF_BYTES,
+        max_feed_bytes: int = MAX_PORTAL_FEED_BYTES,
+        max_feed_entries: int = MAX_PORTAL_FEED_ENTRIES,
         max_retry_sleep_s: float = MAX_RETRY_SLEEP_S,
         portal_budget_s: float = DEFAULT_PORTAL_BUDGET_S,
         run_budget_s: float = DEFAULT_RUN_BUDGET_S,
@@ -640,6 +868,10 @@ class CauseListPortalFetcher:
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self.max_bytes = max(1, int(max_bytes))
+        # Feed parsing bounds (F16). Kept configurable so tests can exercise
+        # the caps without building multi-megabyte fixtures.
+        self.max_feed_bytes = max(1, int(max_feed_bytes))
+        self.max_feed_entries = max(1, int(max_feed_entries))
         self.max_retry_sleep_s = max(0.0, float(max_retry_sleep_s))
         self.portal_budget_s = max(1.0, float(portal_budget_s))
         self.run_budget_s = max(1.0, float(run_budget_s))
@@ -651,6 +883,12 @@ class CauseListPortalFetcher:
         if self._deadline is None:
             return None
         return self._deadline - time.monotonic()
+
+    def _raise_if_budget_exceeded(self) -> None:
+        """Abort the current portal once its/run wall-clock budget is spent (F11)."""
+        remaining = self._remaining_budget()
+        if remaining is not None and remaining <= 0:
+            raise _PortalBudgetExceeded("portal wall-clock budget exceeded")
 
     def _fetch_robots_body(
         self,
@@ -668,6 +906,7 @@ class CauseListPortalFetcher:
                 raise ValueError(f"robots.txt from {robots_url} exceeded {max_bytes} bytes")
             buf = bytearray()
             for chunk in resp.iter_bytes(chunk_size=65536):
+                self._raise_if_budget_exceeded()
                 if not chunk:
                     continue
                 buf.extend(chunk)
@@ -723,6 +962,7 @@ class CauseListPortalFetcher:
     ) -> httpx.Response:
         current = _validate_portal_url(url, initial_host=initial_host)
         for _ in range(4):
+            self._raise_if_budget_exceeded()
             if not self._audit_robots(client, current):
                 raise PermissionError(f"Disallowed by robots.txt: {current}")
             with client.stream("GET", current, headers={"User-Agent": self.user_agent}) as resp:
@@ -738,6 +978,9 @@ class CauseListPortalFetcher:
                     raise ValueError(f"Response from {current} exceeded max_bytes ({max_bytes})")
                 buf = bytearray()
                 for chunk in resp.iter_bytes(chunk_size=65536):
+                    # Budget is checked per chunk so a portal that trickles bytes
+                    # below the per-read timeout cannot consume the whole run (F11).
+                    self._raise_if_budget_exceeded()
                     if not chunk:
                         continue
                     buf.extend(chunk)
@@ -818,6 +1061,7 @@ class CauseListPortalFetcher:
         from nyaya.storage.cause_list_store import parse_cause_list_feed
 
         _validate_portal_url(portal.url)
+        self._raise_if_budget_exceeded()
         initial_host = (urlsplit(portal.url).hostname or "").lower()
         resp = self._fetch_checked(client, portal.url, initial_host=initial_host)
 
@@ -826,26 +1070,46 @@ class CauseListPortalFetcher:
         if "application/pdf" in content_type or raw_bytes.startswith(b"%PDF-"):
             if len(raw_bytes) > MAX_PORTAL_PDF_BYTES:
                 raise ValueError(f"PDF from {portal.url} exceeded {MAX_PORTAL_PDF_BYTES} bytes.")
+            self._raise_if_budget_exceeded()
             extracted = extract_pdf_bytes(raw_bytes)
-            return parse_cause_list_pdf_text(
+            self._raise_if_budget_exceeded()
+            entries = parse_cause_list_pdf_text(
                 extracted.full_text,
                 court=portal.court,
                 cause_list_date=self.target_date,
                 bench=portal.default_bench,
                 source_url=portal.url,
+                max_entries=self.max_feed_entries,
+                budget_check=self._raise_if_budget_exceeded,
             )
+            self._raise_if_budget_exceeded()
+            return _bound_feed_entries(entries, max_entries=self.max_feed_entries)
 
+        if len(raw_bytes) > self.max_feed_bytes:
+            # Reject an oversized HTML/JSON feed *before* parsing it (F16).
+            raise ValueError(
+                f"Cause-list feed from {portal.url} exceeded {self.max_feed_bytes} bytes."
+            )
         html = resp.text
-        entries = parse_cause_list_feed(
+        self._raise_if_budget_exceeded()
+        feed_payload = _bound_feed_payload(
             html,
+            max_entries=self.max_feed_entries,
+            max_bytes=self.max_feed_bytes,
+        )
+        entries = parse_cause_list_feed(
+            feed_payload,
             court=portal.court,
             cause_list_date=self.target_date,
             bench=portal.default_bench,
             source_url=portal.url,
         )
+        self._raise_if_budget_exceeded()
+        entries = _bound_feed_entries(entries, max_entries=self.max_feed_entries)
 
         pdf_links = _extract_pdf_links(html, portal.url, max_links=self.max_pdfs_per_portal)
         for pdf_url in pdf_links:
+            self._raise_if_budget_exceeded()
             try:
                 pdf_resp = self._fetch_checked(client, pdf_url, initial_host=initial_host)
                 pdf_bytes = pdf_resp.content
@@ -855,7 +1119,9 @@ class CauseListPortalFetcher:
                 if not pdf_bytes.startswith(b"%PDF-"):
                     log.warning("Skipping non-PDF response from %s", pdf_url)
                     continue
+                self._raise_if_budget_exceeded()
                 extracted = extract_pdf_bytes(pdf_bytes)
+                self._raise_if_budget_exceeded()
                 entries.extend(
                     parse_cause_list_pdf_text(
                         extracted.full_text,
@@ -863,8 +1129,11 @@ class CauseListPortalFetcher:
                         cause_list_date=self.target_date,
                         bench=portal.default_bench,
                         source_url=pdf_url,
+                        max_entries=max(0, self.max_feed_entries - len(entries)),
+                        budget_check=self._raise_if_budget_exceeded,
                     )
                 )
+                self._raise_if_budget_exceeded()
             except (
                 httpx.HTTPError,
                 httpx.InvalidURL,
@@ -881,8 +1150,10 @@ class CauseListPortalFetcher:
                     pdf_url,
                     exc,
                 )
+            if len(entries) >= self.max_feed_entries:
+                break
 
-        return entries
+        return _bound_feed_entries(entries, max_entries=self.max_feed_entries)
 
     def sync_all(
         self,

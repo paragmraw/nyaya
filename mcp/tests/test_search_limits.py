@@ -206,3 +206,137 @@ def test_rest_audit_brief_rejects_oversized_citation_and_quote() -> None:
             },
         )
         assert quote_resp.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# F14/F15 - per-candidate precision filters cap tokens and reuse compiled regexes
+# ---------------------------------------------------------------------------
+
+
+def test_boundary_patterns_are_compiled_once() -> None:
+    from nyaya.storage.sqlite_store import (
+        _short_boundary_pattern,
+        _stem_boundary_pattern,
+        _token_matches_boundary,
+    )
+
+    _short_boundary_pattern.cache_clear()
+    _stem_boundary_pattern.cache_clear()
+    for _ in range(1000):
+        assert _token_matches_boundary("alpha", "alpha beta")
+    info = _short_boundary_pattern.cache_info()
+    assert info.misses == 1
+    assert info.hits >= 999
+
+
+def test_statute_precision_filter_caps_tokens(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from nyaya.retrieval import lexical_engine as le
+    from nyaya.storage.memory_backend import InMemoryCorpusBackend
+
+    settings = replace(_make_settings(tmp_path, tmp_path / "cache"), hybrid_search=False)
+    backend = InMemoryCorpusBackend.from_sample_data()
+    row = {
+        "doc_id": "d1",
+        "short_name": "TestAct",
+        "jurisdiction": "Central",
+        "category": "central_act",
+        "kind": "section",
+        "ref": "1",
+        "title": "Test",
+        "status": "in_force",
+        "text": "Some provision text",
+        "commercial_safe": True,
+        "terms_status": "cleared",
+        "license_spdx": "CC-BY-4.0",
+        "source_id": "safe",
+        "source_url": "https://example.invalid",
+        "text_sha256": "a" * 64,
+    }
+
+    class _FakeLance:
+        def search_state_regulators(self, query: str, **_kwargs: object):
+            return [dict(row)]
+
+    tested: list[str] = []
+
+    def _spy(tok: str, _haystack: str) -> bool:
+        tested.append(tok)
+        return False
+
+    monkeypatch.setattr(le, "_token_matches_boundary", _spy)
+    engine = le.LexicalRetrievalEngine(settings, backend, lance=_FakeLance())
+    query = " ".join(f"q{i}" for i in range(200))
+    try:
+        engine.search_statutes(StatuteSearchQuery(query=query, limit=5))
+    finally:
+        engine.close()
+
+    assert tested
+    assert len(tested) <= 32
+
+
+def test_judgment_precision_filter_caps_tokens(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from nyaya.retrieval import lexical_engine as le
+    from nyaya.storage.memory_backend import InMemoryCorpusBackend
+
+    settings = replace(_make_settings(tmp_path, tmp_path / "cache"), hybrid_search=False)
+    backend = InMemoryCorpusBackend.from_sample_data()
+    row = {
+        "case_id": "sc:2020:test",
+        "title": "Test Judgment",
+        "court_code": "SCI",
+        "year": 2020,
+        "decision_date": "2020-01-01",
+        "text": "Some judgment text",
+        "bench_strength": 2,
+        "commercial_safe": True,
+        "source_id": "dattam-sc",
+    }
+
+    class _FakeLance:
+        def search_sc(self, query: str, **_kwargs: object):
+            return [dict(row)]
+
+    tested: list[str] = []
+
+    def _spy(tok: str, _haystack: str) -> bool:
+        tested.append(tok)
+        return False
+
+    monkeypatch.setattr(le, "_token_matches_boundary", _spy)
+    engine = le.LexicalRetrievalEngine(settings, backend, lance=_FakeLance())
+    query = " ".join(f"q{i}" for i in range(200))
+    try:
+        engine.search_judgments(
+            JudgmentSearchQuery(query=query, court_tier="supreme_court", limit=5)
+        )
+    finally:
+        engine.close()
+
+    assert tested
+    assert len(tested) <= 32
+
+
+def test_search_statutes_degrades_instead_of_leaking_missing_db(
+    tmp_path: Path,
+) -> None:
+    """F21: a missing SQLite core yields a degraded response, not a path leak."""
+    from dataclasses import replace
+
+    from nyaya.retrieval import build_retrieval_engine
+
+    settings = replace(_make_settings(tmp_path, tmp_path / "cache"), hybrid_search=False)
+    missing = tmp_path / "missing-core.sqlite"
+    store = SqliteStore(missing)
+    engine = build_retrieval_engine(settings, store)
+    try:
+        resp = engine.search_statutes(StatuteSearchQuery(query="bail", limit=5))
+    finally:
+        engine.close()
+        store.close()
+    assert "sqlite_core" in resp.degraded_sources
+    assert resp.total == 0

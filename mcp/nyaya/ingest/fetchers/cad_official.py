@@ -7,6 +7,7 @@ items via `SafeHttpFetcher` while respecting `robots.txt`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -22,6 +23,15 @@ import httpx
 
 from ...sanitize import escape_corpus_delimiters, normalize_metadata_text, strip_control_chars
 from ..extract.pdf import extract_pdf_bytes
+from ..lockfile import (
+    DEFAULT_LOCKFILE_PATH,
+    Lockfile,
+    load_and_validate_lockfile,
+    record_source_pin,
+    source_pins_required,
+    update_source_pins_requested,
+)
+from ..state import IngestState
 from .http import SafeHttpFetcher, SecurityError
 
 log = logging.getLogger("nyaya.ingest.cad_official")
@@ -555,6 +565,8 @@ class CadOfficialFetcher:
         volume_items: Mapping[str, str] | None = None,
         all_volumes_item: str | None = ARCHIVE_CAD_ALL_VOLUMES_ITEM,
         user_agent: str = CAD_DEFAULT_USER_AGENT,
+        lockfile: Lockfile | Path | str | None = None,
+        state: IngestState | None = None,
     ) -> None:
         self.http_fetcher = http_fetcher or SafeHttpFetcher(
             allowed_domains=DEFAULT_CAD_ALLOWED_DOMAINS,
@@ -568,6 +580,23 @@ class CadOfficialFetcher:
         self.all_volumes_item = all_volumes_item if volume_items is None else None
         self.user_agent = user_agent
         self._robots_cache: dict[str, RobotFileParser | None] = {}
+        self.state = state
+        self.lockfile: Lockfile | None
+        self._lockfile_path: Path | None
+        if isinstance(lockfile, Lockfile):
+            self.lockfile = lockfile
+            self._lockfile_path = None
+        else:
+            resolved_path = (
+                Path(lockfile) if lockfile is not None else DEFAULT_LOCKFILE_PATH
+            )
+            try:
+                self.lockfile = load_and_validate_lockfile(resolved_path)
+            except (FileNotFoundError, ValueError):
+                self.lockfile = None
+                self._lockfile_path = None
+            else:
+                self._lockfile_path = resolved_path
 
     def _is_archive_subdomain(self, host: str) -> bool:
         return (
@@ -587,9 +616,60 @@ class CadOfficialFetcher:
                 timeout_s=self.http_fetcher.timeout_s,
                 max_retries=self.http_fetcher.max_retries,
                 retry_backoff_s=self.http_fetcher.retry_backoff_s,
+                request_deadline_s=self.http_fetcher.request_deadline_s,
+                retry_budget_s=self.http_fetcher.retry_budget_s,
+                max_retry_sleep_s=self.http_fetcher.max_retry_sleep_s,
                 transport=self.http_fetcher._transport,
             )
         return self.http_fetcher
+
+    def _cad_source_entry(self) -> Any | None:
+        if self.lockfile is None:
+            return None
+        try:
+            return self.lockfile.get_source(CAD_SOURCE_ID)
+        except KeyError:
+            return None
+
+    def _pin_for_transcript(self, item_id: str, fname: str) -> str | None:
+        """Return the configured sha256 pin for ``item_id``'s transcript file."""
+        entry = self._cad_source_entry()
+        if entry is None:
+            return None
+        for key in (f"{item_id}/{fname}", fname):
+            value = entry.file_sha256.get(key)
+            if value:
+                return value
+        return entry.sha256
+
+    def _record_transcript_pin(self, item_id: str, fname: str, digest: str) -> None:
+        """Persist a freshly observed transcript digest (explicit --update-pins only)."""
+        pin_key = f"{item_id}/{fname}"
+        if self.state is not None:
+            self.state.record_artifact_watermark(CAD_SOURCE_ID, pin_key, sha256=digest)
+        if self._lockfile_path is not None:
+            record_source_pin(
+                self._lockfile_path,
+                CAD_SOURCE_ID,
+                file_sha256={pin_key: digest},
+            )
+        entry = self._cad_source_entry()
+        if entry is not None:
+            entry.file_sha256[pin_key] = digest
+
+    def _assert_item_id_pinned(self, item_id: str, *, update_pins: bool) -> None:
+        """Fail closed on an unpinned Archive.org item id in pin-required mode."""
+        entry = self._cad_source_entry()
+        if entry is None or not entry.archive_item_ids:
+            return
+        if item_id in entry.archive_item_ids.values():
+            return
+        if source_pins_required() and not update_source_pins_requested(update_pins):
+            raise SecurityError(
+                f"Archive.org item {item_id!r} for CAD is not in the pinned "
+                "archive_item_ids map in sources.lock.yaml; refusing because "
+                "NYAYA_REQUIRE_SOURCE_PINS is set."
+            )
 
     def ensure_robots_allowed(self, url: str) -> None:
         """Verify ``robots.txt`` permits fetching ``url`` before making the request."""
@@ -663,8 +743,15 @@ class CadOfficialFetcher:
             return pdfs[0], "pdf"
         return None
 
-    def fetch_volume_records(self, volume: str, item_id: str) -> list[dict[str, Any]]:
+    def fetch_volume_records(
+        self,
+        volume: str,
+        item_id: str,
+        *,
+        update_pins: bool = False,
+    ) -> list[dict[str, Any]]:
         """Query ``archive.org/metadata/<item_id>``, download transcript, and parse speaker turns."""
+        self._assert_item_id_pinned(item_id, update_pins=update_pins)
         meta_url = f"https://archive.org/metadata/{quote(item_id, safe='')}"
         meta = self._fetch_json(meta_url)
 
@@ -689,8 +776,28 @@ class CadOfficialFetcher:
         else:
             file_url = f"https://archive.org/download/{quote(item_id, safe='')}/{quote(fname, safe='/')}"
 
+        expected_sha = self._pin_for_transcript(item_id, fname)
+        if (
+            expected_sha is None
+            and source_pins_required()
+            and not update_source_pins_requested(update_pins)
+        ):
+            raise SecurityError(
+                f"CAD transcript {item_id}/{fname} has no sha256 pin in "
+                "sources.lock.yaml; refusing mutable Archive.org content because "
+                "NYAYA_REQUIRE_SOURCE_PINS is set. Record a trusted digest with "
+                "--update-pins (or NYAYA_UPDATE_SOURCE_PINS=1)."
+            )
+
         self.ensure_robots_allowed(file_url)
-        raw_bytes = self._fetcher_for_url(file_url).fetch_bytes(file_url)
+        raw_bytes = self._fetcher_for_url(file_url).fetch_bytes(
+            file_url, expected_sha256=expected_sha
+        )
+        if expected_sha is None:
+            # Only an explicit --update-pins run may record a new digest.
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            if update_source_pins_requested(update_pins):
+                self._record_transcript_pin(item_id, fname, digest)
         details_url = f"https://archive.org/details/{item_id}"
 
         if kind == "txt":
@@ -785,6 +892,7 @@ class CadOfficialFetcher:
         *,
         fixture: bool = False,
         dry_run: bool = False,
+        update_pins: bool = False,
     ) -> CadSyncResult:
         """Download/parse all 12 CAD volumes and save ``work_dir/raw/cad_debates/cad_volumes_1_12.jsonl``."""
         output_path = Path(work_dir) / "raw" / "cad_debates" / "cad_volumes_1_12.jsonl"
@@ -811,7 +919,9 @@ class CadOfficialFetcher:
             seen_vols: set[str] = set()
             for vol, item_id in self.volume_items.items():
                 try:
-                    vol_recs = self.fetch_volume_records(vol, item_id)
+                    vol_recs = self.fetch_volume_records(
+                        vol, item_id, update_pins=update_pins
+                    )
                 except SecurityError:
                     raise
                 except Exception as exc:
@@ -823,7 +933,9 @@ class CadOfficialFetcher:
             if self.all_volumes_item:
                 for candidate_id in (self.all_volumes_item, ARCHIVE_CAD_ALL_VOLUMES_FALLBACK):
                     try:
-                        all_recs = self.fetch_volume_records("AUTO", candidate_id)
+                        all_recs = self.fetch_volume_records(
+                            "AUTO", candidate_id, update_pins=update_pins
+                        )
                     except SecurityError:
                         raise
                     except Exception as exc:

@@ -500,34 +500,40 @@ class LexicalRetrievalEngine:
         # 1. Exact statutory citation matches
         exact_hits: list[StatuteHit] = []
         if not cad_only:
-            for s_act, s_ref in analyzed.exact_statute_refs:
-                if q.act and q.act.strip().lower() not in {s_act.lower(), alias_map.get(s_act.lower(), "").lower()}:
-                    continue
-                rec = self.backend.get_provision(
-                    s_act,
-                    s_ref,
-                    jurisdiction=q.jurisdiction,
-                    include_links=False,
-                    commercial_safe_only=cs_only,
-                )
-                if rec is not None:
-                    if q.status != "all" and rec.validity.status != q.status:
+            try:
+                for s_act, s_ref in analyzed.exact_statute_refs:
+                    if q.act and q.act.strip().lower() not in {s_act.lower(), alias_map.get(s_act.lower(), "").lower()}:
                         continue
-                    exact_hits.append(
-                        StatuteHit(
-                            doc_id=rec.doc_id,
-                            act=rec.act,
-                            jurisdiction=rec.jurisdiction,
-                            kind=rec.kind,
-                            ref=rec.ref,
-                            title=rec.title,
-                            status=rec.validity.status,
-                            replaced_by=rec.validity.replaced_by,
-                            snippet=rec.text[:400],
-                            bm25_score=100.0,
-                            provenance=rec.provenance,
-                        )
+                    rec = self.backend.get_provision(
+                        s_act,
+                        s_ref,
+                        jurisdiction=q.jurisdiction,
+                        include_links=False,
+                        commercial_safe_only=cs_only,
                     )
+                    if rec is not None:
+                        if q.status != "all" and rec.validity.status != q.status:
+                            continue
+                        exact_hits.append(
+                            StatuteHit(
+                                doc_id=rec.doc_id,
+                                act=rec.act,
+                                jurisdiction=rec.jurisdiction,
+                                kind=rec.kind,
+                                ref=rec.ref,
+                                title=rec.title,
+                                status=rec.validity.status,
+                                replaced_by=rec.validity.replaced_by,
+                                snippet=rec.text[:400],
+                                bm25_score=100.0,
+                                provenance=rec.provenance,
+                            )
+                        )
+            except StorageUnavailable:
+                # Degrade instead of surfacing the backend's internal error text
+                # (which can name the absolute core-DB path) to an MCP client.
+                if "sqlite_core" not in degraded:
+                    degraded.append("sqlite_core")
 
         # 2-3. Concurrent fan-out: SQLite FTS5 + LanceDB State Acts/Regulators, Core Provisions, CAD Debates
         sqlite_hits: list[StatuteHit] = []
@@ -552,28 +558,37 @@ class LexicalRetrievalEngine:
             except Exception:
                 q_vec = None
 
-        def _run_sqlite() -> list[StatuteHit]:
-            if isinstance(self.backend, SqliteStore):
-                return self.backend.search_statutes_fts(
-                    scoring_query,
-                    act=q.act,
-                    jurisdiction=q.jurisdiction,
-                    kind=q.kind,
-                    category=q.category,
-                    status=q.status,
-                    exact_phrase=(q.query_mode == "exact_phrase"),
-                    limit=fetch_window,
-                    offset=0,
-                    commercial_safe_only=cs_only,
-                )
-            if isinstance(self.backend, InMemoryCorpusBackend):
-                return self.backend.search_statutes_simple(
-                    scoring_query,
-                    act=q.act,
-                    commercial_safe_only=cs_only,
-                    limit=fetch_window,
-                )
-            return []
+        def _run_sqlite() -> tuple[list[StatuteHit], bool]:
+            try:
+                if isinstance(self.backend, SqliteStore):
+                    return (
+                        self.backend.search_statutes_fts(
+                            scoring_query,
+                            act=q.act,
+                            jurisdiction=q.jurisdiction,
+                            kind=q.kind,
+                            category=q.category,
+                            status=q.status,
+                            exact_phrase=(q.query_mode == "exact_phrase"),
+                            limit=fetch_window,
+                            offset=0,
+                            commercial_safe_only=cs_only,
+                        ),
+                        False,
+                    )
+                if isinstance(self.backend, InMemoryCorpusBackend):
+                    return (
+                        self.backend.search_statutes_simple(
+                            scoring_query,
+                            act=q.act,
+                            commercial_safe_only=cs_only,
+                            limit=fetch_window,
+                        ),
+                        False,
+                    )
+                return [], False
+            except StorageUnavailable:
+                return [], True
 
         def _run_state_reg() -> tuple[list[dict[str, Any]], bool]:
             assert self.lance is not None
@@ -709,7 +724,9 @@ class LexicalRetrievalEngine:
             statute_results[only_name] = only_fn()
 
         if "sqlite" in statute_results:
-            sqlite_hits = statute_results["sqlite"]
+            sqlite_hits, deg_sqlite = statute_results["sqlite"]
+            if deg_sqlite and "sqlite_core" not in degraded:
+                degraded.append("sqlite_core")
 
         if "state_reg" in statute_results:
             l_rows, deg_sr = statute_results["state_reg"]
@@ -748,23 +765,22 @@ class LexicalRetrievalEngine:
         # (preserve dense-vector RRF semantic matches so concept-only queries survive)
         if lance_hits and q.query_mode != "exact_phrase" and not exact_hits and not q.act and not cad_only:
             _, raw_content_tokens = _extract_fts_tokens(q.query)
-            content_tokens = _distinct_lower(raw_content_tokens)
+            # Bound the per-candidate token loop and build each hit's haystack
+            # once instead of once per token.
+            content_tokens = _distinct_lower(raw_content_tokens)[:MAX_SCORING_TOKENS]
             if len(content_tokens) >= 2:
                 min_matches = _multitoken_min_required(len(content_tokens))
-                lance_hits = [
-                    lh
-                    for lh in lance_hits
-                    if lh.doc_id in hybrid_rrf_doc_ids
-                    or sum(
-                        1
-                        for tok in content_tokens
-                        if _token_matches_boundary(
-                            tok,
-                            f"{lh.act} {lh.ref} {lh.title or ''} {lh.snippet}".lower(),
-                        )
-                    )
-                    >= min_matches
-                ]
+                filtered_hits: list[StatuteHit] = []
+                for lh in lance_hits:
+                    if lh.doc_id in hybrid_rrf_doc_ids:
+                        filtered_hits.append(lh)
+                        continue
+                    hay = f"{lh.act} {lh.ref} {lh.title or ''} {lh.snippet}".lower()
+                    if sum(
+                        1 for tok in content_tokens if _token_matches_boundary(tok, hay)
+                    ) >= min_matches:
+                        filtered_hits.append(lh)
+                lance_hits = filtered_hits
 
         # Promote LanceDB state/regulator hits whose act/alias + ref match the query or parsed citations
         exact_doc_ids = {h.doc_id for h in exact_hits}
@@ -930,10 +946,13 @@ class LexicalRetrievalEngine:
 
         # 1. Exact judgment citation hits
         exact_cards: list[JudgmentCard] = []
-        for j_ref in analyzed.exact_judgment_refs:
-            metas = self.backend.resolve_judgment_id(j_ref, commercial_safe_only=cs_only)
-            for m in metas:
-                exact_cards.append(SqliteStore._meta_to_card(m, matched_via="direct"))
+        try:
+            for j_ref in analyzed.exact_judgment_refs:
+                metas = self.backend.resolve_judgment_id(j_ref, commercial_safe_only=cs_only)
+                for m in metas:
+                    exact_cards.append(SqliteStore._meta_to_card(m, matched_via="direct"))
+        except StorageUnavailable:
+            degraded.append("sqlite_core")
 
         # 2-4. Concurrent fan-out: SQLite FTS5, LanceDB (SC, HC, Tribunal, SC equiv, HC equiv), DuckDB
         sqlite_cards: list[JudgmentCard] = []
@@ -972,23 +991,29 @@ class LexicalRetrievalEngine:
             except Exception:
                 q_vec = None
 
-        def _run_sqlite_j() -> list[JudgmentCard]:
+        def _run_sqlite_j() -> tuple[list[JudgmentCard], bool]:
             assert isinstance(self.backend, SqliteStore)
-            return self.backend.search_judgments_fts(
-                scoring_query,
-                court=q.court if isinstance(q.court, (str, list)) else None,
-                tier=tier,
-                judge=q.judge,
-                author_judge=q.author_judge,
-                party=q.party,
-                min_bench_strength=q.min_bench_strength,
-                year_from=year_from,
-                year_to=year_to,
-                disposal_nature=q.disposal_nature,
-                case_type=q.case_type,
-                limit=fetch_window,
-                commercial_safe_only=cs_only,
-            )
+            try:
+                return (
+                    self.backend.search_judgments_fts(
+                        scoring_query,
+                        court=q.court if isinstance(q.court, (str, list)) else None,
+                        tier=tier,
+                        judge=q.judge,
+                        author_judge=q.author_judge,
+                        party=q.party,
+                        min_bench_strength=q.min_bench_strength,
+                        year_from=year_from,
+                        year_to=year_to,
+                        disposal_nature=q.disposal_nature,
+                        case_type=q.case_type,
+                        limit=fetch_window,
+                        commercial_safe_only=cs_only,
+                    ),
+                    False,
+                )
+            except StorageUnavailable:
+                return [], True
 
         def _run_sc() -> tuple[list[dict[str, Any]], bool]:
             assert self.lance is not None
@@ -1157,7 +1182,7 @@ class LexicalRetrievalEngine:
             try:
                 d_rows, _ = self.duckdb.search_judgments(
                     tier=tier,
-                    query=q.query,
+                    query=_cap_query_tokens(q.query),
                     court=q.court,
                     state=q.court if (tier == "district_court" and isinstance(q.court, str)) else None,
                     bench=q.bench,
@@ -1214,7 +1239,9 @@ class LexicalRetrievalEngine:
             j_results[only_name] = only_fn()
 
         if "sqlite" in j_results:
-            sqlite_cards = j_results["sqlite"]
+            sqlite_cards, deg_sqlite_j = j_results["sqlite"]
+            if deg_sqlite_j and "sqlite_core" not in degraded:
+                degraded.append("sqlite_core")
 
         lance_degraded = False
         for key, card_tier in (
@@ -1258,25 +1285,28 @@ class LexicalRetrievalEngine:
         # (preserve dense-vector RRF semantic matches so concept-only queries survive)
         if lance_direct and q.query and not exact_cards:
             _, raw_j_tokens = _extract_fts_tokens(q.query)
-            j_tokens = _distinct_lower(raw_j_tokens)
+            # Cap the token list and build each candidate haystack once. An
+            # uncapped 4 KB query otherwise forces one regex match per distinct
+            # token per candidate on the shared retrieval workers.
+            j_tokens = _distinct_lower(raw_j_tokens)[:MAX_SCORING_TOKENS]
             if len(j_tokens) >= 4:
                 min_j_matches = _multitoken_min_required(len(j_tokens))
-                lance_direct = [
-                    card
-                    for card in lance_direct
-                    if card.case_id in hybrid_rrf_case_ids
-                    or sum(
-                        1
-                        for tok in j_tokens
-                        if _token_matches_boundary(tok, _card_search_haystack(card))
-                    )
-                    >= min_j_matches
-                ]
+                filtered_direct: list[JudgmentCard] = []
+                for card in lance_direct:
+                    if card.case_id in hybrid_rrf_case_ids:
+                        filtered_direct.append(card)
+                        continue
+                    hay = _card_search_haystack(card)
+                    if sum(
+                        1 for tok in j_tokens if _token_matches_boundary(tok, hay)
+                    ) >= min_j_matches:
+                        filtered_direct.append(card)
+                lance_direct = filtered_direct
 
         # Word-boundary precision guard for High Court OR-expanded equivalent hits
         if lance_equiv and tier == "high_court" and not exact_cards:
             _, raw_eq_q_tokens = _extract_fts_tokens(q.query or "")
-            q_eq_tokens = _distinct_lower(raw_eq_q_tokens)
+            q_eq_tokens = _distinct_lower(raw_eq_q_tokens)[:MAX_SCORING_TOKENS]
             min_q_eq = _multitoken_min_required(len(q_eq_tokens)) if q_eq_tokens else 0
             equiv_pairs: list[list[str]] = []
             for eq_act, eq_ref in analyzed.equivalent_statute_refs:

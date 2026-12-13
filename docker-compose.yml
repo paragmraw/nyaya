@@ -27,6 +27,8 @@ services:
       # Directly published on loopback: never trust forwarding headers.
       - NYAYA_TRUSTED_PROXY_HOPS=${NYAYA_TRUSTED_PROXY_HOPS:-0}
       - NYAYA_TRUST_PROXY_HEADERS=${NYAYA_TRUST_PROXY_HEADERS:-0}
+      # Port is published on 127.0.0.1 only; the container listener is 0.0.0.0.
+      - NYAYA_ALLOW_DIRECT_EXPOSURE=1
       - NYAYA_PREVIEW_API_KEY=${NYAYA_PREVIEW_API_KEY:-}
       - NYAYA_PREVIEW_BASE_URL=${NYAYA_PREVIEW_BASE_URL:-}
       - NYAYA_PREVIEW_MODEL=${NYAYA_PREVIEW_MODEL:-}

@@ -507,6 +507,28 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     transport = "http" if args.subcommand == "serve" else args.transport
 
+    # Directly exposing the listener is an explicit opt-in. Binding 0.0.0.0
+    # without a trusted front proxy (hops == 0) leaves uvicorn's missing
+    # client-header timeout as the only slowloris brake, so refuse to start
+    # unless the operator acknowledges the exposure. Containers set
+    # NYAYA_ALLOW_DIRECT_EXPOSURE=1 because the platform proxy fronts them.
+    if transport == "http" and args.host in {"0.0.0.0", "::", "[::]"}:
+        allow_direct = (
+            (os.environ.get("NYAYA_ALLOW_DIRECT_EXPOSURE") or "").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        if not allow_direct and settings.trusted_proxy_hops == 0:
+            message = (
+                f"Refusing to bind {args.host} with no trusted proxy "
+                "(NYAYA_TRUSTED_PROXY_HOPS=0). Direct exposure has no request "
+                "header/body timeout and is vulnerable to slowloris DoS. Put a "
+                "front proxy in front of the server, or set "
+                "NYAYA_ALLOW_DIRECT_EXPOSURE=1 to accept the risk explicitly."
+            )
+            log.error(message)
+            sys.stderr.write(f"Error: {message}\n")
+            return 2
+
     if args.subcommand == "sync":
         _configure_stderr_logging(settings.log_level)
         synced = sync_packs(
@@ -560,7 +582,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         port=settings.port,
         log_level=settings.log_level.lower(),
         timeout_keep_alive=10,
-        limit_concurrency=128,
+        limit_concurrency=96,
     )
     return 0
 

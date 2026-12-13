@@ -184,8 +184,85 @@ def test_ungrounded_marker_log_is_sanitized(caplog: pytest.LogCaptureFixture) ->
 
 def test_alias_patterns_are_cached_across_calls() -> None:
     aliases = {"ipc": "IPC", "bns": "BNS"}
-    before = len(citations._ALIAS_PATTERN_CACHE)
+    first = citations._alias_context(aliases)
     for _ in range(5):
         assert parse_citations("IPC s.302 and BNS s.103", alias_map=aliases)
-    # One digest entry for this alias map; the cache must not grow per call.
-    assert len(citations._ALIAS_PATTERN_CACHE) <= before + 1
+        assert citations._alias_context(aliases) is first
+    # The normalized map is built once per alias-map identity, not once per parse (F7).
+    assert len(citations._ALIAS_CONTEXT_CACHE) <= citations._MAX_ALIAS_CONTEXTS
+
+
+def test_repeated_parse_with_same_map_normalizes_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    original = citations._normalize_alias_map
+
+    def counting(alias_map):
+        calls.append(1)
+        return original(alias_map)
+
+    monkeypatch.setattr(citations, "_normalize_alias_map", counting)
+    alias_map = {"ipc": "IPC", "bns": "BNS", "custom act": "CustomAct"}
+    for _ in range(50):
+        parse_citations("IPC s.302 and BNS s.103 and Custom Act s.5", alias_map=alias_map)
+    assert len(calls) == 1
+
+
+def test_act_before_section_with_long_whitespace_run_is_fast() -> None:
+    """F2: 'IPC' + 49,997 spaces previously backtracked quadratically (~35 s)."""
+    payload = "IPC" + " " * 49_997
+    assert len(payload) == 50_000
+    started = time.monotonic()
+    assert parse_citations(payload) == []
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"parsing took {elapsed:.3f}s"
+
+
+def test_fabricated_ref_riding_on_grounded_act_is_stripped() -> None:
+    """F24: unparsed text in the marker payload must not ride on a grounded span."""
+    payload = json.dumps({"provision": {"act": "IPC", "ref": "302"}})
+    answer = (
+        "grounded [[act: IPC, ref: 302]] "
+        "fabricated [[act: IPC s.302, ref: 999]] "
+        "suffixed [[act: IPC, ref: 302 AIR 1973 SC 9999]]"
+    )
+    out = verify_inline_markers(answer, [payload], had_tool_calls=True)
+    assert "[[act: IPC, ref: 302]]" in out
+    assert "999" not in out
+    assert "9999" not in out
+
+
+def test_fabricated_compound_ref_is_stripped() -> None:
+    """F24: the reported compound marker must not survive on the grounded portion."""
+    payload = json.dumps({"provision": {"act": "IPC", "ref": "302"}})
+    answer = "bad [[act: IPC, ref: 302, AIR 1973 SC 9999]]"
+    out = verify_inline_markers(answer, [payload], had_tool_calls=True)
+    assert "9999" not in out
+    assert "[[act:" not in out
+
+
+def test_valid_single_citation_marker_is_kept() -> None:
+    payload = json.dumps({"provision": {"act": "IPC", "ref": "302"}})
+    answer = "Murder is punishable under [[act: IPC, ref: 302]]."
+    out = verify_inline_markers(answer, [payload], had_tool_calls=True)
+    assert "[[act: IPC, ref: 302]]" in out
+
+
+def test_supported_marker_ref_forms_still_ground() -> None:
+    payload = json.dumps(
+        {
+            "provision": {"act": "IPC", "ref": "302"},
+            "judgment": {
+                "neutral_citation": "2017 INSC 801",
+                "air_citation": "AIR 1973 SC 1461",
+            },
+        }
+    )
+    answer = (
+        "a [[act: IPC, ref: s. 302]] "
+        "b [[act: SC, ref: 2017 INSC 801]] "
+        "c [[act: judgment, ref: AIR 1973 SC 1461]]"
+    )
+    out = verify_inline_markers(answer, [payload], had_tool_calls=True)
+    assert "[[act: IPC, ref: s. 302]]" in out
+    assert "[[act: SC, ref: 2017 INSC 801]]" in out
+    assert "[[act: judgment, ref: AIR 1973 SC 1461]]" in out

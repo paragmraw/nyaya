@@ -103,6 +103,11 @@ _BAN_STATUTE_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# PDF extraction preserves intra-page newlines, so a directive can be wrapped
+# between any two words. The detectors run over a whitespace-collapsed copy so
+# `[^.\n]` windows see one continuous paragraph (F3/F50).
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+
 
 class FramedCorpusText(str):
     """Marker type for a ``<corpus_text>`` envelope produced by trusted code.
@@ -276,19 +281,23 @@ def check_publication_ban(
                 reason=f"metadata flag {flag}=True",
             )
 
-    if _SEALED_COVER_RE.search(text):
+    # Scan the whitespace-collapsed text: a PDF line break inside a phrase must
+    # not defeat the detectors. The returned reason stays a fixed description.
+    scan_text = _WHITESPACE_RUN_RE.sub(" ", text)
+
+    if _SEALED_COVER_RE.search(scan_text):
         return PublicationBanResult(
             blocked=True,
             statute="s.52(1)(q)(iv)",
             reason="operative sealed-cover suppression directive",
         )
-    if _IN_CAMERA_BAN_RE.search(text):
+    if _IN_CAMERA_BAN_RE.search(scan_text):
         return PublicationBanResult(
             blocked=True,
             statute="s.52(1)(q)(iv)",
             reason="operative in-camera non-publication directive",
         )
-    m = _VICTIM_IDENTITY_BAN_RE.search(text)
+    m = _VICTIM_IDENTITY_BAN_RE.search(scan_text)
     if m:
         statute_m = _BAN_STATUTE_HINT_RE.search(m.group(0))
         statute = f"s.{statute_m.group(1)}" if statute_m else "s.228A/s.72 BNS"

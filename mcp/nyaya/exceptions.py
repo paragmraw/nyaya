@@ -16,6 +16,7 @@ PdfErrorReason = Literal[
     "disallowed_key",
     "http_error",
     "ban_scan_unavailable",
+    "ban_scan_budget_exhausted",
 ]
 
 

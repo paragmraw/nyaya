@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import threading
@@ -32,6 +33,7 @@ from ..limits import (
     MAX_IDENTIFIER_LENGTH,
     MAX_LIMIT,
     MAX_OFFSET,
+    MAX_SCORING_TOKENS,
     validate_string_list,
 )
 from ..models import (
@@ -48,6 +50,8 @@ from .manifest import (
     resolve_partitions,
 )
 from .sqlite_store import _distinct_lower, _extract_fts_tokens
+
+log = logging.getLogger(__name__)
 
 _ANALYTICS_DATASET_MAP: dict[str, str] = {
     "sc": "supreme_court",
@@ -367,9 +371,11 @@ class DuckDBStore:
                 self._ensure_httpfs(con)
         except duckdb.Error as exc:
             con.close()
+            log.error("DuckDB runtime initialization failed: %s", exc, exc_info=True)
             raise StorageUnavailable(
-                f"Failed to initialize DuckDB runtime: {exc}",
+                "Parquet cold-tier runtime is unavailable.",
                 degraded_capabilities=["parquet_cold"],
+                hint="Check the DuckDB extension directory and bucket configuration.",
             ) from exc
         self._con = con
         return con
@@ -407,9 +413,17 @@ class DuckDBStore:
                     hint="Narrow court, state, year_from/year_to, or judge filters.",
                 ) from exc
             except duckdb.Error as exc:
+                # DuckDB errors quote parquet/s3 URIs and local paths; keep the
+                # detail in the server log and return a stable client message.
+                log.error(
+                    "DuckDB query failed (request may reference remote parquet): %s",
+                    exc,
+                    exc_info=True,
+                )
                 raise StorageUnavailable(
-                    f"DuckDB query failed: {exc}",
+                    "Parquet storage query failed.",
                     degraded_capabilities=["parquet_cold"],
+                    hint="Retry later or narrow the court/state/year filters.",
                 ) from exc
             finally:
                 timer.cancel()
@@ -664,7 +678,12 @@ class DuckDBStore:
 
         if query and query.strip():
             all_q_tokens, content_q_tokens = _extract_fts_tokens(query)
-            q_tokens = _distinct_lower(content_q_tokens or all_q_tokens)
+            # Bound the number of caller-driven regexp_matches() conjuncts: each
+            # distinct token otherwise becomes a separate predicate evaluated
+            # over every scanned partition while holding the shared DuckDB lock.
+            q_tokens = _distinct_lower(content_q_tokens or all_q_tokens)[
+                :MAX_SCORING_TOKENS
+            ]
             if q_tokens:
                 has_anticipatory_bail = all(t in q_tokens for t in _ANTICIPATORY_BAIL_TOKENS)
                 text_cols = [

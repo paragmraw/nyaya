@@ -96,6 +96,11 @@ def _csv_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
+def _default_proxy_hops() -> str:
+    """Railway always fronts the service with its edge proxy; elsewhere default safe."""
+    return "1" if os.environ.get("RAILWAY_ENVIRONMENT") else "0"
+
+
 def _default_data_dir() -> Path:
     app_data = Path("/app/data")
     if app_data.is_dir():
@@ -220,7 +225,7 @@ def get_settings() -> Settings:
     if not 1 <= port <= 65535:
         raise ConfigurationError(f"PORT must be in range 1-65535, got {port}") from None
 
-    hops_raw = os.environ.get("NYAYA_TRUSTED_PROXY_HOPS", "0")
+    hops_raw = os.environ.get("NYAYA_TRUSTED_PROXY_HOPS", _default_proxy_hops())
     try:
         trusted_proxy_hops = int(hops_raw)
     except ValueError:
@@ -329,7 +334,7 @@ class RateLimitSettings:
 
 @lru_cache(maxsize=1)
 def get_rate_limit_settings() -> RateLimitSettings:
-    hops_raw = os.environ.get("NYAYA_TRUSTED_PROXY_HOPS", "0")
+    hops_raw = os.environ.get("NYAYA_TRUSTED_PROXY_HOPS", _default_proxy_hops())
     try:
         hops = max(0, int(hops_raw))
     except ValueError:

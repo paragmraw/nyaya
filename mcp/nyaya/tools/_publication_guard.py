@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from ..exceptions import TextUnavailableMetadataOnly
@@ -39,6 +41,51 @@ def _cache_put(key: tuple[str, str, str], value: PublicationBanResult | None) ->
 def clear_document_ban_cache() -> None:
     """Clear the per-process document ban cache (tests and corpus reloads)."""
     _DOCUMENT_BAN_CACHE.clear()
+
+
+class DocumentBanBudget:
+    """Bound the number of cold full-document ban scans one request may start.
+
+    Cache hits are free; only a scan that has to download and extract the PDF
+    is charged. Once the budget is exhausted the guard fails closed (returns
+    ``None``) so callers degrade to verified metadata instead of fanning one
+    request out into an unbounded number of full-document PDF jobs.
+    """
+
+    __slots__ = ("max_scans", "used", "exhausted")
+
+    def __init__(self, max_scans: int) -> None:
+        self.max_scans = max(0, int(max_scans))
+        self.used = 0
+        self.exhausted = False
+
+    def try_charge(self) -> bool:
+        """Reserve one cold scan; return False when the budget is spent."""
+        if self.used >= self.max_scans:
+            self.exhausted = True
+            return False
+        self.used += 1
+        return True
+
+
+_CURRENT_BAN_BUDGET: ContextVar[DocumentBanBudget | None] = ContextVar(
+    "nyaya_document_ban_budget", default=None
+)
+
+
+@contextmanager
+def ban_scan_budget(budget: DocumentBanBudget):
+    """Scope a cold-scan budget to the current request/task context."""
+    token = _CURRENT_BAN_BUDGET.set(budget)
+    try:
+        yield budget
+    finally:
+        _CURRENT_BAN_BUDGET.reset(token)
+
+
+def current_document_ban_budget() -> DocumentBanBudget | None:
+    """Return the cold-scan budget active for the current request, if any."""
+    return _CURRENT_BAN_BUDGET.get()
 
 
 def record_text(*parts: Any) -> str:
@@ -89,12 +136,16 @@ def excerpt_allowed(text: str | None, metadata: Mapping[str, Any] | None = None)
     return not check_publication_ban(text, metadata).blocked
 
 
-async def document_ban(meta: Any) -> PublicationBanResult | None:
+async def document_ban(
+    meta: Any, *, budget: DocumentBanBudget | None = None
+) -> PublicationBanResult | None:
     """Return the ban verdict for a judgment's full document, or ``None`` if unscannable.
 
     The full extracted text is obtained from :class:`DirectS3PdfFetcher` (which
     enforces the 1200-page cap) and the verdict is cached by case id plus text
-    hash so repeated window requests never re-scan.
+    hash so repeated window requests never re-scan. When a per-request
+    ``budget`` is supplied, a cache miss beyond the budget fails closed without
+    being cached (a later request may still scan the document).
     """
     key = (
         str(getattr(meta, "case_id", "") or ""),
@@ -104,6 +155,9 @@ async def document_ban(meta: Any) -> PublicationBanResult | None:
     hit, cached = _cache_get(key)
     if hit:
         return cached
+    active_budget = budget if budget is not None else _CURRENT_BAN_BUDGET.get()
+    if active_budget is not None and not active_budget.try_charge():
+        return None
 
     text: str | None = None
     try:
@@ -130,13 +184,18 @@ async def document_ban(meta: Any) -> PublicationBanResult | None:
     return result
 
 
-async def enforce_document_ban(meta: Any, *, doc_id: str = "") -> bool:
+async def enforce_document_ban(
+    meta: Any,
+    *,
+    doc_id: str = "",
+    budget: DocumentBanBudget | None = None,
+) -> bool:
     """Check the full document; return False when it cannot be scanned.
 
     Raises ``TextUnavailableMetadataOnly`` when a ban is detected. Callers must
     treat a ``False`` return as "metadata only" and never expose document text.
     """
-    ban = await document_ban(meta)
+    ban = await document_ban(meta, budget=budget)
     if ban is None:
         return False
     if ban.blocked:

@@ -8,10 +8,15 @@ from typing import Any, Literal
 from ..exceptions import AmbiguousReference, InvalidFilter, NotFound, NyayaError
 from ..models import BatchJudgmentsResponse, JudgmentViewResponse
 from ._error import structured_errors
+from ._publication_guard import DocumentBanBudget, ban_scan_budget
 from ._util import effective_commercial_safe
 from .get_judgment import ViewMode, get_judgment
 
 MAX_BATCH_JUDGMENTS = 20
+# A single batch must not fan out into unbounded full-document PDF downloads and
+# ban scans. Cache hits are free; only this many cold documents are scanned per
+# request, and the rest degrade to verified metadata with a clear warning.
+MAX_BATCH_PDF_SCANS = 3
 _ALLOWED_VIEWS = frozenset({"overview", "paragraphs", "pages", "search_within", "docket"})
 
 
@@ -45,6 +50,18 @@ async def get_judgments_batch(
     not_found: list[str] = []
     ambiguous: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+
+    # Deduplicate while preserving first-seen order: a repeated identifier must
+    # not cost a second cold PDF scan (and concurrent scans would both miss the
+    # document-ban cache before either writes its verdict).
+    unique_idents: list[str] = []
+    seen: set[str] = set()
+    for raw_ident in identifiers:
+        key = str(raw_ident or "").strip()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_idents.append(raw_ident)
 
     sem = asyncio.Semaphore(4)
 
@@ -85,7 +102,14 @@ async def get_judgments_batch(
                 err_dict["identifier"] = ident
                 return ("error", err_dict)
 
-    outcomes = await asyncio.gather(*(_fetch_one(raw_ident) for raw_ident in identifiers))
+    # One shared cold-PDF scan budget for the whole request. Cache hits are
+    # free; only the first few cache-miss documents are downloaded and scanned,
+    # and the rest degrade to verified metadata with a clear warning.
+    budget = DocumentBanBudget(MAX_BATCH_PDF_SCANS)
+    with ban_scan_budget(budget):
+        outcomes = await asyncio.gather(
+            *(_fetch_one(raw_ident) for raw_ident in unique_idents)
+        )
     for kind, payload in outcomes:
         if kind == "ok":
             results.append(payload)

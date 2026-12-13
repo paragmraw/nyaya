@@ -138,4 +138,6 @@ STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import os, urllib.request, sys; port = os.environ.get('PORT', '8000'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3).status == 200 else 1)"
 
+# The container listens on 0.0.0.0 so the platform proxy can reach it; it must
+# never be published directly to the internet. Direct exposure is opt-in.
 CMD ["python", "-m", "nyaya.cli", "--transport", "http", "--host", "0.0.0.0"]

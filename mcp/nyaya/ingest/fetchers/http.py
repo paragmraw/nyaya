@@ -44,6 +44,14 @@ class CircuitOpenError(httpx.TransportError):
     """Raised when a host circuit breaker is open after consecutive upstream failures."""
 
 
+class RequestBudgetExceeded(httpx.TimeoutException):
+    """Raised when a request exceeds its wall-clock deadline or retry-sleep budget.
+
+    This is deliberately *not* retried: the whole point of the budget is to stop
+    a hostile or wedged upstream from extending the fetch indefinitely.
+    """
+
+
 _BANNED_HOSTS = frozenset(
     {
         "indiankanoon.org",
@@ -98,13 +106,13 @@ def _is_permanent_error(exc: BaseException) -> bool:
     return False
 
 
-def _parse_retry_after(resp: httpx.Response) -> float | None:
+def _parse_retry_after(resp: httpx.Response, *, max_seconds: float = 120.0) -> float | None:
     raw = (resp.headers.get("Retry-After") or "").strip()
     if not raw:
         return None
     try:
         secs = float(raw)
-        return max(0.0, min(secs, 120.0))
+        return max(0.0, min(secs, max_seconds))
     except ValueError:
         pass
     try:
@@ -112,7 +120,7 @@ def _parse_retry_after(resp: httpx.Response) -> float | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
         secs = (dt - datetime.now(UTC)).total_seconds()
-        return max(0.0, min(secs, 120.0))
+        return max(0.0, min(secs, max_seconds))
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -136,6 +144,13 @@ class SafeHttpFetcher:
         max_retries: int = 4,
         retry_backoff_s: float = 1.0,
         retry_jitter: float = 0.25,
+        # F37: an upstream must not be able to stall the run forever. Every
+        # request gets an overall wall-clock deadline (covering connect, body
+        # streaming and sleeps), a total budget of retry sleeps, and a cap on
+        # any upstream-supplied ``Retry-After``. ``None`` disables the deadline.
+        request_deadline_s: float | None = 3600.0,
+        retry_budget_s: float = 120.0,
+        max_retry_sleep_s: float = 30.0,
         circuit_breaker_threshold: int = 3,
         max_connections: int = 32,
         max_keepalive_connections: int = 16,
@@ -155,6 +170,11 @@ class SafeHttpFetcher:
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self.retry_jitter = max(0.0, float(retry_jitter))
+        self.request_deadline_s = (
+            None if request_deadline_s is None else max(0.1, float(request_deadline_s))
+        )
+        self.retry_budget_s = max(0.0, float(retry_budget_s))
+        self.max_retry_sleep_s = max(0.0, float(max_retry_sleep_s))
         self.circuit_breaker_threshold = int(circuit_breaker_threshold)
         self.user_agent = user_agent
         self._limits = httpx.Limits(
@@ -266,10 +286,12 @@ class SafeHttpFetcher:
         cap: int,
         expected_sha256: str | None,
         write_chunk: Callable[[bytes], object],
+        deadline: float | None = None,
     ) -> str:
         current_url = url
         client = self._get_client()
         for _ in range(self.max_redirects + 1):
+            self._raise_if_deadline_exceeded(deadline, current_url)
             with client.stream("GET", current_url) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     location = resp.headers.get("Location")
@@ -285,6 +307,10 @@ class SafeHttpFetcher:
                 hasher = hashlib.sha256()
                 total_bytes = 0
                 for chunk in resp.iter_bytes(chunk_size=65536):
+                    # A hostile upstream can trickle bytes just under the per-read
+                    # timeout indefinitely; enforce the overall request deadline
+                    # at each chunk so the fetch cannot stall the run (F37).
+                    self._raise_if_deadline_exceeded(deadline, current_url)
                     if not chunk:
                         continue
                     total_bytes += len(chunk)
@@ -304,6 +330,13 @@ class SafeHttpFetcher:
                 return actual_sha
 
         raise SecurityError(f"Exceeded max_redirects ({self.max_redirects}) for {url!r}")
+
+    @staticmethod
+    def _raise_if_deadline_exceeded(deadline: float | None, url: str) -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RequestBudgetExceeded(
+                f"Request deadline exceeded while fetching {url!r}"
+            )
 
     def _compute_backoff(self, attempt: int, *, retry_after: float | None = None) -> float:
         base = self.retry_backoff_s * (2**attempt)
@@ -327,8 +360,15 @@ class SafeHttpFetcher:
         cap = self.max_bytes if max_bytes is None else max_bytes
         initial_host = self._validate_url(url)
         self._check_circuit(initial_host)
+        deadline = (
+            None
+            if self.request_deadline_s is None
+            else time.monotonic() + self.request_deadline_s
+        )
+        retry_sleep_spent = 0.0
 
         for attempt in range(self.max_retries + 1):
+            self._raise_if_deadline_exceeded(deadline, url)
             reset_sink()
             try:
                 digest = self._stream_once(
@@ -337,9 +377,15 @@ class SafeHttpFetcher:
                     cap=cap,
                     expected_sha256=expected_sha256,
                     write_chunk=write_chunk,
+                    deadline=deadline,
                 )
                 self._record_host_success(initial_host)
                 return digest
+            except RequestBudgetExceeded:
+                # Budget exhausted: do not retry, surface to the caller so the
+                # run can advance to the next artifact.
+                self._record_host_failure(initial_host)
+                raise
             except SecurityError:
                 raise
             except _RETRYABLE_EXCEPTIONS as exc:
@@ -358,8 +404,12 @@ class SafeHttpFetcher:
                     delay,
                     exc,
                 )
-                if delay > 0:
-                    time.sleep(delay)
+                retry_sleep_spent = self._sleep_within_budget(
+                    delay,
+                    deadline=deadline,
+                    spent=retry_sleep_spent,
+                    url=url,
+                )
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 is_retryable = status in _RETRYABLE_STATUS_CODES or 500 <= status < 600
@@ -368,7 +418,13 @@ class SafeHttpFetcher:
                 if attempt >= self.max_retries:
                     self._record_host_failure(initial_host)
                     raise
-                retry_after = _parse_retry_after(exc.response) if status in (429, 503) else None
+                retry_after = (
+                    _parse_retry_after(
+                        exc.response, max_seconds=self.max_retry_sleep_s
+                    )
+                    if status in (429, 503)
+                    else None
+                )
                 delay = self._compute_backoff(attempt, retry_after=retry_after)
                 log.warning(
                     "Transient HTTP %d fetching %s (attempt %d/%d), retrying in %.2fs",
@@ -378,10 +434,50 @@ class SafeHttpFetcher:
                     self.max_retries + 1,
                     delay,
                 )
-                if delay > 0:
-                    time.sleep(delay)
+                retry_sleep_spent = self._sleep_within_budget(
+                    delay,
+                    deadline=deadline,
+                    spent=retry_sleep_spent,
+                    url=url,
+                )
 
         raise RuntimeError(f"Unreachable retry loop exit for {url!r}")  # pragma: no cover
+
+    def _sleep_within_budget(
+        self,
+        delay: float,
+        *,
+        deadline: float | None,
+        spent: float,
+        url: str,
+    ) -> float:
+        """Sleep for a retry, bounded by the retry budget and request deadline.
+
+        Returns the updated total of retry sleeps for this request. Raises
+        ``RequestBudgetExceeded`` when either budget is exhausted so a hostile
+        upstream cannot pin the worker with repeated 429/503 responses (F37).
+        """
+        remaining_budget = self.retry_budget_s - spent
+        if remaining_budget <= 0:
+            raise RequestBudgetExceeded(
+                f"Retry-sleep budget ({self.retry_budget_s:.0f}s) exhausted for {url!r}"
+            )
+        capped = min(max(0.0, float(delay)), remaining_budget)
+        if deadline is not None:
+            remaining_deadline = deadline - time.monotonic()
+            if remaining_deadline <= 0:
+                raise RequestBudgetExceeded(
+                    f"Request deadline exceeded while retrying {url!r}"
+                )
+            capped = min(capped, remaining_deadline)
+        if capped > 0:
+            time.sleep(capped)
+            spent += capped
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RequestBudgetExceeded(
+                f"Request deadline exceeded while retrying {url!r}"
+            )
+        return spent
 
     def fetch_bytes(
         self,

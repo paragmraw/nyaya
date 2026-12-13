@@ -7,6 +7,7 @@ import json
 import logging
 import time
 import uuid
+import weakref
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -40,7 +41,7 @@ from .preview.mcp_bridge import (
     build_jsonrpc_envelope,
     get_cached_bridge,
 )
-from .sanitize import strip_corpus_frames_deep
+from .sanitize import check_publication_ban, strip_corpus_frames_deep
 from .storage import enrich_corpus_status, get_analytics, get_backend, get_retrieval
 from .storage.sqlite_store import SqliteStore
 from .tools._util import MAX_DRAFT_TEXT_LENGTH, effective_commercial_safe
@@ -53,6 +54,22 @@ T = TypeVar("T")
 # Hard wall-clock budgets for the two anonymous tool-runner endpoints.
 PREVIEW_CALL_TIMEOUT_S = 45.0
 AUDIT_BRIEF_TIMEOUT_S = 90.0
+# Process-wide in-flight audit cap. The slot is held until the worker actually
+# exits, not until the HTTP deadline fires, so a timed-out client cannot stack
+# abandoned audit threads against the shared executor.
+AUDIT_BRIEF_MAX_IN_FLIGHT = 4
+_audit_semaphores: weakref.WeakKeyDictionary[Any, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_audit_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    semaphore = _audit_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(AUDIT_BRIEF_MAX_IN_FLIGHT)
+        _audit_semaphores[loop] = semaphore
+    return semaphore
 
 
 def _truncated_value(value: Any, *, preview_chars: int = 4096) -> dict[str, Any]:
@@ -119,9 +136,77 @@ def _safe(fn: Callable[..., T], *args: Any, **kwargs: Any) -> Any:
     return asyncio.to_thread(fn, *args, **kwargs)
 
 
+def _redact_tool_error_payload(raw_json: Any, request_id: str | None) -> Any:
+    """Strip internal storage detail from a tool result before it leaves the server.
+
+    Tool results wrap :class:`StorageUnavailable` as ``{"error": {...}}`` with
+    the raw backend message, which can name absolute paths, parquet URIs and
+    bucket prefixes. Keep that detail in the server log and return a stable
+    code plus the request id.
+    """
+    if not isinstance(raw_json, dict):
+        return raw_json
+    err = raw_json.get("error")
+    if not isinstance(err, dict):
+        return raw_json
+    code = str(err.get("code") or "")
+    if code != "storage_unavailable":
+        return raw_json
+    log.warning(
+        "tool storage error redacted (request_id=%s): %s",
+        request_id,
+        err.get("message"),
+    )
+    redacted: dict[str, Any] = {
+        "code": "storage_unavailable",
+        "message": "A required storage backend is temporarily unavailable.",
+    }
+    if request_id:
+        redacted["request_id"] = request_id
+    return {"error": redacted}
+
+
 def _query_commercial_safe(request: Request) -> bool:
     raw = request.query_params.get("commercial_safe_only")
     return bool(_is_truthy(raw) or get_settings().commercial_safe_only)
+
+
+_BAN_SCAN_CARD_FIELDS = (
+    "title",
+    "snippet",
+    "cnr",
+    "case_id",
+    "court",
+    "court_name",
+    "court_code",
+    "bench",
+    "author_judge",
+    "disposal_nature",
+    "case_type",
+)
+
+
+def _card_is_publication_banned(card: Any) -> bool:
+    """Apply the same record-level publication-ban check the MCP tool applies.
+
+    ``/api/judgments`` previously serialized cards straight from the retrieval
+    engine, so sealed/in-camera and victim-identity-suppressed records the MCP
+    tool withheld were returned by REST. Scan every metadata/excerpt field the
+    response would expose and drop blocked cards.
+    """
+
+    def _field(name: str) -> Any:
+        if isinstance(card, dict):
+            return card.get(name)
+        return getattr(card, name, None)
+
+    parts = [str(value) for value in (_field(name) for name in _BAN_SCAN_CARD_FIELDS) if value]
+    coram = _field("coram")
+    if isinstance(coram, (list, tuple)):
+        parts.extend(str(value) for value in coram if value)
+    if not parts:
+        return False
+    return check_publication_ban("\n".join(parts)).blocked
 
 
 def _error_response(exc: Exception, request: Request | None = None) -> JSONResponse:
@@ -174,6 +259,64 @@ def _error_response(exc: Exception, request: Request | None = None) -> JSONRespo
     return JSONResponse(_with_rid({"error": "internal_error"}), status_code=500)
 
 
+class _CorpusStatusCache:
+    """Short-TTL single-flight cache for public corpus-status snapshots.
+
+    ``backend.corpus_status`` runs a battery of SQLite COUNT(*)/health queries
+    and ``enrich_corpus_status`` probes the remote LanceDB/DuckDB cold tier.
+    Public status routes must not run that once per request, so reuse the same
+    TTL/single-flight pattern as ``/health``.
+    """
+
+    def __init__(self, ttl_s: float = 15.0) -> None:
+        self.ttl_s = max(1.0, float(ttl_s))
+        self._values: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+        self._locks: dict[tuple[Any, ...], asyncio.Lock] = {}
+        self._guard = asyncio.Lock()
+
+    def clear(self) -> None:
+        self._values.clear()
+        self._locks.clear()
+
+    async def get(
+        self,
+        key: tuple[Any, ...],
+        collect: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        # asyncio locks bind to the loop that first awaits them. A process-wide
+        # cache reused from a new loop (tests, reload, embedded app) must drop
+        # the old locks rather than raise "bound to a different event loop".
+        loop = asyncio.get_running_loop()
+        if getattr(self, "_loop", None) is not loop:
+            self._values.clear()
+            self._locks.clear()
+            self._guard = asyncio.Lock()
+            self._loop = loop
+        entry = self._values.get(key)
+        if entry is not None and time.monotonic() - entry[0] < self.ttl_s:
+            return entry[1]
+        async with self._guard:
+            lock = self._locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._locks[key] = lock
+        async with lock:
+            entry = self._values.get(key)
+            if entry is not None and time.monotonic() - entry[0] < self.ttl_s:
+                return entry[1]
+            value = await asyncio.to_thread(collect)
+            self._values[key] = (time.monotonic(), value)
+            if len(self._values) > 64:
+                oldest = min(self._values, key=lambda k: self._values[k][0])
+                if oldest != key:
+                    self._values.pop(oldest, None)
+                    self._locks.pop(oldest, None)
+            return value
+
+
+_CORPUS_STATUS_CACHE = _CorpusStatusCache()
+
+
 async def _build_corpus_status_dict(
     request: Request,
     *,
@@ -182,15 +325,15 @@ async def _build_corpus_status_dict(
     cs_only = _query_commercial_safe(request)
     court = request.query_params.get("court") or None
     backend = get_backend()
-    try:
-        resp = await _safe(
-            backend.corpus_status,
+
+    def _collect() -> dict[str, Any]:
+        resp = backend.corpus_status(
             court=court,
             include_sources=True,
             commercial_safe_only=cs_only,
         )
         if hasattr(resp, "counts"):
-            resp = await _safe(enrich_corpus_status, resp, commercial_safe_only=cs_only)
+            resp = enrich_corpus_status(resp, commercial_safe_only=cs_only)
         data = resp.model_dump(mode="json") if hasattr(resp, "model_dump") else dict(resp)
         data.setdefault("version", __version__)
         data.setdefault("service_version", __version__)
@@ -198,6 +341,20 @@ async def _build_corpus_status_dict(
             data["status"] = "healthy"
             data["backends"] = data.get("tiers", {"sqlite_core": "ok"})
         return data
+
+    # Include the bound method identity so a rebound/replaced backend (tests,
+    # corpus reload) does not serve a snapshot describing the previous one.
+    # A weakref (rather than id()) prevents a recycled id from reusing a
+    # snapshot that belongs to a collected backend instance.
+    status_fn = getattr(backend, "corpus_status", None)
+    fn_marker = id(getattr(status_fn, "__func__", status_fn))
+    try:
+        owner: Any = weakref.ref(backend)
+    except TypeError:
+        owner = id(backend)
+    key = (owner, fn_marker, court, cs_only, include_health_status)
+    try:
+        return await _CORPUS_STATUS_CACHE.get(key, _collect)
     except Exception:
         if not include_health_status:
             raise
@@ -333,16 +490,20 @@ async def judgments_endpoint(request: Request) -> JSONResponse:
             ]
             sliced = all_metas[offset : offset + limit]
             items = []
+            blocked = 0
             for m in sliced:
                 card = SqliteStore._meta_to_card(m).model_dump(mode="json")
                 card["license_spdx"] = m.provenance.license_spdx
                 card["commercial_safe"] = m.provenance.commercial_safe
+                if _card_is_publication_banned(card):
+                    blocked += 1
+                    continue
                 items.append(card)
             return JSONResponse(
                 {
                     "items": strip_corpus_frames_deep(items),
-                    "total": len(all_metas),
-                    "total_is_estimate": False,
+                    "total": max(0, len(all_metas) - blocked),
+                    "total_is_estimate": blocked > 0,
                     "limit": limit,
                     "offset": offset,
                 }
@@ -361,16 +522,21 @@ async def judgments_endpoint(request: Request) -> JSONResponse:
         )
         resp = await _safe(get_retrieval().search_judgments, search_q)
         items = []
+        blocked = 0
         for c in resp.results:
+            if _card_is_publication_banned(c):
+                blocked += 1
+                continue
             d = c.model_dump(mode="json")
             d["license_spdx"] = c.provenance.license_spdx
             d["commercial_safe"] = c.provenance.commercial_safe
             items.append(d)
+        total = resp.total if resp.total is not None else len(items)
         return JSONResponse(
             {
                 "items": strip_corpus_frames_deep(items),
-                "total": resp.total if resp.total is not None else len(items),
-                "total_is_estimate": resp.total_is_estimate,
+                "total": max(0, total - blocked),
+                "total_is_estimate": resp.total_is_estimate or blocked > 0,
                 "limit": effective_limit,
                 "offset": offset,
             }
@@ -623,15 +789,28 @@ async def mcp_preview_call_endpoint(request: Request) -> JSONResponse:
             },
             status_code=504,
         )
+    request_id = getattr(getattr(request, "state", None), "request_id", None)
+    raw_json = _redact_tool_error_payload(rec.raw_json, request_id)
+    if raw_json is not rec.raw_json:
+        # Rebuild both envelopes so the unredacted copy cannot ride along in
+        # jsonrpc_response.structuredContent.
+        _, resp_env = build_jsonrpc_envelope(
+            rec.id, rec.name, rec.args, raw_json, is_error=True
+        )
+        summary = "storage_unavailable: A required storage backend is temporarily unavailable."
+        jsonrpc_response = resp_env
+    else:
+        summary = rec.summary
+        jsonrpc_response = rec.jsonrpc_response
     payload = _cap_api_envelope(
         {
             "tool": rec.name,
             "is_error": rec.is_error,
             "duration_ms": rec.duration_ms,
-            "summary": rec.summary,
-            "result": rec.raw_json,
+            "summary": summary,
+            "result": raw_json,
             "jsonrpc_request": rec.jsonrpc_request,
-            "jsonrpc_response": rec.jsonrpc_response,
+            "jsonrpc_response": jsonrpc_response,
         }
     )
     return JSONResponse(payload)
@@ -675,15 +854,27 @@ async def audit_brief_endpoint(request: Request) -> JSONResponse:
             return _error_response(exc, request)
 
     cs_only = effective_commercial_safe(req.commercial_safe_only or _query_commercial_safe(request))
+    quote_items: list[QuoteCheckInput | dict[str, str]] | None = (
+        [QuoteCheckInput(citation=q.citation, quote=q.quote) for q in req.verify_quotes]
+        if req.verify_quotes is not None
+        else None
+    )
+    semaphore = _get_audit_semaphore()
+    try:
+        async with asyncio.timeout(AUDIT_BRIEF_TIMEOUT_S):
+            await semaphore.acquire()
+    except TimeoutError:
+        return JSONResponse(
+            {
+                "error": "busy",
+                "detail": "Too many citation audits are in flight; retry shortly.",
+            },
+            status_code=503,
+        )
     t0 = time.monotonic()
     try:
-        quote_items: list[QuoteCheckInput | dict[str, str]] | None = (
-            [QuoteCheckInput(citation=q.citation, quote=q.quote) for q in req.verify_quotes]
-            if req.verify_quotes is not None
-            else None
-        )
-        async with asyncio.timeout(AUDIT_BRIEF_TIMEOUT_S):
-            resp = await verify_citations(
+        audit_task = asyncio.create_task(
+            verify_citations(
                 text=req.text,
                 citations=req.citations,
                 check_date=req.check_date,
@@ -691,6 +882,12 @@ async def audit_brief_endpoint(request: Request) -> JSONResponse:
                 commercial_safe_only=cs_only,
                 compact=req.compact,
             )
+        )
+        # The slot is released only when the worker-level task finishes, even
+        # if this request already returned 504 or was cancelled.
+        audit_task.add_done_callback(lambda _task: semaphore.release())
+        async with asyncio.timeout(AUDIT_BRIEF_TIMEOUT_S):
+            resp = await asyncio.shield(audit_task)
         duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
         # The deep tag strip is O(n) now, but the response can still be large:
         # run it off the event loop and cap the envelope below.

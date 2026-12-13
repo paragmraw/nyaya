@@ -31,6 +31,7 @@ from ..storage.lance_store import TRIBUNAL_CHUNKS_TABLE
 from ..storage.sqlite_store import SqliteStore
 from ._error import structured_errors
 from ._publication_guard import (
+    current_document_ban_budget,
     enforce_document_ban,
     excerpt_allowed,
     record_ban,
@@ -616,6 +617,17 @@ async def get_judgment(
             # views refuse rather than return unscanned PDF text.
             scannable = await enforce_document_ban(meta, doc_id=meta.case_id)
             if not scannable:
+                budget = current_document_ban_budget()
+                if budget is not None and budget.exhausted:
+                    raise PdfFetchError(
+                        "Per-request cold PDF scan budget exhausted; returning "
+                        "verified metadata only.",
+                        reason="ban_scan_budget_exhausted",
+                        hint=(
+                            "Request the remaining judgments individually or in a "
+                            "smaller batch."
+                        ),
+                    )
                 raise PdfFetchError(
                     "Full-document publication-ban scan is unavailable for this judgment.",
                     reason="ban_scan_unavailable",
@@ -632,7 +644,7 @@ async def get_judgment(
                 max_chars=clamped_max_chars,
             )
         except PdfFetchError as exc:
-            if effective_view != "overview":
+            if effective_view != "overview" and exc.reason != "ban_scan_budget_exhausted":
                 raise PdfFetchError(
                     exc.message,
                     reason=exc.reason,
@@ -640,8 +652,13 @@ async def get_judgment(
                     or "Use view='docket' or view='overview' for verified case metadata when the upstream S3 PDF is unavailable.",
                 ) from exc
             warning = (
-                f"Upstream S3 PDF unavailable ({exc.message}); "
-                "returning verified case metadata and docket."
+                "Per-request cold PDF scan budget exhausted; returning verified "
+                "case metadata only (no document text)."
+                if exc.reason == "ban_scan_budget_exhausted"
+                else (
+                    f"Upstream S3 PDF unavailable ({exc.message}); "
+                    "returning verified case metadata and docket."
+                )
             )
             if meta.snippet:
                 paras = [p.strip() for p in meta.snippet.split("\n\n") if p.strip()] or [meta.snippet]

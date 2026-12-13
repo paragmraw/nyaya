@@ -246,6 +246,7 @@ jobs:
             --tmpfs /tmp:size=64m --tmpfs /var/tmp:size=32m \
             -v nyaya-smoke-cache:/var/cache/nyaya \
             -e NYAYA_CACHE_DIR=/var/cache/nyaya \
+            -e NYAYA_ALLOW_DIRECT_EXPOSURE=1 \
             -p 8000:8000 nyaya-ci
 
           ready=0

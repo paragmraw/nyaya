@@ -29,7 +29,12 @@ from ...retrieval.hybrid import (
     FastEmbedEmbeddingProvider,
     HashedNgramEmbeddingProvider,
 )
-from ...sanitize import escape_corpus_delimiters, normalize_metadata_text, strip_control_chars
+from ...sanitize import (
+    escape_corpus_delimiters,
+    normalize_identifier,
+    normalize_metadata_text,
+    strip_control_chars,
+)
 from ...storage.lance_store import (
     CAD_DEBATES_TABLE,
     CORE_PROVISIONS_TABLE,
@@ -575,7 +580,7 @@ def _iter_hc_records(
             comm_safe = bool(j.get("commercial_safe", True))
             if commercial_safe_only and not comm_safe:
                 continue
-            case_id = _safe_str(j, "case_id")
+            case_id = normalize_identifier(_safe_str(j, "case_id"), max_chars=256)
             if not case_id:
                 log.warning("Skipping HC record missing case_id")
                 continue
@@ -616,7 +621,9 @@ def _iter_hc_records(
                         2048,
                     ),
                     "text_sha256": ch.chunk_sha256,
-                    "court_code": str(j.get("court_code") or "7_26"),
+                    "court_code": normalize_identifier(
+                        str(j.get("court_code") or "7_26"), max_chars=64
+                    ),
                     "bench": _meta(j.get("bench") or "Principal"),
                     "cnr": _meta(j.get("cnr"), 64),
                     "disposal_nature": _meta(j.get("disposal_nature"), 256),
@@ -1120,7 +1127,9 @@ def _iter_hc_records_streaming(
                     source_url,
                 ) in rows:
                     yr_val = _safe_int(yr_int, 2024)
-                    c_code_str = str(c_code or "HC")
+                    # Upstream court/case identifiers are untrusted metadata:
+                    # strip controls/BiDi/Tag characters before they are served.
+                    c_code_str = normalize_identifier(str(c_code or "HC"), max_chars=64)
                     cnr_clean = str(cnr_str or "").strip().upper()
                     pdf_l = str(pdf_link or "").strip()
                     dec_iso = _normalize_hc_date_str(dec_raw) or ""
@@ -1128,18 +1137,22 @@ def _iter_hc_records_streaming(
                     dedupe_str = str(dedupe_id or "").strip()
                     order_str = str(order_key or "").strip()
 
-                    case_id = str(raw_case_id or "").strip()
+                    case_id = normalize_identifier(
+                        str(raw_case_id or "").strip(), max_chars=256
+                    )
                     if not case_id:
                         suffix = (
                             cnr_clean
                             or hashlib.sha1(f"{raw_title_str}:{pdf_l}".encode()).hexdigest()[:12]
                         )
-                        case_id = f"hc:{yr_val}:{c_code_str}:{suffix}"
+                        case_id = normalize_identifier(
+                            f"hc:{yr_val}:{c_code_str}:{suffix}", max_chars=256
+                        )
                     if case_id in seen_case_ids:
                         digest = hashlib.sha1(
                             f"{c_code_str}|{dedupe_str}|{dec_iso}|{order_str}|{raw_title_str}".encode()
                         ).hexdigest()[:8]
-                        case_id = f"{case_id}:{digest}"
+                        case_id = normalize_identifier(f"{case_id}:{digest}", max_chars=256)
                     seen_case_ids.add(case_id)
 
                     clean_title = _meta(_clean_hc_title_light(raw_title_str))

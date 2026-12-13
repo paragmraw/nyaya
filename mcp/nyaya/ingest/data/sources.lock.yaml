@@ -318,6 +318,20 @@ sources:
     target_store: "lance_fts"
     tier: "static"
     update_cadence: "static"
+    # Pin the known Archive.org items used by CadOfficialFetcher (F27). An item
+    # identifier alone does not authenticate file bytes: per-file digests are
+    # recorded under file_sha256 as "<item_id>/<filename>". Record them from a
+    # trusted fetch with:
+    #   NYAYA_UPDATE_SOURCE_PINS=1 nyaya-ingest sync --sources cad_debates
+    # Under NYAYA_REQUIRE_SOURCE_PINS=1 an unpinned transcript fails closed.
+    archive_item_ids:
+      "I": "eparlib.nic.in.760449"
+      "II": "eparlib.nic.in.760458"
+      "III": "eparlib.nic.in.760459"
+      "IV": "eparlib.nic.in.760460"
+      "V": "eparlib.nic.in.760461"
+      "ALL": "constituent-assembly-debates-9th-december-1946-24th-january-1950_202601"
+      "ALL_FALLBACK": "ConstituentAssemblyDebates9thDecember1946-24thJanuary1950"
 
   - id: justicehub_khoj
     name: "Justice Hub KHOJ High Court Judges Directory"
@@ -348,6 +362,16 @@ sources:
     target_store: "bucket_parquet"
     tier: "static"
     update_cadence: "static_2010_2018"
+    # The DDL district-court bundle (ddl_81m_bundle.zip) is served from a mutable
+    # Dropbox share. Pin its SHA-256 out of band before extraction (F26):
+    #   1. Download the bundle once from a trusted network.
+    #   2. sha256sum ddl_81m_bundle.zip
+    #   3. Record the digest with an explicit pins update:
+    #        NYAYA_UPDATE_SOURCE_PINS=1 nyaya-ingest sync --sources ddl_81m
+    #      or set archive_sha256: "<64-hex>" below by hand and re-run the CI
+    #      verify_source_pins gate. With NYAYA_REQUIRE_SOURCE_PINS=1 a missing
+    #      pin fails closed instead of downloading an unpinned archive.
+    # archive_sha256: "<64-hex sha256 of ddl_81m_bundle.zip>"
     drop_columns:
       - "predicted_religion"
       - "predicted_caste"

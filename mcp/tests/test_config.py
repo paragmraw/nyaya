@@ -28,6 +28,16 @@ _ALL_NYAYA_ENV_VARS = (
     "NYAYA_DUCKDB_EXT_DIR",
     "NYAYA_LOG_LEVEL",
     "NYAYA_TRUSTED_PROXY_HOPS",
+    "NYAYA_TRUST_PROXY_HEADERS",
+    "NYAYA_TRUSTED_PROXY_CIDRS",
+    "NYAYA_ALLOWED_HOSTS",
+    "NYAYA_ALLOWED_ORIGINS",
+    "NYAYA_OPERATOR_API_KEY",
+    "NYAYA_REQUIRE_API_KEY",
+    "NYAYA_PREVIEW_PUBLIC",
+    "NYAYA_LIVE_DOCKET_PUBLIC",
+    "NYAYA_ALLOW_DIRECT_EXPOSURE",
+    "RAILWAY_ENVIRONMENT",
     "NYAYA_ENABLE_OCR",
     "NYAYA_HYBRID_SEARCH",
     "NYAYA_EMBEDDING_ENDPOINT",
@@ -67,6 +77,22 @@ def test_settings_zero_env_vars_succeeds(monkeypatch: pytest.MonkeyPatch) -> Non
     assert s.embedding_model is None
     assert s.live_docket_api_url is None
     assert s.live_docket_api_key is None
+
+
+def test_railway_environment_defaults_to_one_proxy_hop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Railway fronts the service with its edge proxy; other deployments stay at 0."""
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT", "production")
+    config.get_settings.cache_clear()
+    config.get_rate_limit_settings.cache_clear()
+    s = config.get_settings()
+    assert s.trusted_proxy_hops == 1
+    assert s.trust_proxy_headers is True
+    assert config.get_rate_limit_settings().trusted_proxy_hops == 1
+    config.get_settings.cache_clear()
+    config.get_rate_limit_settings.cache_clear()
 
 
 def test_bucket_and_flag_env_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -14,6 +16,8 @@ from ..citations import normalize_jurisdiction
 from ..exceptions import StorageUnavailable
 from ..limits import MAX_IDENTIFIER_LENGTH
 
+log = logging.getLogger(__name__)
+
 # Per-query hard ceilings. The lexical engine normally requests far fewer rows;
 # these caps are defence in depth against forged cursors/offsets that would
 # otherwise materialize whole LanceDB tables.
@@ -21,6 +25,62 @@ MAX_LANCE_FTS_LIMIT = 200
 MAX_LANCE_CANDIDATE_LIMIT = 600
 
 _CNR_16_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{2}\d{12}$")
+
+# Recognised judgment identifier shapes. Values that match none of these cannot
+# exist as a case_id/CNR/citation in the cold tables, so they must never trigger
+# an unindexed full-table Lance scan.
+_JUDGMENT_ID_SHAPE_RES = (
+    # CNR
+    _CNR_16_RE,
+    # Supreme Court neutral citation: "2023 INSC 123" / "2023:INSC:123"
+    re.compile(r"^(?:19|20)\d{2}(?:\s+INSC\s+|:INSC:)\d{1,7}$", re.IGNORECASE),
+    # High Court neutral citation: "2023:DHC:1234"
+    re.compile(
+        r"^(?:19|20)\d{2}:[A-Z]{2,6}(?:-[A-Z]{1,4})?:\d{1,7}$", re.IGNORECASE
+    ),
+    # AIR reporter: "AIR 2023 SC 123"
+    re.compile(
+        r"^AIR\s+(?:19|20)\d{2}\s+(?:SC|PC|[A-Z][A-Za-z&]{1,12})\s+\d{1,7}$",
+        re.IGNORECASE,
+    ),
+    # SCC reporter: "(2023) 5 SCC 123"
+    re.compile(
+        r"^\((?:19|20)\d{2}\)\s*\d{1,2}\s+SCC(?:\s*\([A-Za-z&]+\))?\s+\d{1,7}$",
+        re.IGNORECASE,
+    ),
+    # SCR reporter: "(2023) 5 SCR 123" / "[2023] 5 SCR 123"
+    re.compile(
+        r"^[\[(](?:19|20)\d{2}[\])]\s*(?:\d{1,2}|Supp\.?\s*\d?)?\s*"
+        r"S\.?C\.?R\.?\s+\d{1,7}$",
+        re.IGNORECASE,
+    ),
+    # Conventional case number: "W.P.(C) 1234/2023", "SLP(C) 99/2020",
+    # "C.M.A. No. 12 of 2020"
+    re.compile(
+        r"^[A-Za-z][A-Za-z.\s()]{0,40}\d{1,7}\s*(?:[/-]\s*\d{4}|of\s+\d{4})$"
+    ),
+    # Tribunal case number / neutral form: "2024 CESTAT 501", "CESTAT_2024_501"
+    re.compile(r"^(?:19|20)\d{2}\s+[A-Z]{2,12}\s+\d{1,7}$"),
+    re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+){1,4}$"),
+    # Internally composed ids: "hc:2023:7_26:abc123", "sc:2017:puttaswamy",
+    # "hc:2024:7~26:DLHC010555552024", "trib:/ddl:/cad:/reg:" equivalents.
+    re.compile(r"^(?:sc|hc|trib|ddl|cad|reg):[A-Za-z0-9_.:~/-]{1,90}$"),
+)
+_LOOKUP_MISS_CACHE_MAX = 1024
+
+
+def _looks_like_judgment_identifier(identifier: str) -> bool:
+    """Return True when ``identifier`` has a shape the cold tables can store."""
+    ident = (identifier or "").strip()
+    if not ident or len(ident) > MAX_IDENTIFIER_LENGTH:
+        return False
+    # Every stored case id, CNR or reporter citation contains a year/number.
+    # Requiring one digit rejects arbitrary word-like strings cheaply.
+    if not any(ch.isdigit() for ch in ident):
+        return False
+    if _CNR_16_RE.match(ident.upper()):
+        return True
+    return any(pattern.match(ident) for pattern in _JUDGMENT_ID_SHAPE_RES[1:])
 
 
 def _clamp_limit(value: int, maximum: int) -> int:
@@ -79,6 +139,9 @@ class LanceStore:
         self._tables: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
+        # Bounded negative-result cache so a repeated bogus identifier cannot
+        # re-scan the cold tables on every request.
+        self._lookup_misses: OrderedDict[tuple[str, bool], None] = OrderedDict()
 
     def _get_executor(self) -> ThreadPoolExecutor:
         with self._lock:
@@ -111,8 +174,14 @@ class LanceStore:
                     )
                     return self._db
                 except Exception as exc:
+                    log.error(
+                        "LanceDB bucket connection failed (%s): %s",
+                        self.bucket_uri,
+                        exc,
+                        exc_info=True,
+                    )
                     raise StorageUnavailable(
-                        f"Failed to connect to LanceDB bucket {self.bucket_uri}: {exc}",
+                        "LanceDB cold-tier storage is unavailable.",
                         degraded_capabilities=["lance_fts"],
                     ) from exc
             raise StorageUnavailable(
@@ -127,8 +196,9 @@ class LanceStore:
         try:
             db = lancedb.connect(uri, storage_options=self.storage_options)
         except Exception as exc:
+            log.error("LanceDB bucket connection failed (%s): %s", uri, exc, exc_info=True)
             raise StorageUnavailable(
-                f"Failed to connect to LanceDB bucket {uri}: {exc}",
+                "LanceDB cold-tier storage is unavailable.",
                 degraded_capabilities=["lance_fts"],
             ) from exc
         self._extra_dbs[uri] = db
@@ -160,8 +230,11 @@ class LanceStore:
             try:
                 tbl = db.open_table(name)
             except Exception as exc:
+                log.error(
+                    "LanceDB table %r could not be opened: %s", name, exc, exc_info=True
+                )
                 raise StorageUnavailable(
-                    f"LanceDB table {name!r} could not be opened: {exc}",
+                    f"LanceDB table {name!r} could not be opened.",
                     degraded_capabilities=["lance_fts"],
                 ) from exc
             self._tables[name] = tbl
@@ -227,8 +300,11 @@ class LanceStore:
         except StorageUnavailable:
             raise
         except Exception as exc:
+            log.error(
+                "LanceDB FTS query failed on %s: %s", table_name, exc, exc_info=True
+            )
             raise StorageUnavailable(
-                f"LanceDB FTS query failed on {table_name}: {exc}",
+                "LanceDB full-text search failed.",
                 degraded_capabilities=["lance_fts"],
             ) from exc
 
@@ -515,18 +591,28 @@ class LanceStore:
         ident = (identifier or "").strip()
         if not ident or len(ident) > MAX_IDENTIFIER_LENGTH:
             return None, []
+        if not _looks_like_judgment_identifier(ident):
+            # An arbitrary string cannot be a stored case_id/CNR/citation and
+            # would otherwise force an unindexed full-table Lance scan.
+            return None, []
         cnr_ident = ident.upper()
         if _CNR_16_RE.match(cnr_ident) and not _cnr_year_is_plausible(cnr_ident):
             # Synthetic CNR (e.g. trailing year 9999): fail fast instead of
             # scanning every HC / tribunal fragment for a value that cannot exist.
             return None, []
         cs = self._effective_cs(commercial_safe_only)
+        miss_key = (ident, cs)
+        with self._lock:
+            if miss_key in self._lookup_misses:
+                self._lookup_misses.move_to_end(miss_key)
+                return None, []
         lit = _sql_str(ident)
         if "~" in ident:
             norm_lit = _sql_str(ident.replace("~", "_"))
             case_match = f"(case_id = {lit} OR case_id = {norm_lit})"
         else:
             case_match = f"case_id = {lit}"
+        saw_failure = False
         for table_name in (HC_HOT_CHUNKS_TABLE, TRIBUNAL_CHUNKS_TABLE):
             try:
                 tbl = self._open_table(table_name)
@@ -549,9 +635,19 @@ class LanceStore:
                     rows.sort(key=lambda r: int(r.get("para_start") or 0))
                     return table_name, rows
             except StorageUnavailable:
+                saw_failure = True
                 continue
             except Exception:
+                saw_failure = True
                 continue
+        if not saw_failure:
+            # Cache only authoritative misses: a transient table/storage error
+            # must not turn into a persistent 404 until restart/eviction.
+            with self._lock:
+                self._lookup_misses[miss_key] = None
+                self._lookup_misses.move_to_end(miss_key)
+                while len(self._lookup_misses) > _LOOKUP_MISS_CACHE_MAX:
+                    self._lookup_misses.popitem(last=False)
         return None, []
 
     def close(self) -> None:

@@ -40,6 +40,10 @@ PREVIEW_QUEUE_MAXSIZE = 64
 PREVIEW_IP_CONCURRENCY = 1
 MAX_CONCURRENT_PREVIEW_TURNS = 16
 MAX_SSE_EVENT_CHARS = 65_536
+# Hard wall-clock ceiling for a single SSE response, on top of the turn budget.
+# A client that stops reading blocks the ASGI send on flow control; only a
+# timeout around the whole response dispatch can reclaim the slot.
+PREVIEW_STREAM_GRACE_S = 15.0
 
 
 def _sse(event: str, payload: Any) -> bytes:
@@ -62,6 +66,52 @@ def _sse(event: str, payload: Any) -> bytes:
 
 def _make_llm_client(settings: PreviewSettings) -> OpenAICompatClient:
     return OpenAICompatClient(settings)
+
+
+class _PreviewSlot:
+    """Idempotent holder for a per-IP/global preview admission slot.
+
+    Release must happen exactly once even though several exit paths (generator
+    finalizer, response finalizer, setup failure) may observe the end of a turn.
+    """
+
+    __slots__ = ("_request", "_released")
+
+    def __init__(self, request: Request) -> None:
+        self._request = request
+        self._released = False
+
+    def release(self) -> None:
+        if not self._released:
+            self._released = True
+            _release_preview_slot(self._request)
+
+
+class _GuardedStreamingResponse(StreamingResponse):
+    """StreamingResponse that enforces a wall-clock deadline and always releases.
+
+    The deadline wraps the entire dispatch, including a blocked ASGI ``send``
+    caused by a non-reading client, so backpressure cannot pin the turn past
+    ``turn_budget_s + grace``. ``on_close`` runs in ``finally`` even when the
+    body iterator is never advanced.
+    """
+
+    def __init__(self, content: AsyncIterator[bytes], *, on_close: Any, timeout_s: float, **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._on_close = on_close
+        self._timeout_s = max(0.001, float(timeout_s))
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                await super().__call__(scope, receive, send)
+        except TimeoutError:
+            log.warning(
+                "preview SSE response exceeded its %.1fs wall-clock deadline; closing.",
+                self._timeout_s,
+            )
+        finally:
+            self._on_close()
 
 
 def _error_json(code: str, detail: str, rid: str, *, status_code: int) -> JSONResponse:
@@ -121,6 +171,11 @@ async def _stream_with_keepalive(
 ) -> AsyncIterator[bytes]:
     keepalive = settings.sse_keepalive_s
     released = False
+    deadline = (
+        time.monotonic()
+        + max(0.0, float(settings.turn_budget_s))
+        + PREVIEW_STREAM_GRACE_S
+    )
 
     def _release() -> None:
         nonlocal released
@@ -143,7 +198,7 @@ async def _stream_with_keepalive(
                 run_preview_turn(req, settings, bridge, llm, rid=rid)
             ) as stream:
                 async for ev in stream:
-                    if await _disconnected():
+                    if await _disconnected() or time.monotonic() >= deadline:
                         break
                     ev_copy = dict(ev)
                     ev_type = str(ev_copy.pop("type", "message"))
@@ -175,6 +230,8 @@ async def _stream_with_keepalive(
     producer = asyncio.create_task(_produce())
     try:
         while True:
+            if time.monotonic() >= deadline:
+                break
             try:
                 async with asyncio.timeout(keepalive):
                     item = await queue.get()
@@ -318,12 +375,16 @@ async def _preview_turn(request: Request) -> Response:
             status_code=503,
         )
 
+    slot = _PreviewSlot(request)
     try:
         bridge = get_cached_bridge(
             request.app, mcp, max_tool_chars=settings.max_tool_chars
         )
         llm = _make_llm_client(settings)
-        return StreamingResponse(
+        stream_timeout_s = (
+            max(0.0, float(settings.turn_budget_s)) + PREVIEW_STREAM_GRACE_S
+        )
+        return _GuardedStreamingResponse(
             _stream_with_keepalive(
                 req,
                 settings,
@@ -331,15 +392,18 @@ async def _preview_turn(request: Request) -> Response:
                 llm,
                 rid=rid,
                 request=request,
-                on_release=lambda: _release_preview_slot(request),
+                on_release=slot.release,
             ),
+            on_close=slot.release,
+            timeout_s=stream_timeout_s,
             media_type="text/event-stream",
             headers={**_SSE_HEADERS, "X-Request-ID": rid},
         )
     except Exception:
-        # The stream generator owns the slot release once it starts; release it
-        # here if setup fails before the response is handed to Starlette.
-        _release_preview_slot(request)
+        # The response finalizer owns the slot release once it is handed to
+        # Starlette (even if the body is never iterated); release it here if
+        # setup fails before that.
+        slot.release()
         raise
 
 

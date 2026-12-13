@@ -28,6 +28,9 @@ from ..lockfile import (
     Lockfile,
     SourceEntry,
     load_and_validate_lockfile,
+    record_source_pin,
+    source_pins_required,
+    update_source_pins_requested,
 )
 from ..state import IngestState
 from .http import SafeHttpFetcher, SecurityError
@@ -224,6 +227,12 @@ class ResearchPacksFetcher:
         state: IngestState | None = None,
     ) -> None:
         self.lockfile = _resolve_lockfile(lockfile)
+        if isinstance(lockfile, Lockfile):
+            self._lockfile_path: Path | None = None
+        elif lockfile is None:
+            self._lockfile_path = DEFAULT_LOCKFILE_PATH
+        else:
+            self._lockfile_path = Path(lockfile)
         self.http_fetcher = http_fetcher or SafeHttpFetcher(
             allowed_domains=self.lockfile.allowed_domains
         )
@@ -515,18 +524,30 @@ class ResearchPacksFetcher:
         dry_run: bool = False,
         fixture: bool = False,
         extract_zip: bool = True,
+        update_pins: bool = False,
     ) -> ResearchFetchResult:
         """Sync DDL 81M District Courts archive from Dropbox share respecting allowlist/dry_run/fixture."""
         target_url = url or DDL_DROPBOX_SHARE_URL
         raw_dir = Path(work_dir) / "raw" / "ddl_81m"
         dest_path = raw_dir / ("ddl_81m_fixture.parquet" if fixture else "ddl_81m_bundle.zip")
 
+        entry = self.get_source_entry("ddl_81m")
+        pinned_sha = (expected_sha256 or entry.archive_sha256 or "").strip() or None
+        update_mode = update_source_pins_requested(update_pins)
+        if not pinned_sha and source_pins_required() and not update_mode:
+            raise SecurityError(
+                "Source 'ddl_81m' has no archive_sha256 pin in sources.lock.yaml; "
+                "refusing the mutable Dropbox bundle because "
+                "NYAYA_REQUIRE_SOURCE_PINS is set. Record a trusted digest with "
+                "--update-pins (or NYAYA_UPDATE_SOURCE_PINS=1)."
+            )
+
         if dry_run:
             return ResearchFetchResult(
                 source_id="ddl_81m",
                 uri=target_url,
                 dest_path=dest_path,
-                sha256=expected_sha256 or "",
+                sha256=pinned_sha or "",
                 dry_run=True,
             )
 
@@ -551,8 +572,18 @@ class ResearchPacksFetcher:
         digest = self.http_fetcher.download_to_file(
             target_url,
             dest_path,
-            expected_sha256=expected_sha256,
+            expected_sha256=pinned_sha,
         )
+        # A pin is only recorded from an explicit --update-pins run; otherwise a
+        # missing pin either fetched unpinned (compat) or failed closed above.
+        if not pinned_sha and update_mode:
+            if self._lockfile_path is not None:
+                record_source_pin(self._lockfile_path, "ddl_81m", archive_sha256=digest)
+            entry.archive_sha256 = digest
+        if self.state is not None:
+            self.state.record_artifact_watermark(
+                "ddl_81m", dest_path.name, sha256=digest
+            )
         if extract_zip and zipfile.is_zipfile(dest_path):
             extracted = self._safe_extract_zip(dest_path, raw_dir)
             byte_count = sum(p.stat().st_size for p in extracted if p.is_file())

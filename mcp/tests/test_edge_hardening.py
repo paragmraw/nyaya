@@ -249,3 +249,73 @@ async def test_concurrency_limit_rejects_instead_of_queueing() -> None:
         if message["type"] == "http.response.start"
     )
     assert statuses == [200, 429]
+
+
+def test_direct_bind_refused_without_explicit_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F4: binding 0.0.0.0 with no trusted proxy must be an explicit opt-in."""
+    from nyaya.cli import main
+    from nyaya.config import get_rate_limit_settings, get_settings
+
+    monkeypatch.delenv("NYAYA_ALLOW_DIRECT_EXPOSURE", raising=False)
+    monkeypatch.setenv("NYAYA_TRUSTED_PROXY_HOPS", "0")
+    get_settings.cache_clear()
+    get_rate_limit_settings.cache_clear()
+    try:
+        assert main(["--transport", "http", "--host", "0.0.0.0"]) == 2
+    finally:
+        get_settings.cache_clear()
+        get_rate_limit_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_loopback_exemption_is_health_only() -> None:
+    """F36: a loopback peer without XFF is still rate limited off /health."""
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    from nyaya.ratelimit import RateLimitMiddleware
+
+    async def ok(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    app = Starlette(routes=[Route("/api/acts", ok), Route("/health", ok)])
+    app.add_middleware(
+        RateLimitMiddleware,
+        read_per_min=1,
+        health_per_min=1,
+        mcp_per_min=1,
+        analytics_per_min=1,
+        chat_per_min=1,
+        heavy_per_min=1,
+        trusted_proxy_hops=0,
+    )
+
+    async def call(path: str) -> int:
+        sent: list[dict] = []
+
+        async def receive() -> dict:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": path,
+            "raw_path": path.encode(),
+            "headers": [(b"host", b"testserver")],
+            "query_string": b"",
+            "root_path": "",
+            "client": ("127.0.0.1", 5000),
+            "server": ("127.0.0.1", 8000),
+            "scheme": "http",
+        }
+        await app(scope, receive, send)
+        return next(m for m in sent if m["type"] == "http.response.start")["status"]
+
+    assert await call("/api/acts") == 200
+    assert await call("/api/acts") == 429  # not exempt even though peer is loopback
+    assert await call("/health") == 200
+    assert await call("/health") == 200  # health probes stay exempt
