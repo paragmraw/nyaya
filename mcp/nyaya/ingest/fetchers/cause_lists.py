@@ -201,18 +201,17 @@ def _bound_feed_payload(
             ]
         if isinstance(loaded, Mapping):
             out = dict(loaded)
+            found_list = False
             for key in _FEED_ITEM_KEYS:
                 value = out.get(key)
                 if isinstance(value, list):
+                    found_list = True
                     out[key] = [
                         _cap_feed_item(item)
                         for item in value[:max_entries]
                         if isinstance(item, Mapping)
                     ]
-                    break
-            else:
-                out = _cap_feed_item(out)
-            return out
+            return out if found_list else _cap_feed_item(out)
         return []
 
     return _truncate_html_rows(payload, max_entries)
@@ -1103,6 +1102,7 @@ class CauseListPortalFetcher:
             cause_list_date=self.target_date,
             bench=portal.default_bench,
             source_url=portal.url,
+            max_entries=self.max_feed_entries,
         )
         self._raise_if_budget_exceeded()
         entries = _bound_feed_entries(entries, max_entries=self.max_feed_entries)

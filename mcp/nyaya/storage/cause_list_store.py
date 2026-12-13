@@ -218,9 +218,11 @@ def parse_cause_list_feed(
     bench: str | None = None,
     judge: str | None = None,
     source_url: str = "",
+    max_entries: int = 5000,
 ) -> list[CauseListEntry]:
     """Parse an official JSON, JSONL, or HTML daily cause-list feed into CauseListEntry records."""
     _validate_feed_url(source_url)
+    entry_cap = max(1, int(max_entries))
     date_str = cause_list_date.isoformat() if isinstance(cause_list_date, Date) else str(cause_list_date or "")[:10]
 
     if isinstance(payload, bytes):
@@ -244,7 +246,7 @@ def parse_cause_list_feed(
                 default_judge=judge,
                 default_source_url=source_url,
             )
-            for it in items
+            for it in list(items)[:entry_cap]
             if isinstance(it, Mapping)
         ]
 
@@ -258,7 +260,7 @@ def parse_cause_list_feed(
                 default_judge=judge,
                 default_source_url=source_url,
             )
-            for it in payload
+            for it in list(payload)[:entry_cap]
             if isinstance(it, (CauseListEntry, Mapping))
         ]
 
@@ -276,11 +278,14 @@ def parse_cause_list_feed(
                 bench=bench,
                 judge=judge,
                 source_url=source_url,
+                max_entries=entry_cap,
             )
         except json.JSONDecodeError:
             # May be JSONL (multiple lines of JSON objects)
             entries: list[CauseListEntry] = []
             for line in raw_text.splitlines():
+                if len(entries) >= entry_cap:
+                    break
                 line = line.strip()
                 if not line:
                     continue
@@ -303,6 +308,8 @@ def parse_cause_list_feed(
     parser.feed(raw_text)
     entries = []
     for table in parser.tables:
+        if len(entries) >= entry_cap:
+            break
         if len(table) < 2:
             continue
         header_row = table[0]
@@ -314,6 +321,8 @@ def parse_cause_list_feed(
         if not col_map:
             continue
         for row in table[1:]:
+            if len(entries) >= entry_cap:
+                break
             if all(is_hdr for is_hdr, _ in row):
                 continue
             row_dict: dict[str, Any] = {}

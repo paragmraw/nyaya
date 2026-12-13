@@ -216,3 +216,29 @@ def test_jsonl_parse_emits_sanitized_date() -> None:
     assert len(entries) == 1
     assert entries[0].cause_list_date == "2026-11-28"
     assert _BIDI not in entries[0].case_number
+
+
+def test_empty_first_feed_key_does_not_bypass_bounding() -> None:
+    """Scan F1: a later huge list key must still be truncated."""
+    from nyaya.ingest.fetchers.cause_lists import _bound_feed_payload
+
+    payload = json.dumps(
+        {
+            "entries": [],
+            "results": [{"case_number": str(i)} for i in range(100)],
+        }
+    )
+    bounded = _bound_feed_payload(payload, max_entries=5, max_bytes=1_000_000)
+    assert isinstance(bounded, dict)
+    assert len(bounded["results"]) == 5
+
+
+def test_parser_caps_entries_from_mapping() -> None:
+    from nyaya.storage.cause_list_store import parse_cause_list_feed
+
+    entries = parse_cause_list_feed(
+        {"results": [{"case_number": str(i), "court": "SC"} for i in range(100)]},
+        court="SC",
+        max_entries=7,
+    )
+    assert len(entries) == 7
