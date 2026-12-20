@@ -127,11 +127,22 @@ export function resolveMcpEndpoint(
   isProd: boolean,
 ): { url: string; insecureError: boolean } {
   const effectiveOrigin = (origin ?? SITE).replace(/\/+$/, "");
-  const insecureError =
-    isProd &&
-    effectiveOrigin.startsWith("http:") &&
-    !effectiveOrigin.includes("localhost") &&
-    !effectiveOrigin.includes("127.0.0.1");
+  let isHttp = false;
+  let isLoopback = false;
+  try {
+    const parsed = new URL(effectiveOrigin);
+    isHttp = parsed.protocol === "http:";
+    const host = parsed.hostname.toLowerCase();
+    isLoopback =
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]";
+  } catch {
+    isHttp = effectiveOrigin.trim().toLowerCase().startsWith("http:");
+    isLoopback = false;
+  }
+  const insecureError = isProd && isHttp && !isLoopback;
   return {
     url: `${effectiveOrigin}/mcp`,
     insecureError,
@@ -162,12 +173,14 @@ export function buildLocalMcpJson(commercialSafeOnly: boolean): string {
 }
 
 export function buildRemoteMcpJson(endpointUrl: string): string {
+  // Omit non-standard `transport` keys; generic mcpServers clients expect `url`
+  // (Claude Code adds `type: "http"`, Gemini CLI uses `httpUrl`, and Antigravity
+  // uses `serverUrl`).
   return JSON.stringify(
     {
       mcpServers: {
         nyaya: {
           url: endpointUrl,
-          transport: "http",
         },
       },
     },
@@ -253,9 +266,19 @@ export function getMcpGuideView(
             c("mcpServers.nyaya"),
             t(" to your editor's MCP config (Cursor "),
             c("~/.cursor/mcp.json"),
-            t(", Windsurf, Antigravity "),
+            t(", Windsurf, or Antigravity "),
             c("mcp_config.json"),
-            t(", or OpenCode)."),
+            t("). For OpenCode ("),
+            c("opencode.json"),
+            t(" / "),
+            c("opencode.jsonc"),
+            t("), use "),
+            c("mcp.servers.nyaya"),
+            t(" with "),
+            c('type: "local"'),
+            t(" and "),
+            c('command: ["uv", "run", "--directory", "/path/to/nyaya/mcp", "nyaya-mcp"]'),
+            t("."),
           ],
         },
         {
@@ -266,7 +289,15 @@ export function getMcpGuideView(
             c("PATH"),
             t(" and a local clone of the repo (replace "),
             c("/path/to/nyaya/mcp"),
-            t(" with its path); Nyaya fetches the corpus automatically on first run."),
+            t(" with its path). Auto-download on first run only occurs when "),
+            c("NYAYA_MANIFEST_URL"),
+            t(" is configured (and not offline); otherwise run "),
+            c("nyaya-mcp sync"),
+            t(" with "),
+            c("NYAYA_MANIFEST_URL"),
+            t(" set, or point "),
+            c("--data-dir"),
+            t(" at a local pack."),
           ],
         },
       ],
@@ -309,7 +340,7 @@ export function getMcpGuideView(
           ],
         },
       ],
-      tip: "Streamable HTTP endpoint for hosted deployments. Pass commercial_safe_only: true per call when required.",
+      tip: 'Generic mcpServers format (no non-standard "transport" key). Use "type": "http" for Claude Code .mcp.json, "httpUrl" for Gemini CLI, or "serverUrl" for Antigravity. Pass commercial_safe_only: true per call when required.',
     };
   }
 
@@ -341,7 +372,11 @@ export function getMcpGuideView(
             parts: [
               t("Prefer local stdio instead of hosted HTTP? Run "),
               c("claude mcp add nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp"),
-              t("."),
+              t(" (add "),
+              c("-e NYAYA_COMMERCIAL_SAFE_ONLY=1"),
+              t(" before "),
+              c("--"),
+              t(" to exclude CC-BY-NC datasets)."),
             ],
           },
           {
@@ -533,7 +568,7 @@ export function getMcpGuideView(
             ],
           },
         ],
-        tip: "Custom MCP apps require Gemini Apps Activity enabled on a supported account. For Gemini CLI, Code Assist (VS Code / JetBrains), or local stdio, switch tabs above.",
+        tip: "Custom MCP apps require Gemini Apps Activity enabled on a supported personal or Google Workspace account (Workspace admins must allow custom apps; availability varies by plan and region). For Gemini CLI, Code Assist (VS Code / JetBrains), or local stdio, switch tabs above.",
       };
     }
 

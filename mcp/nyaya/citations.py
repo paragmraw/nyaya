@@ -1453,6 +1453,8 @@ def _index_provision_like(
     parsed = parse_single_citation(f"{canon_act} {ref_str}", alias_map=aliases)
     if parsed is not None:
         out.add(parsed.canonical_key)
+        if parsed.sub_ref:
+            out.add(_sub_scope_key(parsed.canonical_key, parsed.sub_ref))
         req_sub = obj.get("requested_sub_ref")
         sub_found = obj.get("sub_ref_found")
         if req_sub and sub_found:
@@ -1469,7 +1471,11 @@ def _index_provision_like(
     if m:
         base = m.group("base").upper()
         prefix = "regulation" if canon_act in _REGULATOR_ACTS else "statute"
-        out.add(f"{prefix}::{canon_act}::{base}")
+        base_key = f"{prefix}::{canon_act}::{base}"
+        out.add(base_key)
+        sub = m.group("sub")
+        if sub:
+            out.add(_sub_scope_key(base_key, sub))
     elif canon_act == "CPC":
         cpc_p = parse_single_citation(f"CPC {ref_str}", alias_map=aliases)
         if cpc_p:

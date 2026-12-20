@@ -14,13 +14,15 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 
+import httpx
 import zstandard as zstd
 
 from ..storage.manifest import CorpusManifest, PartitionEntry, load_manifest
@@ -41,6 +43,11 @@ _CANONICAL_LANCE_TABLES: tuple[str, ...] = (
 _GH_MAX_ASSET_BYTES = 2 * 1024 * 1024 * 1024
 _GH_MAX_ASSETS = 1000
 _RELEASE_PREFIX_RE = re.compile(r"^releases/([^/]+)/")
+_HF_HOSTS: frozenset[str] = frozenset({"huggingface.co", "hf.co"})
+_HF_REPO_BASE_RE = re.compile(
+    r"^(https?://[^/]+/datasets/[^/]+/[^/]+/resolve/[^/]+)/",
+    re.IGNORECASE,
+)
 
 
 class PublishGateError(RuntimeError):
@@ -573,6 +580,83 @@ def generate_release_manifest(
 # Shared `_partition_logical_key` imported from `.gate` so gate & publish match identically.
 
 
+def _is_hf_url(url: str | None) -> bool:
+    """Return True if ``url`` points to a Hugging Face host."""
+    if not url:
+        return False
+    try:
+        host = (urlsplit(url.strip()).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _HF_HOSTS or host.endswith(".huggingface.co") or host.endswith(".hf.co")
+
+
+def _hf_probe_cache_key(url: str) -> str:
+    """Collapse per-shard HF URLs to their dataset+ref prefix so we probe once per repo."""
+    cleaned = url.strip()
+    m = _HF_REPO_BASE_RE.match(cleaned)
+    return m.group(1).lower() if m else cleaned
+
+
+def _is_public_url_accessible(url: str, *, timeout_s: float = 5.0) -> bool:
+    """Anonymous HEAD probe (no Authorization / HF_TOKEN / netrc) for public mirror accessibility."""
+    try:
+        with httpx.Client(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=timeout_s,
+        ) as client:
+            resp = client.head(url, headers={})
+        if 200 <= resp.status_code < 400:
+            return True
+        log.warning(
+            "Anonymous HEAD probe rejected public URL %s (HTTP %d); treating as private/unavailable.",
+            url,
+            resp.status_code,
+        )
+        return False
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        log.warning(
+            "Anonymous HEAD probe failed for public URL %s (%s); treating as unverified.",
+            url,
+            exc,
+        )
+        return False
+
+
+def _normalize_lance_prefix(raw: str) -> str:
+    return raw.strip().strip("/")
+
+
+def _infer_baseline_release_tag(baseline: CorpusManifest) -> str | None:
+    """Infer the release tag for a baseline manifest (including legacy v2.0 manifests)."""
+    if baseline.release_tag and baseline.release_tag.strip():
+        return baseline.release_tag.strip()
+    if baseline.lancedb_prefix:
+        t = _extract_release_tag_from_key(baseline.lancedb_prefix)
+        if t:
+            return t
+    for tbl_prefix in baseline.lancedb_tables.values():
+        t = _extract_release_tag_from_key(tbl_prefix)
+        if t:
+            return t
+    if baseline.core_sqlite and isinstance(baseline.core_sqlite, dict):
+        sq_key = str(baseline.core_sqlite.get("s3_key") or "")
+        t = _extract_release_tag_from_key(sq_key)
+        if t:
+            return t
+    tag_counts: dict[str, int] = {}
+    for ds in baseline.datasets.values():
+        for part in ds.partitions:
+            t = _extract_release_tag_from_key(part.s3_key)
+            if t:
+                tag_counts[t] = tag_counts.get(t, 0) + 1
+    if tag_counts:
+        # Highest count wins; tie-break deterministically by tag descending.
+        return max(tag_counts.items(), key=lambda item: (item[1], item[0]))[0]
+    return None
+
+
 def merge_release_manifest(
     candidate: CorpusManifest,
     baseline: CorpusManifest | None,
@@ -580,8 +664,11 @@ def merge_release_manifest(
     tag: str,
     uploaded_lance_tables: Sequence[str] | set[str] | None = None,
     delta_mode: bool = False,
+    public_url_probe: Callable[[str], bool] | None = None,
+    strip_unverified_hf_urls: bool = True,
 ) -> CorpusManifest:
     """Merge a candidate (possibly delta) manifest onto a baseline manifest (Approach A)."""
+    _ = delta_mode
     merged_datasets = (
         {k: v.model_copy(deep=True) for k, v in baseline.datasets.items()}
         if baseline is not None
@@ -614,22 +701,92 @@ def merge_release_manifest(
         base_ds.commercial_safe = cand_ds.commercial_safe
         base_ds.terms_status = cand_ds.terms_status
 
+    hf_probe_cache: dict[str, bool] = {}
+
+    def _is_hf_url_allowed(url: str) -> bool:
+        if public_url_probe is not None:
+            ckey = _hf_probe_cache_key(url)
+            if ckey not in hf_probe_cache:
+                hf_probe_cache[ckey] = bool(public_url_probe(url))
+            return hf_probe_cache[ckey]
+        return not strip_unverified_hf_urls
+
+    stripped_hf_urls = 0
+    for ds in merged_datasets.values():
+        for part in ds.partitions:
+            if part.public_url and _is_hf_url(part.public_url) and not _is_hf_url_allowed(part.public_url):
+                part.public_url = None
+                stripped_hf_urls += 1
+    if stripped_hf_urls:
+        log.warning(
+            "Stripped %d private/unverified Hugging Face public_url(s) when building manifest for %s.",
+            stripped_hf_urls,
+            tag,
+        )
+
+    release_lance_prefix = f"releases/{tag}/lancedb"
+    versioned_baseline_prefix: str | None = None
+    if baseline is not None:
+        raw_bp = _normalize_lance_prefix(baseline.lancedb_prefix or "")
+        if raw_bp.startswith("releases/"):
+            versioned_baseline_prefix = raw_bp
+        else:
+            inferred_tag = _infer_baseline_release_tag(baseline)
+            if inferred_tag:
+                versioned_baseline_prefix = f"releases/{inferred_tag}/lancedb"
+
     if baseline is not None:
         if baseline.lancedb_tables:
-            merged_lance_tables = dict(baseline.lancedb_tables)
+            merged_lance_tables: dict[str, str] = {}
+            normalized_count = 0
+            for tbl, raw_pref in baseline.lancedb_tables.items():
+                cleaned = _normalize_lance_prefix(str(raw_pref))
+                if cleaned.startswith("releases/"):
+                    merged_lance_tables[str(tbl)] = cleaned
+                elif versioned_baseline_prefix is not None:
+                    merged_lance_tables[str(tbl)] = versioned_baseline_prefix
+                    normalized_count += 1
+                else:
+                    merged_lance_tables[str(tbl)] = cleaned or "lancedb"
+            if normalized_count:
+                log.warning(
+                    "Normalized %d legacy unversioned lancedb_tables entry/entries to %s.",
+                    normalized_count,
+                    versioned_baseline_prefix,
+                )
         else:
-            seed_prefix = (baseline.lancedb_prefix or "lancedb").strip().lstrip("/")
+            seed_prefix = versioned_baseline_prefix or "lancedb"
             merged_lance_tables = {t: seed_prefix for t in _CANONICAL_LANCE_TABLES}
     else:
         merged_lance_tables = {}
 
-    release_lance_prefix = f"releases/{tag}/lancedb"
     for tbl in uploaded_lance_tables or ():
         merged_lance_tables[str(tbl)] = release_lance_prefix
 
-    eff_core_sqlite = candidate.core_sqlite
-    if eff_core_sqlite is None and delta_mode and baseline is not None and baseline.core_sqlite is not None:
+    # Never emit mixed versioned ("releases/<tag>/lancedb") and bare ("lancedb") prefixes.
+    if merged_lance_tables:
+        has_versioned = any(p.startswith("releases/") for p in merged_lance_tables.values())
+        has_unversioned = any(not p.startswith("releases/") for p in merged_lance_tables.values())
+        if has_versioned and has_unversioned:
+            uniform_fallback = versioned_baseline_prefix or release_lance_prefix
+            for tbl, pref in list(merged_lance_tables.items()):
+                if not pref.startswith("releases/"):
+                    merged_lance_tables[tbl] = uniform_fallback
+            log.warning(
+                "Enforced uniform versioned lancedb_tables prefixes using %s (avoided mixing bare 'lancedb').",
+                uniform_fallback,
+            )
+
+    eff_core_sqlite = (
+        dict(candidate.core_sqlite) if candidate.core_sqlite is not None else None
+    )
+    if eff_core_sqlite is None and baseline is not None and baseline.core_sqlite is not None:
         eff_core_sqlite = dict(baseline.core_sqlite)
+    if eff_core_sqlite is not None:
+        for url_key in ("url", "public_url"):
+            val = eff_core_sqlite.get(url_key)
+            if isinstance(val, str) and _is_hf_url(val) and not _is_hf_url_allowed(val):
+                eff_core_sqlite[url_key] = None
 
     generated_at = candidate.generated_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -816,6 +973,7 @@ def publish_release(
     keep_releases: int = 3,
     public_base_url: str | None = None,
     require_strict_gate: bool = False,
+    public_url_probe: Callable[[str], bool] | None = None,
 ) -> PublishResult:
     """Upload immutable `releases/<tag>/...` artifacts (including versioned LanceDB)
     BEFORE atomically swapping `current/manifest.json`.
@@ -834,6 +992,13 @@ def publish_release(
         if public_base_url is not None
         else _default_public_base_url(tag, repo=repo)
     )
+    if not dry_run and _is_hf_url(eff_public_base):
+        base_probe = public_url_probe or _is_public_url_accessible
+        if not base_probe(eff_public_base):
+            raise PublishGateError(
+                f"Refusing to emit private/unaccessible Hugging Face public_base_url: {eff_public_base!r}. "
+                "Use GitHub Releases or a verified anonymously accessible public mirror URL."
+            )
 
     sqlite_path = bdir / "nyaya-core.sqlite"
     zst_path: Path | None = None
@@ -895,13 +1060,25 @@ def publish_release(
                 log.warning("Could not fetch baseline current/manifest.json from bucket", exc_info=True)
 
     if merge_baseline and eff_baseline is not None:
+        eff_probe = (
+            public_url_probe
+            if public_url_probe is not None
+            else (_is_public_url_accessible if not dry_run else None)
+        )
         final_manifest = merge_release_manifest(
             candidate_manifest,
             eff_baseline,
             tag=tag,
             uploaded_lance_tables=uploaded_lance_tables,
             delta_mode=delta_mode,
+            public_url_probe=eff_probe,
         )
+        if delta_mode and final_manifest.core_sqlite is None:
+            raise PublishGateError(
+                "Refusing to publish delta manifest with core_sqlite=null: neither candidate build "
+                "nor baseline manifest provides core_sqlite metadata. Run a full build including "
+                "nyaya-core.sqlite first."
+            )
     else:
         final_manifest = candidate_manifest
         if uploaded_lance_tables and not final_manifest.lancedb_tables:

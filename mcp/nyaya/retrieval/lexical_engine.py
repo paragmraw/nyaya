@@ -819,37 +819,41 @@ class LexicalRetrievalEngine:
         equiv_hits: list[StatuteHit] = []
         if not cad_only and (not q.category or q.category == "central_act"):
             canon_q_act = alias_map.get(q.act.strip().lower(), q.act.strip()) if q.act else None
-            for s_act, s_ref in analyzed.equivalent_statute_refs:
-                if canon_q_act and canon_q_act.lower() not in {
-                    s_act.lower(),
-                    alias_map.get(s_act.lower(), "").lower(),
-                }:
-                    continue
-                rec = self.backend.get_provision(
-                    s_act,
-                    s_ref,
-                    jurisdiction=q.jurisdiction,
-                    include_links=False,
-                    commercial_safe_only=cs_only,
-                )
-                if rec is not None and rec.doc_id not in exact_doc_ids:
-                    if q.status != "all" and rec.validity.status != q.status:
+            try:
+                for s_act, s_ref in analyzed.equivalent_statute_refs:
+                    if canon_q_act and canon_q_act.lower() not in {
+                        s_act.lower(),
+                        alias_map.get(s_act.lower(), "").lower(),
+                    }:
                         continue
-                    equiv_hits.append(
-                        StatuteHit(
-                            doc_id=rec.doc_id,
-                            act=rec.act,
-                            jurisdiction=rec.jurisdiction,
-                            kind=rec.kind,
-                            ref=rec.ref,
-                            title=rec.title,
-                            status=rec.validity.status,
-                            replaced_by=rec.validity.replaced_by,
-                            snippet=rec.text[:400],
-                            bm25_score=50.0,
-                            provenance=rec.provenance,
-                        )
+                    rec = self.backend.get_provision(
+                        s_act,
+                        s_ref,
+                        jurisdiction=q.jurisdiction,
+                        include_links=False,
+                        commercial_safe_only=cs_only,
                     )
+                    if rec is not None and rec.doc_id not in exact_doc_ids:
+                        if q.status != "all" and rec.validity.status != q.status:
+                            continue
+                        equiv_hits.append(
+                            StatuteHit(
+                                doc_id=rec.doc_id,
+                                act=rec.act,
+                                jurisdiction=rec.jurisdiction,
+                                kind=rec.kind,
+                                ref=rec.ref,
+                                title=rec.title,
+                                status=rec.validity.status,
+                                replaced_by=rec.validity.replaced_by,
+                                snippet=rec.text[:400],
+                                bm25_score=50.0,
+                                provenance=rec.provenance,
+                            )
+                        )
+            except StorageUnavailable:
+                if "sqlite_core" not in degraded:
+                    degraded.append("sqlite_core")
 
         # 4. Weighted RRF (k=60) + definition promotion + exact-citation top-3 floor
         sql_w = 1.2 if (q.category is None and q.jurisdiction is None) else 1.0
@@ -890,7 +894,7 @@ class LexicalRetrievalEngine:
             next_cursor=next_cursor,
             has_more=has_more,
             results=page,
-            degraded_sources=degraded,
+            degraded_sources=list(dict.fromkeys(degraded)),
         )
 
     def search_judgments(self, q: JudgmentSearchQuery) -> JudgmentSearchResponse:
@@ -905,7 +909,7 @@ class LexicalRetrievalEngine:
 
         if cs_only and tier == "district_court":
             raise CommercialLicenseBlocked(
-                "District Court dataset (DDL 81M, CC-BY-NC-SA-4.0) is blocked when commercial_safe_only=True.",
+                "District Court dataset (DDL ~80.9M, CC-BY-NC-SA-4.0) is blocked when commercial_safe_only=True.",
                 license_spdx="CC-BY-NC-SA-4.0",
             )
 
@@ -1177,7 +1181,7 @@ class LexicalRetrievalEngine:
             except StorageUnavailable:
                 return [], True
 
-        def _run_duckdb() -> tuple[list[dict[str, Any]], Exception | None]:
+        def _run_duckdb() -> tuple[list[dict[str, Any]], tuple[int, int, int] | None, Exception | None]:
             assert self.duckdb is not None
             try:
                 d_rows, _ = self.duckdb.search_judgments(
@@ -1196,9 +1200,11 @@ class LexicalRetrievalEngine:
                     limit=25,
                     commercial_safe_only=cs_only,
                 )
-                return d_rows, None
+                local_state = getattr(self.duckdb, "_local", None)
+                part_info = getattr(local_state, "last_search_partition_info", None) if local_state else None
+                return d_rows, part_info, None
             except (QueryTooBroad, StorageUnavailable) as exc:
-                return [], exc
+                return [], None, exc
 
         j_tasks: dict[str, Callable[[], Any]] = {}
         if isinstance(self.backend, SqliteStore) and tier in (
@@ -1340,8 +1346,9 @@ class LexicalRetrievalEngine:
 
         # 4. Collect DuckDB Parquet metadata search result (executed concurrently above)
         duck_cards: list[JudgmentCard] = []
+        duck_part_info: tuple[int, int, int] | None = None
         if "duckdb" in j_results:
-            d_rows, duck_exc = j_results["duckdb"]
+            d_rows, duck_part_info, duck_exc = j_results["duckdb"]
             if duck_exc is not None:
                 logger.warning("DuckDB search_judgments fallback triggered: %s", duck_exc)
                 if not (sqlite_cards or lance_direct or lance_equiv or exact_cards):
@@ -1471,6 +1478,25 @@ class LexicalRetrievalEngine:
         has_more = (offset + len(page)) < total
         next_cursor = encode_cursor(offset + len(page)) if has_more else None
 
+        coverage_note = (
+            "Indexed BM25 covers Supreme Court and hot/reportable High Court judgments; "
+            "broader High Court (~20.9M), Tribunal & Consumer Commission (24 forums), and DDL District (~80.9M, 2010-2018) "
+            "records are searched via compacted Parquet metadata."
+        )
+        if tier == "all":
+            coverage_note += (
+                " Note: court_tier='all' searches indexed hot tiers (SQLite/LanceDB) and skips "
+                "the DuckDB Parquet cold tier; specify court_tier='high_court', 'district_court', "
+                "or 'tribunal' to query Parquet metadata."
+            )
+        if duck_part_info is not None:
+            scanned_p, total_p, cap_p = duck_part_info
+            if total_p > scanned_p:
+                coverage_note += (
+                    f" Partition-sampled Parquet scan: searched {scanned_p} of {total_p} "
+                    f"matching partitions (cap {cap_p})."
+                )
+
         return JudgmentSearchResponse(
             query=q.query,
             total=total,
@@ -1480,12 +1506,8 @@ class LexicalRetrievalEngine:
             has_more=has_more,
             expanded_provisions=expanded_strs,
             results=page,
-            coverage_note=(
-                "Indexed BM25 covers Supreme Court and hot/reportable High Court judgments; "
-                "broader High Court (20.7M), Tribunal & Consumer Commission (24 forums), and DDL District (2010-2018) "
-                "records are searched via compacted Parquet metadata."
-            ),
-            degraded_sources=degraded,
+            coverage_note=coverage_note,
+            degraded_sources=list(dict.fromkeys(degraded)),
         )
 
     def health(self) -> dict[str, Any]:

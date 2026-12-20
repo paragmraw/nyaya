@@ -9,11 +9,11 @@ import { API_VERSION, pageOpenGraph } from "@/lib/site";
 export const metadata: Metadata = {
   title: "Corpus",
   description:
-    "Explore Nyaya's v2.2 Open-India-Law corpus: Constitution & Amendments 1–106, 12-vol CAD debates (45,022 chunks), 37 Central & State/UT legislatures, 58 CPC Orders, 12 regulators, 24 tribunals & Consumer Commissions, 48k+ SC judgments, 20.85M+ HC orders, and 80.9M+ DDL District records.",
+    "Explore Nyaya's v2.2 Open-India-Law corpus: Constitution & Amendments 1–106, 12-vol CAD debates (45,022 chunks), 37 Central & State/UT legislatures, 58 CPC Orders, 12 regulators, 24 tribunals & Consumer Commissions, 48k+ SC judgments, 20.91M+ HC orders, and 80.9M+ DDL District records.",
   openGraph: pageOpenGraph({
     title: "Nyaya Corpus - Open-India-Law Pack & Licensing",
     description:
-      "23 trusted sources across 37 legislatures, 12 regulators, 24 tribunals & Consumer Commissions, 48k+ SC, 20.85M+ HC, and 80.9M+ DDL District records with explicit SPDX provenance.",
+      "23 trusted sources across 37 legislatures, 12 regulators, 24 tribunals & Consumer Commissions, 48k+ SC, 20.91M+ HC, and 80.9M+ DDL District records with explicit SPDX provenance.",
   }),
 };
 
@@ -34,7 +34,7 @@ export default function CorpusPage() {
             <p className="eyebrow">Corpus · v{API_VERSION}</p>
             <h1>Open-India-Law Pack</h1>
             <p className="lead lead-wide">
-              Four judicial tiers (SC, 25 High Courts, 24 Tribunals, and 80.9M+ DDL District Courts), 37 legislative jurisdictions, 58 CPC Orders, and 12 financial/sectoral regulators across 23 sources in <code>sources.lock.yaml</code>; stored in baked SQLite FTS5, 6 LanceDB tables (2.27M+ chunks across <code>core_provisions</code>, <code>sc_chunks</code>, <code>hc_hot_chunks</code> [<code>hot_hc_limit=200,000</code>], <code>tribunal_chunks</code>, <code>cad_debates</code> with float16 ONNX + BM25, plus <code>state_acts_regulators</code> BM25 FTS), DuckDB ZSTD Parquet (102.66M+ rows), and on-demand AWS Open Data &amp; NCLAT PDFs.
+              Four judicial tiers (SC, 25 High Courts, 24 Tribunals, and 80.9M+ DDL District Courts), 37 legislative jurisdictions, 58 CPC Orders, and 12 financial/sectoral regulators across 23 sources in <code>sources.lock.yaml</code>; stored in baked SQLite FTS5, 6 LanceDB tables (2.27M+ chunks across <code>core_provisions</code>, <code>sc_chunks</code>, <code>hc_hot_chunks</code> [<code>hot_hc_limit=200,000</code>], <code>tribunal_chunks</code>, <code>cad_debates</code> with float16 ONNX + BM25, plus <code>state_acts_regulators</code> BM25 FTS), DuckDB ZSTD Parquet (102.7M+ rows), and on-demand AWS Open Data &amp; NCLAT PDFs.
             </p>
           </section>
 
@@ -96,7 +96,7 @@ export default function CorpusPage() {
               <div className="cadence-row">
                 <span className="cad-when">On-demand PDFs</span>
                 <span className="cad-what">
-                  Full judgment text for uncached SC/HC &amp; NCLAT decisions streams directly over anonymous HTTPS via <code>pypdfium2</code> with <code>%PDF-</code> validation, 50 MiB / 1,200-page caps, a slice/OCR-aware 256 MB disk zstd LRU cache, and 15-page bounded Apache-2.0 OCR enabled by default (<code>NYAYA_ENABLE_OCR=true</code>).
+                  Full judgment text for uncached SC/HC &amp; NCLAT decisions streams directly over anonymous HTTPS via <code>pypdfium2</code> with <code>%PDF-</code> validation, 200 MiB / 1,200-page caps, a slice/OCR-aware 256 MB disk zstd LRU cache, and 15-page bounded Apache-2.0 OCR enabled by default (<code>NYAYA_ENABLE_OCR=true</code>).
                 </span>
               </div>
             </div>

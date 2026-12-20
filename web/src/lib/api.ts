@@ -206,6 +206,7 @@ export type McpCallResponse = {
   duration_ms: number;
   summary: string;
   result: unknown;
+  truncated?: boolean;
   jsonrpc_request?: Record<string, unknown>;
   jsonrpc_response?: Record<string, unknown>;
 };
@@ -280,6 +281,7 @@ export type BriefAuditResponse = {
   summary: Record<string, number>;
   findings: BriefAuditFinding[];
   duration_ms?: number;
+  truncated?: boolean;
   jsonrpc_request?: Record<string, unknown>;
   jsonrpc_response?: Record<string, unknown>;
 };
@@ -329,16 +331,20 @@ export type ChatMessage = {
 // ─── Fetch helpers ────────────────────────────────────────────────
 const FETCH_TIMEOUT_MS = 10_000;
 const MCP_CALL_TIMEOUT_MS = 80_000;
-const AUDIT_BRIEF_TIMEOUT_MS = 75_000;
+const AUDIT_BRIEF_TIMEOUT_MS = 95_000;
 const API_MAX_RETRIES = 1;
 const API_RETRY_DELAY_MS = 400;
 const RETRYABLE_API_STATUSES = new Set([502, 503, 504]);
 
 class ApiHttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  detail?: string;
+  constructor(status: number, message: string, opts?: { code?: string; detail?: string }) {
     super(message);
     this.status = status;
+    this.code = opts?.code;
+    this.detail = opts?.detail;
   }
 }
 
@@ -385,19 +391,35 @@ export function buildQuery(params?: Record<string, string | number | boolean | u
   return qs ? `?${qs}` : "";
 }
 
-function extractApiErrorMessage(body: unknown, fallback: string): string {
-  if (!body || typeof body !== "object") return fallback;
-  const b = body as { detail?: unknown; message?: unknown; error?: unknown };
-  const rawErr =
-    typeof b.error === "string"
-      ? b.error
-      : b.error && typeof b.error === "object" && typeof (b.error as { message?: unknown }).message === "string"
-        ? (b.error as { message: string }).message
-        : "";
+function extractApiErrorFields(body: unknown): {
+  code?: string;
+  detail?: string;
+  message?: string;
+} {
+  if (!body || typeof body !== "object") return {};
+  const b = body as { code?: unknown; detail?: unknown; message?: unknown; error?: unknown };
+  const nestedErr =
+    b.error && typeof b.error === "object"
+      ? (b.error as { code?: unknown; message?: unknown })
+      : null;
+  const code =
+    typeof b.code === "string" && b.code
+      ? b.code
+      : typeof nestedErr?.code === "string" && nestedErr.code
+        ? nestedErr.code
+        : typeof b.error === "string" && b.error
+          ? b.error
+          : undefined;
+  const message =
+    typeof b.message === "string" && b.message
+      ? b.message
+      : typeof nestedErr?.message === "string" && nestedErr.message
+        ? nestedErr.message
+        : undefined;
+  let detail: string | undefined;
   if (typeof b.detail === "string" && b.detail) {
-    return rawErr ? `${rawErr}: ${b.detail}` : b.detail;
-  }
-  if (Array.isArray(b.detail) && b.detail.length > 0) {
+    detail = b.detail;
+  } else if (Array.isArray(b.detail) && b.detail.length > 0) {
     const joined = b.detail
       .map((item) => {
         if (typeof item === "string") return item;
@@ -411,10 +433,22 @@ function extractApiErrorMessage(body: unknown, fallback: string): string {
       })
       .filter(Boolean)
       .join("; ");
-    if (joined) return joined;
+    if (joined) detail = joined;
   }
-  if (typeof b.message === "string" && b.message) return b.message;
-  if (rawErr) return rawErr;
+  return { code, detail, message };
+}
+
+function extractApiErrorMessage(body: unknown, fallback: string): string {
+  const { code, detail, message } = extractApiErrorFields(body);
+  if (detail) {
+    if (code) return `${code}: ${detail}`;
+    if (message && message !== detail) return `${message}: ${detail}`;
+    return detail;
+  }
+  if (message) {
+    return code && code !== message ? `${code}: ${message}` : message;
+  }
+  if (code) return code;
   return fallback;
 }
 
@@ -454,15 +488,18 @@ async function requestJsonWithRetry<T>(
       const res = await fetch(url, { ...init, signal: controller.signal });
       if (!res.ok) {
         let msg = `${res.status} ${res.statusText} on ${url}`;
+        let errOpts: { code?: string; detail?: string } | undefined;
         if (options.parseErrorBody) {
           try {
             const errBody: unknown = await res.json();
             msg = extractApiErrorMessage(errBody, msg);
+            const { code, detail } = extractApiErrorFields(errBody);
+            if (code || detail) errOpts = { code, detail };
           } catch {
             /* keep status line */
           }
         }
-        throw new ApiHttpError(res.status, msg);
+        throw new ApiHttpError(res.status, msg, errOpts);
       }
       return (await res.json()) as T;
     } catch (err) {
@@ -494,7 +531,7 @@ export async function fetchJson<T>(url: string, options: JsonRequestOptions = {}
   return requestJsonWithRetry<T>(
     url,
     { headers: { Accept: "application/json" } },
-    { ...options, defaultTimeoutMs: FETCH_TIMEOUT_MS, parseErrorBody: false },
+    { ...options, defaultTimeoutMs: FETCH_TIMEOUT_MS, parseErrorBody: true },
   );
 }
 

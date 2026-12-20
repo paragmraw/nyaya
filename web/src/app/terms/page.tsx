@@ -129,11 +129,15 @@ export default function TermsPage() {
             <p>
               The service is rate-limited per client IP: {RATE_LIMITS.chat}{" "}
               chat turns, {RATE_LIMITS.rest} REST requests,{" "}
-              {RATE_LIMITS.mcp} MCP calls, and {RATE_LIMITS.analytics}{" "}
-              analytics requests per minute, with a{" "}
+              {RATE_LIMITS.mcp} MCP calls, {RATE_LIMITS.analytics} analytics
+              requests, 20 heavy cold-tier judgment requests, and 120 health
+              requests per minute, with a{" "}
               {Math.round(BODY_CAP_BYTES / 1024 / 1024)} MB streaming body
-              cap. Do not attempt to circumvent these limits, spoof
-              forwarding headers, or send oversized or malicious payloads.
+              cap. In-flight concurrency is capped at 64 global requests (8
+              general, 4 MCP, and 1 chat request per IP), with a 45-second
+              deadline on non-streaming HTTP requests. Do not attempt to
+              circumvent these limits, spoof forwarding headers, or send
+              oversized or malicious payloads.
             </p>
             <p>
               Use the service lawfully and for its intended purpose: legal

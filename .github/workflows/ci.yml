@@ -161,8 +161,15 @@ jobs:
           TMP_DATA_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DATA_DIR" /tmp/pkg-smoke' EXIT
           uv run --locked --extra ingest --no-dev python -m tests.fixtures.mini_corpus.builder "$TMP_DATA_DIR"
-          env -u NVIDIA_API_KEY -u OPENAI_API_KEY -u NYAYA_BUCKET_ENDPOINT /tmp/pkg-smoke/bin/python - <<PY
-          import json, subprocess
+          env -u NVIDIA_API_KEY -u OPENAI_API_KEY -u NYAYA_BUCKET_ENDPOINT -u NYAYA_MANIFEST_URL /tmp/pkg-smoke/bin/python - <<PY
+          import json, subprocess, tempfile
+          with tempfile.TemporaryDirectory() as empty_dir:
+              missing = subprocess.run(
+                  ['/tmp/pkg-smoke/bin/nyaya-mcp', 'sync', '--pack', 'core', '--data-dir', empty_dir],
+                  capture_output=True, text=True, timeout=30,
+              )
+              assert missing.returncode != 0, f'expected non-zero exit when NYAYA_MANIFEST_URL is unset, got 0: {missing.stdout}'
+              assert 'NYAYA_MANIFEST_URL' in (missing.stderr + missing.stdout), f'expected actionable NYAYA_MANIFEST_URL error, got: {missing.stderr!r}'
           p = subprocess.Popen(
               ['/tmp/pkg-smoke/bin/nyaya-mcp', '--transport', 'stdio', '--data-dir', '$TMP_DATA_DIR', '--no-download', '--offline-only'],
               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -200,10 +207,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Install dependencies
-        # Prefer reproducible `npm ci`; fall back to `npm install` when the
-        # strict lockfile install fails to resolve optional native bindings
-        # (e.g. @emnapi/*) on a given runner OS.
-        run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Lint
         # Next.js 16 removed `next lint`; use ESLint directly with the flat config.
@@ -213,7 +217,7 @@ jobs:
         run: npm run typecheck
 
       - name: Typecheck Railway IaC
-        run: cd ../.railway && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund) && npx --prefix ../web tsc -p tsconfig.json --noEmit
+        run: cd ../.railway && npm ci --no-audit --no-fund && npx --prefix ../web tsc -p tsconfig.json --noEmit
 
       - name: Test (node:test via tsx)
         run: npm test
@@ -283,7 +287,7 @@ jobs:
 
       - name: Install web dependencies for E2E
         working-directory: web
-        run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Install Playwright Chromium
         working-directory: web

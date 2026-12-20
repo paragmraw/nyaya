@@ -198,15 +198,18 @@ export const FALLBACK_TOOL_SCHEMAS: Record<string, Record<string, unknown>> = {
       query: { type: "string", description: "Keywords, concept, or statutory section to search." },
       act: { type: "string", description: "Optional act short_name filter (e.g. BNS, IPC, Constitution)." },
       jurisdiction: { type: "string", description: "Optional jurisdiction code (e.g. central, MH, DL)." },
-      limit: { type: "integer", description: "Max results (1-20).", default: 5 },
+      limit: { type: "integer", description: "Max results (1-25).", default: 10 },
       commercial_safe_only: { type: "boolean", default: false },
     },
   },
   get_provision: {
     type: "object",
-    required: ["citation"],
     properties: {
       citation: { type: "string", description: "Citation like 'BNSS s. 531', 'IPC s. 420', or 'Art. 21'." },
+      act: { type: "string", description: "Optional act short_name (e.g. IPC, BNS, Constitution)." },
+      ref: { type: "string", description: "Optional provision reference (e.g. 420, 21)." },
+      section: { type: "string", description: "Optional alias for ref." },
+      jurisdiction: { type: "string", description: "Optional jurisdiction code (e.g. central, MH, DL)." },
       as_of: { type: "string", description: "Optional historical date (YYYY-MM-DD)." },
       include_links: { type: "boolean", default: true },
       commercial_safe_only: { type: "boolean", default: false },
@@ -214,7 +217,6 @@ export const FALLBACK_TOOL_SCHEMAS: Record<string, Record<string, unknown>> = {
   },
   get_provisions_batch: {
     type: "object",
-    required: ["citations"],
     properties: {
       citations: {
         type: "array",
@@ -222,6 +224,7 @@ export const FALLBACK_TOOL_SCHEMAS: Record<string, Record<string, unknown>> = {
         description: "Comma-separated list of up to 50 citations.",
       },
       as_of: { type: "string", description: "Optional point-in-time date (YYYY-MM-DD)." },
+      include_links: { type: "boolean", default: true },
       commercial_safe_only: { type: "boolean", default: false },
     },
   },
@@ -230,14 +233,13 @@ export const FALLBACK_TOOL_SCHEMAS: Record<string, Record<string, unknown>> = {
     properties: {
       act: { type: "string", description: "Act short_name (e.g. CPC, BNS). Leave blank to list catalog." },
       part: { type: "string", description: "Optional Chapter, Part, or Order filter." },
-      limit: { type: "integer", default: 20 },
+      limit: { type: "integer", default: 50 },
       offset: { type: "integer", default: 0 },
       commercial_safe_only: { type: "boolean", default: false },
     },
   },
   compare_provisions: {
     type: "object",
-    required: ["source"],
     properties: {
       source: { type: "string", description: "Source provision (e.g. 'IPC s. 420' or 'ITAct1961 s. 80C')." },
       target: { type: "string", description: "Optional target provision (auto-mapped when omitted)." },
@@ -247,38 +249,39 @@ export const FALLBACK_TOOL_SCHEMAS: Record<string, Record<string, unknown>> = {
   },
   cross_reference: {
     type: "object",
-    required: ["act", "ref"],
+    required: ["act"],
     properties: {
       act: { type: "string", description: "Act short_name (e.g. EvidenceAct, IPC, BNS)." },
       ref: { type: "string", description: "Section or Article reference (e.g. 65B, 420, 21)." },
       direction: { type: "string", enum: ["both", "outgoing", "incoming"], default: "both" },
+      limit: { type: "integer", default: 25 },
+      offset: { type: "integer", default: 0 },
       commercial_safe_only: { type: "boolean", default: false },
     },
   },
   get_provision_history: {
     type: "object",
-    required: ["act", "ref"],
     properties: {
-      act: { type: "string", description: "Act short_name (e.g. ITAct, Constitution)." },
+      act: { type: "string", description: "Act short_name (e.g. ITAct, Constitution).", default: "Constitution" },
       ref: { type: "string", description: "Section or Article reference (e.g. 66A, 21)." },
+      limit: { type: "integer", default: 50 },
+      offset: { type: "integer", default: 0 },
       commercial_safe_only: { type: "boolean", default: false },
     },
   },
   search_judgments: {
     type: "object",
-    required: ["query"],
     properties: {
       query: { type: "string", description: "Case topic, legal issue, or party keywords." },
       court: { type: "string", description: "Optional court code (SC, DHC, BHC, NCLAT, etc.)." },
       year_from: { type: "integer", description: "Optional start year." },
       year_to: { type: "integer", description: "Optional end year." },
-      limit: { type: "integer", default: 5 },
+      limit: { type: "integer", default: 10 },
       commercial_safe_only: { type: "boolean", default: false },
     },
   },
   get_judgment: {
     type: "object",
-    required: ["identifier"],
     properties: {
       identifier: { type: "string", description: "Neutral citation, AIR/SCC, CNR, or case_id." },
       view: { type: "string", enum: ["overview", "paragraphs", "pages", "search_within", "docket"], default: "overview" },
@@ -296,7 +299,7 @@ export const FALLBACK_TOOL_SCHEMAS: Record<string, Record<string, unknown>> = {
         items: { type: "string" },
         description: "Comma-separated identifiers (up to 20).",
       },
-      view: { type: "string", enum: ["overview", "docket"], default: "overview" },
+      view: { type: "string", enum: ["overview", "paragraphs", "pages", "docket"], default: "overview" },
       commercial_safe_only: { type: "boolean", default: false },
     },
   },
@@ -306,7 +309,7 @@ export const FALLBACK_TOOL_SCHEMAS: Record<string, Record<string, unknown>> = {
     properties: {
       identifier: { type: "string", description: "Target judgment citation (e.g. 'AIR 1973 SC 1461')." },
       direction: { type: "string", enum: ["both", "cited_by", "cites"], default: "cited_by" },
-      limit: { type: "integer", default: 10 },
+      limit: { type: "integer", default: 15 },
       commercial_safe_only: { type: "boolean", default: false },
     },
   },
@@ -342,6 +345,7 @@ export const FALLBACK_TOOL_SCHEMAS: Record<string, Record<string, unknown>> = {
   },
   judgment_analytics: {
     type: "object",
+    required: ["group_by"],
     properties: {
       group_by: { type: "string", enum: ["court", "court_tier", "bench", "year", "disposal_nature", "act", "case_type", "judge", "state", "district", "regulator"], default: "year" },
       court_tier: { type: "string", enum: ["supreme_court", "high_court", "tribunal", "district_court", "regulator", "all"], default: "high_court" },

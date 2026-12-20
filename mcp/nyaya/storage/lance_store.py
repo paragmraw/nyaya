@@ -230,9 +230,16 @@ class LanceStore:
             try:
                 tbl = db.open_table(name)
             except Exception as exc:
-                log.error(
-                    "LanceDB table %r could not be opened: %s", name, exc, exc_info=True
-                )
+                msg_lower = str(exc).lower()
+                if "was not found" in msg_lower or "not found" in msg_lower:
+                    log.debug("LanceDB table %r not present: %s", name, exc)
+                else:
+                    log.error(
+                        "LanceDB table %r could not be opened: %s",
+                        name,
+                        exc,
+                        exc_info=True,
+                    )
                 raise StorageUnavailable(
                     f"LanceDB table {name!r} could not be opened.",
                     degraded_capabilities=["lance_fts"],
@@ -540,7 +547,13 @@ class LanceStore:
             raise
         try:
             vec_hits = vec_future.result()
-        except Exception:
+        except Exception as exc:
+            log.warning(
+                "LanceDB vector search failed for table %s; falling back to BM25 lexical hits: %s",
+                table_name,
+                exc,
+            )
+            log.debug("LanceDB vector search fallback traceback for %s", table_name, exc_info=True)
             return lex_hits[:eff_limit]
 
         from ..retrieval.hybrid import fuse_lexical_and_vector_rrf

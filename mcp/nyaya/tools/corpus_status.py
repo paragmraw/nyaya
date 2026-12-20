@@ -6,6 +6,7 @@ from typing import Any
 
 from ..models import CorpusStatusResponse
 from ..storage import enrich_corpus_status, get_backend
+from ..storage.sqlite_store import reconcile_corpus_sources
 from ._error import structured_errors
 from ._util import effective_commercial_safe, run_sync
 
@@ -23,14 +24,16 @@ def corpus_status(
         include_sources=bool(include_sources),
         commercial_safe_only=cs_only,
     )
-    return enrich_corpus_status(resp, commercial_safe_only=cs_only)
+    return reconcile_corpus_sources(
+        enrich_corpus_status(resp, commercial_safe_only=cs_only)
+    )
 
 
 def register(mcp: Any) -> None:
     @mcp.tool(
         name="corpus_status",
         description=(
-            "Return the Nyaya v2.1 corpus coverage matrix (37 Central+State/UT legislation packs, "
+            "Return the Nyaya v2.2 corpus coverage matrix (37 Central+State/UT legislation packs, "
             "12 regulators, 24 tribunals & Consumer Commissions, Supreme Court, High Courts, DDL District Courts, concordance "
             "mappings, judicial invalidations, and citation edges), per-source SPDX license and "
             "commercial_safe metadata, and active storage tier health."

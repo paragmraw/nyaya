@@ -26,7 +26,7 @@ export type UseChat = {
   messages: ChatMessage[];
   isStreaming: boolean;
   error: string | null;
-  send: (text: string) => Promise<void>;
+  send: (text: string, options?: { commercialSafeOnly?: boolean }) => Promise<void>;
   cancel: () => void;
   reset: () => void;
   retry: () => void;
@@ -95,7 +95,7 @@ export function useChat(): UseChat {
     setRetryTrigger((n) => n + 1);
   }, []);
 
-  const send = useCallback(async (text: string) => {
+  const send = useCallback(async (text: string, options?: { commercialSafeOnly?: boolean }) => {
     const trimmed = text.trim();
     if (!trimmed || isStreamingRef.current) return;
     const runId = ++runIdRef.current;
@@ -130,6 +130,9 @@ export function useChat(): UseChat {
       await session.run({
         message: trimmed,
         history,
+        ...(options?.commercialSafeOnly !== undefined
+          ? { commercialSafeOnly: options.commercialSafeOnly }
+          : {}),
         onPatch: updateAssistant,
         onError: (human) => {
           if (runId !== runIdRef.current) return;

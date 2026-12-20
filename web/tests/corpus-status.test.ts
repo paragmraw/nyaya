@@ -8,7 +8,20 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { api, formatCompactCount, type CorpusSourceStatus } from "../src/lib/api";
-import { indexSourcesByName, resolveSourceMetadata } from "../src/components/CorpusTable";
+import {
+  CURATED_TO_BACKEND_SOURCE_ID,
+  formatLiveCoverage,
+  indexSourcesByName,
+  resolveSourceMetadata,
+} from "../src/components/CorpusTable";
+import {
+  buildStatusPayload,
+  fetchLiveCorpusStatus,
+  getCorpusStatusUrl,
+  hasOfflineFlag,
+  isValidCorpusStatusPayload,
+  mergeCounts,
+} from "../scripts/generate-corpus-stats";
 import { BASELINE_COUNTS, CURATED, MCP_TOOLS_FALLBACK, MCP_RESOURCES, MCP_PROMPTS } from "../src/lib/data";
 import { API_VERSION } from "../src/lib/site";
 import { filterCorpusRows } from "../src/lib/url-query";
@@ -156,4 +169,96 @@ test("backend-shaped SourceStatus items without top-level name normalize safely"
   assert.equal(ddlMeta.date, "2019-01-01");
 
   assert.equal(indexSourcesByName(undefined).size, 0);
+});
+
+test("generate-corpus-stats supports env override, --offline, live as_of sync, and graceful fallback", async () => {
+  assert.equal(getCorpusStatusUrl({}), "https://nyaya.parag.tech/api/corpus-status");
+  assert.equal(
+    getCorpusStatusUrl({ NYAYA_CORPUS_STATUS_URL: "  https://example.test/status  " }),
+    "https://example.test/status",
+  );
+  assert.equal(hasOfflineFlag(["--offline"]), true);
+  assert.equal(hasOfflineFlag(["--from-manifest", "foo.json"]), false);
+
+  assert.equal(isValidCorpusStatusPayload({ counts: { sc_judgments: 48147 } }), true);
+  assert.equal(isValidCorpusStatusPayload({ counts: {} }), false);
+  assert.equal(isValidCorpusStatusPayload({ counts: { sc_judgments: "bad" } }), false);
+  assert.equal(isValidCorpusStatusPayload(null), false);
+
+  const merged = mergeCounts(BASELINE_COUNTS, {
+    sc_judgments: 48147,
+    provisions: 40582,
+    articles: 507,
+    hc_judgments: -1 as unknown as number,
+    tribunal_orders: "nope" as unknown as number,
+  });
+  assert.equal(merged.sc_judgments, 48147);
+  assert.equal(merged.provisions, 40582);
+  assert.equal(merged.articles, 507);
+  assert.equal(merged.hc_judgments, BASELINE_COUNTS.hc_judgments);
+  assert.equal(merged.tribunal_orders, BASELINE_COUNTS.tribunal_orders);
+
+  const built = buildStatusPayload(
+    {
+      as_of: "2026-12-01",
+      counts: { ...BASELINE_COUNTS, sc_judgments: 48147, provisions: 40582, articles: 507 },
+    },
+    "live",
+  );
+  assert.equal(built.payload.as_of, "2026-12-01");
+  assert.equal(built.payload.counts.sc_judgments, 48147);
+  assert.ok(Array.isArray(built.payload.acts) && built.payload.acts.length === CURATED.length);
+
+  // Mock fetchImpl: 200 valid, 500 error, invalid JSON, network rejection
+  const origWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const okPayload = await fetchLiveCorpusStatus("https://example.test/ok", async () =>
+      new Response(JSON.stringify({ as_of: "2026-12-19", counts: { sc_judgments: 48147 } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    assert.equal(okPayload?.as_of, "2026-12-19");
+    assert.equal(okPayload?.counts?.sc_judgments, 48147);
+
+    const errStatus = await fetchLiveCorpusStatus("https://example.test/500", async () =>
+      new Response("boom", { status: 500 }),
+    );
+    assert.equal(errStatus, null);
+
+    const badJson = await fetchLiveCorpusStatus("https://example.test/badjson", async () =>
+      new Response("{not-json", { status: 200 }),
+    );
+    assert.equal(badJson, null);
+
+    const netErr = await fetchLiveCorpusStatus("https://example.test/down", async () => {
+      throw new TypeError("fetch failed");
+    });
+    assert.equal(netErr, null);
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test("formatLiveCoverage substitutes live counts and maps backend source IDs", () => {
+  const scRow = CURATED.find((r) => r.short_name === "SC");
+  const hcRow = CURATED.find((r) => r.short_name === "HC");
+  const tribRow = CURATED.find((r) => r.short_name === "Tribunals");
+  assert.ok(scRow && hcRow && tribRow);
+  assert.equal(CURATED_TO_BACKEND_SOURCE_ID.SC, "dattam_sc_judgments");
+  assert.equal(CURATED_TO_BACKEND_SOURCE_ID.Tribunals, "vaquill_tribunals");
+
+  const liveCounts = {
+    ...BASELINE_COUNTS,
+    sc_judgments: 48_147,
+    hc_judgments: 20_910_204,
+    tribunal_orders: 813_215,
+    populated_tribunals: 15,
+    tribunals: 24,
+  };
+  assert.ok(formatLiveCoverage(scRow, liveCounts).includes("48,147"));
+  assert.ok(formatLiveCoverage(hcRow, liveCounts).includes("2,09,10,204"));
+  assert.ok(formatLiveCoverage(tribRow, liveCounts).includes("8,13,215"));
+  assert.ok(formatLiveCoverage(tribRow, liveCounts).includes("15 populated forums"));
 });

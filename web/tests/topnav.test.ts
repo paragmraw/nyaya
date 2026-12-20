@@ -121,6 +121,10 @@ test("Topnav.tsx preserves structural, accessibility, and Concept C invariants",
     topnav.includes("inert={!menuOpen || undefined}"),
     "mobile drawer must stay inert when closed",
   );
+  assert.ok(
+    topnav.includes("--offline-only") && topnav.includes("NYAYA_OFFLINE_ONLY=1"),
+    "Topnav legal popover must qualify offline stdio behavior with --offline-only / NYAYA_OFFLINE_ONLY=1",
+  );
 });
 
 test("globals.css fixes no-JS dark theme icon fallback and styles Topnav classes", () => {

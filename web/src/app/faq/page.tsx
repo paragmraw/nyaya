@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Breadcrumb from "@/components/Breadcrumb";
+import { LiveCorpusSummary } from "@/components/CorpusStatsGrid";
 import StructuredData from "@/components/StructuredData";
 // Import the schema from the pure-data module: a named export read off a
 // "use client" module is a client reference in a server component, so
@@ -53,6 +54,7 @@ export default function FaqPage() {
                   </h2>
                 </div>
                 <p>{qa.acceptedAnswer.text}</p>
+                {qa.name === "How often is the corpus updated?" && <LiveCorpusSummary variant="faq" />}
               </div>
             ))}
           </section>

@@ -79,8 +79,8 @@ def test_xff_from_trusted_peer_uses_right_most_hop(monkeypatch: pytest.MonkeyPat
             headers={"x-forwarded-for": "203.0.113.5, 198.51.100.1"},
         )
     )
-    assert _get_remote_address(request, trusted_proxy_hops=1) == "198.51.100.1"
-    assert _get_remote_address(request, trusted_proxy_hops=2) == "203.0.113.5"
+    assert _get_remote_address(request, trusted_proxy_hops=1, trust_proxy_headers=True) == "198.51.100.1"
+    assert _get_remote_address(request, trusted_proxy_hops=2, trust_proxy_headers=True) == "203.0.113.5"
     get_rate_limit_settings.cache_clear()
 
 

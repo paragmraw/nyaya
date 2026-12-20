@@ -1110,6 +1110,7 @@
                 "partially_struck_down",
                 "kept_in_abeyance",
                 "substituted",
+                "not_yet_in_force",
                 "unverified"
               ],
               "title": "Status",

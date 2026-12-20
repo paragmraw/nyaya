@@ -16,6 +16,7 @@ import re
 import socket
 import ssl
 import time
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date as Date
@@ -833,6 +834,135 @@ def _is_legacy_renegotiation_error(exc: BaseException) -> bool:
     return "renegotiation" in msg or "unsafe_legacy" in msg
 
 
+def _bounded_decompress(data: bytes, *, wbits: int, max_bytes: int) -> bytes:
+    """Decompress ``data`` using ``zlib`` while enforcing an upper bound on output size."""
+    decompressor = zlib.decompressobj(wbits)
+    chunks: list[bytes] = []
+    total = 0
+    out = decompressor.decompress(data, max_bytes + 1)
+    total += len(out)
+    if total > max_bytes:
+        raise ValueError(f"Decompressed response exceeded max_bytes ({max_bytes})")
+    chunks.append(out)
+    while decompressor.unconsumed_tail:
+        remaining = max_bytes + 1 - total
+        if remaining <= 0:
+            raise ValueError(f"Decompressed response exceeded max_bytes ({max_bytes})")
+        out = decompressor.decompress(decompressor.unconsumed_tail, remaining)
+        total += len(out)
+        if total > max_bytes:
+            raise ValueError(f"Decompressed response exceeded max_bytes ({max_bytes})")
+        chunks.append(out)
+    tail = decompressor.flush()
+    total += len(tail)
+    if total > max_bytes:
+        raise ValueError(f"Decompressed response exceeded max_bytes ({max_bytes})")
+    chunks.append(tail)
+    return b"".join(chunks)
+
+
+def _decode_response_bytes(
+    raw: bytes,
+    content_encoding: str | None,
+    *,
+    max_bytes: int,
+    url: str,
+) -> bytes:
+    """Decode wire bytes honoring ``Content-Encoding``, with fallback for lying headers.
+
+    Some Indian judicial portals (e.g. NCLAT/NGT) send uncompressed or raw-deflate
+    bodies alongside a ``Content-Encoding: gzip``/``deflate`` header, which causes
+    ``httpx``'s transparent decoder to abort with ``Error -3: incorrect header check``.
+    """
+    enc_header = (content_encoding or "").strip().lower()
+    if not enc_header or enc_header == "identity" or not raw:
+        return raw
+
+    encodings = [part.strip() for part in enc_header.split(",") if part.strip()]
+    decoded = raw
+    for enc in reversed(encodings):
+        if enc == "identity":
+            continue
+        if enc in ("gzip", "x-gzip"):
+            try:
+                decoded = _bounded_decompress(
+                    decoded,
+                    wbits=16 + zlib.MAX_WBITS,
+                    max_bytes=max_bytes,
+                )
+            except (zlib.error, EOFError, OSError) as exc:
+                log.warning(
+                    "Invalid gzip Content-Encoding from %s (%s); falling back to raw bytes.",
+                    url,
+                    exc,
+                )
+                return raw
+        elif enc == "deflate":
+            try:
+                decoded = _bounded_decompress(
+                    decoded,
+                    wbits=zlib.MAX_WBITS,
+                    max_bytes=max_bytes,
+                )
+            except (zlib.error, EOFError, OSError):
+                try:
+                    decoded = _bounded_decompress(
+                        decoded,
+                        wbits=-zlib.MAX_WBITS,
+                        max_bytes=max_bytes,
+                    )
+                except (zlib.error, EOFError, OSError) as exc:
+                    log.warning(
+                        "Invalid deflate Content-Encoding from %s (%s); falling back to raw bytes.",
+                        url,
+                        exc,
+                    )
+                    return raw
+        else:
+            log.warning(
+                "Unsupported Content-Encoding %r from %s; returning raw bytes.",
+                enc,
+                url,
+            )
+            return raw
+    return decoded
+
+
+def _strip_encoding_headers(headers: httpx.Headers, decoded_len: int) -> httpx.Headers:
+    """Drop ``Content-Encoding``/``Content-Length`` so ``httpx.Response`` won't re-decode."""
+    cleaned = headers.copy()
+    cleaned.pop("content-encoding", None)
+    cleaned.pop("content-length", None)
+    cleaned["content-length"] = str(decoded_len)
+    return cleaned
+
+
+def _read_stream_raw_bytes(
+    resp: httpx.Response,
+    *,
+    max_bytes: int,
+    url: str,
+    budget_check: Callable[[], None],
+) -> bytes:
+    """Read raw wire bytes from a streamed response while enforcing ``max_bytes``."""
+    if resp.is_stream_consumed:
+        buffered = getattr(resp, "_content", b"") or b""
+        if len(buffered) > max_bytes:
+            raise ValueError(f"Response from {url} exceeded max_bytes ({max_bytes})")
+        return bytes(buffered)
+    buf = bytearray()
+    # chunk_size=None yields each wire chunk as received instead of coalescing
+    # to 64 KiB, preserving per-chunk wall-clock budget checks (F11).
+    for chunk in resp.iter_raw():
+        budget_check()
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError(f"Response from {url} exceeded max_bytes ({max_bytes})")
+    return bytes(buf)
+
+
 class CauseListPortalFetcher:
     """Official CAPTCHA-free daily cause-list crawler with ``robots.txt`` audit and fault isolation."""
 
@@ -889,6 +1019,12 @@ class CauseListPortalFetcher:
         if remaining is not None and remaining <= 0:
             raise _PortalBudgetExceeded("portal wall-clock budget exceeded")
 
+    def _request_headers(self) -> dict[str, str]:
+        return {
+            "User-Agent": self.user_agent,
+            "Accept-Encoding": "identity",
+        }
+
     def _fetch_robots_body(
         self,
         client: httpx.Client,
@@ -896,22 +1032,26 @@ class CauseListPortalFetcher:
         *,
         max_bytes: int = MAX_ROBOTS_BYTES,
     ) -> tuple[int, bytes]:
-        """Stream ``robots.txt`` with a hard cap on decoded body bytes."""
-        with client.stream("GET", robots_url, headers={"User-Agent": self.user_agent}) as resp:
+        """Stream ``robots.txt`` with a hard cap on wire and decoded body bytes."""
+        with client.stream("GET", robots_url, headers=self._request_headers()) as resp:
             if resp.status_code != 200:
                 return resp.status_code, b""
             cl_raw = (resp.headers.get("Content-Length") or "").strip()
             if cl_raw.isdigit() and int(cl_raw) > max_bytes:
                 raise ValueError(f"robots.txt from {robots_url} exceeded {max_bytes} bytes")
-            buf = bytearray()
-            for chunk in resp.iter_bytes(chunk_size=65536):
-                self._raise_if_budget_exceeded()
-                if not chunk:
-                    continue
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    raise ValueError(f"robots.txt from {robots_url} exceeded {max_bytes} bytes")
-            return resp.status_code, bytes(buf)
+            raw = _read_stream_raw_bytes(
+                resp,
+                max_bytes=max_bytes,
+                url=robots_url,
+                budget_check=self._raise_if_budget_exceeded,
+            )
+            decoded = _decode_response_bytes(
+                raw,
+                resp.headers.get("Content-Encoding"),
+                max_bytes=max_bytes,
+                url=robots_url,
+            )
+            return resp.status_code, decoded
 
     def _audit_robots(self, client: httpx.Client, url: str) -> bool:
         parsed = urlsplit(url)
@@ -963,8 +1103,12 @@ class CauseListPortalFetcher:
         for _ in range(4):
             self._raise_if_budget_exceeded()
             if not self._audit_robots(client, current):
-                raise PermissionError(f"Disallowed by robots.txt: {current}")
-            with client.stream("GET", current, headers={"User-Agent": self.user_agent}) as resp:
+                cur_host = (urlsplit(current).hostname or "").lower()
+                policy_status = self.robots_audited.get(cur_host, "unknown")
+                raise PermissionError(
+                    f"Disallowed by robots.txt (policy={policy_status}): {current}"
+                )
+            with client.stream("GET", current, headers=self._request_headers()) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("Location")
                     if not loc:
@@ -975,20 +1119,22 @@ class CauseListPortalFetcher:
                 cl_raw = (resp.headers.get("Content-Length") or "").strip()
                 if cl_raw.isdigit() and int(cl_raw) > max_bytes:
                     raise ValueError(f"Response from {current} exceeded max_bytes ({max_bytes})")
-                buf = bytearray()
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    # Budget is checked per chunk so a portal that trickles bytes
-                    # below the per-read timeout cannot consume the whole run (F11).
-                    self._raise_if_budget_exceeded()
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        raise ValueError(f"Response from {current} exceeded max_bytes ({max_bytes})")
+                raw = _read_stream_raw_bytes(
+                    resp,
+                    max_bytes=max_bytes,
+                    url=current,
+                    budget_check=self._raise_if_budget_exceeded,
+                )
+                decoded = _decode_response_bytes(
+                    raw,
+                    resp.headers.get("Content-Encoding"),
+                    max_bytes=max_bytes,
+                    url=current,
+                )
                 return httpx.Response(
                     status_code=resp.status_code,
-                    headers=resp.headers,
-                    content=bytes(buf),
+                    headers=_strip_encoding_headers(resp.headers, len(decoded)),
+                    content=decoded,
                     request=resp.request,
                 )
         raise ValueError(f"Exceeded max redirects for {url}")
@@ -1226,6 +1372,28 @@ class CauseListPortalFetcher:
                                 exc,
                             )
                         errors[portal.court] = str(exc)
+                    except httpx.HTTPStatusError as exc:
+                        status = exc.response.status_code
+                        if status == 404:
+                            detail = (
+                                f"HTTP 404 Not Found for {portal.url} "
+                                "(portal path may have moved)"
+                            )
+                            log.warning(
+                                "Cause-list portal %s returned %s; continuing.",
+                                portal.court,
+                                detail,
+                            )
+                            errors[portal.court] = detail
+                        else:
+                            log.warning(
+                                "Cause-list portal %s (%s) failed with HTTP %d, continuing: %s",
+                                portal.court,
+                                portal.url,
+                                status,
+                                exc,
+                            )
+                            errors[portal.court] = str(exc)
                     except (
                         httpx.HTTPError,
                         httpx.InvalidURL,

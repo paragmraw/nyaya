@@ -36,6 +36,7 @@ export type ChatFetch = (input: string, init?: RequestInit) => Promise<ChatFetch
 export type RunParams = {
   message: string;
   history: ChatHistoryTurn[];
+  commercialSafeOnly?: boolean;
   onPatch: (patch: ChatSessionPatch) => void;
   onError: (human: string, rid: string) => void;
 };
@@ -89,7 +90,7 @@ function parseRetryAfter(raw: string | null | undefined): { label: string; ms: n
 function isTransientFailure(code: string, httpStatus?: number): boolean {
   const c = code.trim();
   if (/^(cancelled|aborted|aborterror)$/i.test(c)) return false;
-  if (/^(preview_ai_unconfigured|ai_disabled)$/i.test(c)) return false;
+  if (/^preview_ai_unconfigured$/i.test(c)) return false;
   if (/^validation_error$/i.test(c)) return false;
   if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500) return false;
   if (/^4\d\d\b/.test(c)) return false;
@@ -98,7 +99,7 @@ function isTransientFailure(code: string, httpStatus?: number): boolean {
   if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) return true;
   if (/^(502|503|504)\b/.test(c)) return true;
   if (
-    /^(empty_response|empty response|no response body|interrupted|stream_timeout|upstream_timeout|upstream_rate_limit|agent_error|agent_unavailable|internal_error|degraded|storage_unavailable|database_unavailable|bucket_unavailable)$/i.test(
+    /^(empty_response|empty response|no response body|interrupted|stream_timeout|upstream_timeout|upstream_rate_limit|agent_error|agent_unavailable|internal_error|degraded|storage_unavailable|database_unavailable)$/i.test(
       c,
     )
   ) {
@@ -266,7 +267,7 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
     canRetry: boolean,
     turnDeadlineMs: number,
   ): Promise<{ shouldRetry: boolean; retryAfterMs?: number }> {
-    const { message, history, onPatch, onError } = params;
+    const { message, history, commercialSafeOnly, onPatch, onError } = params;
     let attemptTimedOut = false;
     let hardDeadlineReached = false;
     onAttemptTimeoutFn = (hard: boolean) => {
@@ -338,11 +339,20 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
       connectAbortPromise.catch(() => {});
       connectTimeoutHandle = setT(() => fireTimeout(false), connectTimeoutMs);
 
+      const turnPayload: {
+        message: string;
+        history: ChatHistoryTurn[];
+        commercial_safe_only?: boolean;
+      } = { message, history };
+      if (commercialSafeOnly !== undefined) {
+        turnPayload.commercial_safe_only = commercialSafeOnly;
+      }
+
       const res = await Promise.race([
         fetchFn("/preview/turn", {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-          body: JSON.stringify({ message, history }),
+          body: JSON.stringify(turnPayload),
           signal: controller.signal,
         }),
         connectAbortPromise,
@@ -430,8 +440,7 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
             batcher.schedule();
             break;
           }
-          case "reasoning":
-          case "thinking": {
+          case "reasoning": {
             accReasoning += (payload.content as string) || "";
             reasoningDirty = true;
             batcher.schedule();
@@ -441,16 +450,6 @@ export function createChatSession(options: ChatSessionOptions = {}): ChatSession
             accPlan += (payload.content as string) || "";
             planDirty = true;
             batcher.schedule();
-            break;
-          }
-          case "trace": {
-            if (typeof payload.content === "string" && payload.content) {
-              accPlan += payload.content;
-              planDirty = true;
-              batcher.schedule();
-            } else if (typeof payload.msg === "string" && payload.msg) {
-              onPatch({ status: payload.msg });
-            }
             break;
           }
           case "tool_start": {

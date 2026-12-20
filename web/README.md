@@ -50,7 +50,7 @@ No `NEXT_PUBLIC_*` build flags are required. The 3-tab `McpPreviewPanel` (`Ask`,
 
 ## Build-Time Data & Asset Generators
 
-- `npm run generate:corpus-stats` runs `tsx scripts/generate-corpus-stats.ts`, reading `BASELINE_COUNTS` & `CURATED` (`src/lib/data.ts`) and `API_VERSION` (`src/lib/site.ts`) to emit synchronized snapshots at `src/data/corpus-stats.json` and `public/corpus-stats.json`. Pass `--from-manifest <path>` to override counts from a live corpus-status JSON file.
+- `npm run generate:corpus-stats` runs `tsx scripts/generate-corpus-stats.ts`, fetching live `/api/corpus-status` by default (override via `NYAYA_CORPUS_STATUS_URL`; pass `--offline` to skip network fetch or `--from-manifest <path>` to read a JSON file) and gracefully falling back to `BASELINE_COUNTS` & `CURATED` (`src/lib/data.ts`) and `API_VERSION` (`src/lib/site.ts`) to emit `src/data/corpus-stats.json` and `public/corpus-stats.json`.
 - `npx tsx scripts/generate-og.ts` deterministically regenerates `public/og-default.png` (`1200x630`).
 - `next-sitemap.config.cjs` emits `sitemap.xml` and `robots.txt` into `out/` during `npm run build`. Keep `siteUrl` in `next-sitemap.config.cjs` synchronized with `SITE` in `src/lib/site.ts`.
 
@@ -59,7 +59,9 @@ No `NEXT_PUBLIC_*` build flags are required. The 3-tab `McpPreviewPanel` (`Ask`,
 ```bash
 cd web
 npx eslint .      # ESLint 9 flat config (also `npm run lint`)
-npm test          # Runs generate:corpus-stats + 19 node:test suites via tsx
+npm run typecheck # tsc --noEmit + tsconfig.test.json
+npm test          # Runs generate:corpus-stats + 22 node:test suites via tsx
+npm run test:ui   # Runs 4 Vitest UI suites in tests/ui/
 npm run build     # Runs generate:corpus-stats + next build + next-sitemap -> out/
 ```
 
@@ -76,7 +78,7 @@ web/
 │   ├── components/             # UI, chat, MCP config/tools, corpus table, and JSON-LD components
 │   ├── data/corpus-stats.json  # Build-time CorpusStatusResponse snapshot
 │   └── lib/                    # API client, SWR hooks, curated metadata, schemas, preview session state
-├── tests/                      # 19 node:test unit & structural validation suites
+├── tests/                      # 22 node:test unit suites + 4 Vitest UI suites (`tests/ui/`)
 ├── eslint.config.mjs           # ESLint 9 flat configuration
 ├── next.config.mjs             # Static export + dev-only proxy rewrites
 └── next-sitemap.config.cjs     # Sitemap & robots.txt configuration

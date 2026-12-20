@@ -256,6 +256,44 @@ async def test_get_judgment_propagates_ocr_method_warning_and_updated_hint(
         assert resp.extraction_method == "metadata_only"
         assert resp.warning is not None
         assert "ban" in resp.warning.lower() or "full-document" in resp.warning.lower()
+        assert "Upstream S3 PDF unavailable" not in resp.warning
+        assert "15-page" in resp.warning
         assert resp.excerpts and resp.excerpts[0].text.startswith("<corpus_text ")
+
+        # Non-overview view fails closed with accurate ban_scan_unavailable messaging
+        from nyaya.exceptions import PdfFetchError
+
+        with pytest.raises(PdfFetchError) as exc_ban:
+            await get_judgment(
+                identifier=meta.case_id, view="pages", page_start=1, page_end=5
+            )
+        assert exc_ban.value.reason == "ban_scan_unavailable"
+        assert "15-page" in exc_ban.value.message
+        assert "publication-ban" in exc_ban.value.message
+        assert exc_ban.value.hint is not None and "15-page" in exc_ban.value.hint
+
+        # 3. Scanned PDF <= 15 pages covers every page for ban scan and returns OCR text
+        blank_5 = make_minimal_pdf([""] * 5)
+        client_small = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, content=blank_5)),
+            follow_redirects=False,
+        )
+        small_meta = _sc_meta(
+            case_id="sc:1995:scanned_small",
+            key="data/pdf/year=1995/english/scanned_small.pdf",
+        )
+        backend.judgments[small_meta.case_id] = small_meta
+        small_engine = _RecordingOcrEngine(name="rapidocr")
+        fetcher_small = DirectS3PdfFetcher(
+            cache_dir=tmp_path / "gj_small_ocr",
+            client=client_small,
+            enable_ocr=True,
+            ocr_engine=small_engine,
+        )
+        storage.set_pdf_fetcher(fetcher_small)
+        resp_small = await get_judgment(identifier=small_meta.case_id, view="overview")
+        assert resp_small.extraction_method == "rapidocr_ocr"
+        assert resp_small.excerpts and resp_small.excerpts[0].text.startswith("<corpus_text ")
+        assert small_engine.calls == 5
     finally:
         await storage.aclose_all()

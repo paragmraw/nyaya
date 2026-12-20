@@ -110,9 +110,7 @@ jobs:
           node-version: "26"
 
       - name: Install dependencies
-        # npm install (not ci) so optional native bindings like
-        # @emnapi/* resolve correctly across Linux/macOS/Windows runners.
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Audit
         run: npm audit --omit=dev --audit-level=high

@@ -16,6 +16,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ import duckdb
 import httpx
 import pyarrow as pa
 
+from .. import __version__
 from ..retrieval.hybrid import (
     DEFAULT_FASTEMBED_MODEL,
     EmbeddingProvider,
@@ -91,10 +93,17 @@ _SAMPLE_FIXTURE_S3_XML = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+def _default_release_tag() -> str:
+    return f"corpus-v{datetime.now(UTC).strftime('%Y.%m.%d')}"
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nyaya-ingest",
-        description="Nyaya v2.1 OpenJustice Ingestion Pipeline, Curated Legal Data & Quality Gate CLI.",
+        description=(
+            f"Nyaya v{__version__} OpenJustice Ingestion Pipeline, "
+            "Curated Legal Data & Quality Gate CLI."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -196,7 +205,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["railway-bucket", "gh-release", "all"],
         default="all",
     )
-    p_pub.add_argument("--tag", default="v2026.11.22")
+    p_pub.add_argument("--tag", default=_default_release_tag())
     p_pub.add_argument("--dry-run", action="store_true")
     p_pub.add_argument("--merge-baseline", action="store_true")
     p_pub.add_argument("--baseline-manifest", type=Path, default=None)
@@ -215,7 +224,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--lockfile", type=Path, default=DEFAULT_LOCKFILE_PATH)
     p_all.add_argument("--work-dir", type=Path, default=Path("build/work"))
     p_all.add_argument("--build-dir", type=Path, default=Path("build"))
-    p_all.add_argument("--tag", default="v2026.11.22")
+    p_all.add_argument("--tag", default=_default_release_tag())
     p_all.add_argument(
         "--target",
         choices=["railway-bucket", "gh-release", "all"],

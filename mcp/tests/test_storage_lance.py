@@ -220,3 +220,59 @@ def test_build_lance_resolves_manifest_prefix_and_table_uris(tmp_path: Path) -> 
         "cad_debates": "s3://nyaya-prod-bucket/releases/v2026.12.01/lancedb",
     }
 
+
+def test_hybrid_search_logs_warning_on_vector_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """M3: vector search failures must log a warning instead of silently degrading to BM25."""
+    import logging
+
+    import pyarrow as pa
+
+    from nyaya.retrieval.hybrid import HashedNgramEmbeddingProvider
+    from nyaya.storage.lance_store import CORE_PROVISIONS_TABLE
+
+    local_dir = tmp_path / "lancedb_warn"
+    db = lancedb.connect(str(local_dir))
+    schema = pa.schema(
+        [
+            pa.field("doc_id", pa.string()),
+            pa.field("text", pa.string()),
+            pa.field("commercial_safe", pa.bool_()),
+            pa.field("vector", pa.list_(pa.float32(), 384)),
+        ]
+    )
+    rows = [
+        {
+            "doc_id": "constitution:art:21",
+            "text": "Protection of life and personal liberty.",
+            "commercial_safe": True,
+            "vector": [0.0] * 384,
+        }
+    ]
+    tbl = db.create_table(CORE_PROVISIONS_TABLE, data=rows, schema=schema, mode="overwrite")
+    tbl.create_fts_index("text", replace=True)
+
+    store = LanceStore(
+        local_dir=local_dir,
+        offline_only=True,
+        embedding_provider=HashedNgramEmbeddingProvider(),
+    )
+
+    def _dim_mismatch(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        raise RuntimeError("dimension mismatch: expected 384, got 256")
+
+    monkeypatch.setattr(store, "_vector_query", _dim_mismatch)
+    try:
+        with caplog.at_level(logging.WARNING, logger="nyaya.storage.lance_store"):
+            hits = store.hybrid_search(CORE_PROVISIONS_TABLE, "personal liberty", limit=5)
+        assert any(r["doc_id"] == "constitution:art:21" for r in hits)
+        assert any(
+            "falling back to BM25" in rec.message and "dimension mismatch" in rec.message
+            for rec in caplog.records
+        )
+    finally:
+        store.close()
+

@@ -52,6 +52,20 @@ allowed_domains:
   - eparlib.nic.in
   - constitutionofindia.net
 
+# Source registry summary (23 total: 17 enabled, 6 enabled: false).
+# - Disabled sources (6): prs_2026_delta (HTTP 404), indiacode_central_acts
+#   (HTML landing page / CI timeouts), escr_judgments (NXDOMAIN),
+#   justicehub_khoj (CKAN HTML page), ncdrc_jagriti (unwired; CAPTCHA-gated),
+#   egazette_rules (unwired crawler; parser only for pre-staged records).
+# - Unpinned active static sources: ddl_81m (mutable Dropbox share, no
+#   archive_sha256), cad_debates (archive_item_ids only, no file_sha256), and
+#   lecnet_citations (Zenodo record URL, no archive_sha256/file_sha256).
+#   Under NYAYA_REQUIRE_SOURCE_PINS=1, unpinned pin-managed sources fail closed.
+# - Consolidated / reference URIs: vaquill_state_legislation,
+#   vaquill_regulators, and vaquill_tribunals use summary URIs while
+#   pin_source: vaquill_open_india_law pins the 64 individual parquet shards;
+#   cad_debates uri is an eParlib reference while fetches use archive_item_ids;
+#   ddl_81m uri is the landing page while the bundle is served from Dropbox.
 sources:
   - id: dattam_sc_judgments
     name: "Indian Supreme Court Judgments (Dattam Labs AWS Open Data)"
@@ -318,10 +332,10 @@ sources:
     target_store: "lance_fts"
     tier: "static"
     update_cadence: "static"
-    # Pin the known Archive.org items used by CadOfficialFetcher (F27). An item
-    # identifier alone does not authenticate file bytes: per-file digests are
-    # recorded under file_sha256 as "<item_id>/<filename>". Record them from a
-    # trusted fetch with:
+    # UNPINNED: No file_sha256 map is checked in yet. Pin the known Archive.org
+    # items used by CadOfficialFetcher (F27). An item identifier alone does not
+    # authenticate file bytes: per-file digests are recorded under file_sha256
+    # as "<item_id>/<filename>". Record them from a trusted fetch with:
     #   NYAYA_UPDATE_SOURCE_PINS=1 nyaya-ingest sync --sources cad_debates
     # Under NYAYA_REQUIRE_SOURCE_PINS=1 an unpinned transcript fails closed.
     archive_item_ids:
@@ -362,8 +376,9 @@ sources:
     target_store: "bucket_parquet"
     tier: "static"
     update_cadence: "static_2010_2018"
-    # The DDL district-court bundle (ddl_81m_bundle.zip) is served from a mutable
-    # Dropbox share. Pin its SHA-256 out of band before extraction (F26):
+    # UNPINNED: The DDL district-court bundle (ddl_81m_bundle.zip) is served
+    # from a mutable Dropbox share and archive_sha256 is not checked in yet.
+    # Pin its SHA-256 out of band before extraction (F26):
     #   1. Download the bundle once from a trusted network.
     #   2. sha256sum ddl_81m_bundle.zip
     #   3. Record the digest with an explicit pins update:
@@ -372,6 +387,7 @@ sources:
     #      verify_source_pins gate. With NYAYA_REQUIRE_SOURCE_PINS=1 a missing
     #      pin fails closed instead of downloading an unpinned archive.
     # archive_sha256: "<64-hex sha256 of ddl_81m_bundle.zip>"
+    # Mirrors DDL_BANNED_DEMOGRAPHIC_COLUMNS in fetchers/research_packs.py (8 columns).
     drop_columns:
       - "predicted_religion"
       - "predicted_caste"
@@ -379,6 +395,8 @@ sources:
       - "judge_predicted_caste"
       - "defendant_religion"
       - "petitioner_religion"
+      - "defendant_caste"
+      - "petitioner_caste"
 
   - id: ildc
     name: "Indian Legal Documents Corpus (ILDC / IL-TUR) Supreme Court Research Annotations"

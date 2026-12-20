@@ -14,6 +14,7 @@ from ..limits import (
     validate_text_length,
 )
 from ..models import (
+    JudgmentCard,
     PrecedentEdge,
     PrecedentTraceResponse,
     TraceDirection,
@@ -32,6 +33,25 @@ from ._util import (
 )
 
 
+def _card_is_banned(card: JudgmentCard, docket_extra: Any = None) -> bool:
+    return record_ban(
+        (
+            card.snippet,
+            card.title,
+            card.cnr,
+            card.case_id,
+            card.court,
+            card.court_code,
+            card.bench,
+            card.author_judge,
+            card.disposal_nature,
+            card.case_type,
+            *card.coram,
+        ),
+        docket_extra if isinstance(docket_extra, dict) else None,
+    ).blocked
+
+
 def trace_precedent(
     identifier: str,
     direction: TraceDirection = "cited_by",
@@ -44,7 +64,11 @@ def trace_precedent(
     offset: int = 0,
     cursor: str | None = None,
 ) -> PrecedentTraceResponse:
-    """Trace incoming ('cited_by'), outgoing ('cites'), or bidirectional citation edges for a judgment."""
+    """Trace raw citation-graph edges for a judgment without heuristic NLP treatment.
+
+    Always returns ``precedent_status='unverified_automated'`` and ``treatment=None``
+    on every edge.
+    """
     validate_citation_inputs(identifier=identifier)
     validate_text_length(court, MAX_FILTER_LENGTH, field="court")
     validate_cursor(cursor)
@@ -65,7 +89,7 @@ def trace_precedent(
         candidates: list[dict[str, Any]] = []
         for m in metas[:5]:
             c = SqliteStore._meta_to_card(m)
-            if record_ban((c.snippet, c.title, c.cnr, c.court, c.bench, c.author_judge)).blocked:
+            if _card_is_banned(c, m.docket_extra):
                 continue
             snip = (
                 ensure_framed(c.snippet[:400], doc_id=c.case_id, provenance=c.provenance)
@@ -105,7 +129,7 @@ def trace_precedent(
         edge_dir: Any = e.direction if e.direction in ("cited_by", "cites") else "cited_by"
         prov = e.provenance or e.related_case.provenance
         rc = e.related_case
-        if record_ban((rc.snippet, rc.title, rc.cnr, rc.court, rc.bench, rc.author_judge)).blocked:
+        if _card_is_banned(rc):
             continue
         excerpt = e.quoting_excerpt
         if excerpt:
@@ -124,6 +148,8 @@ def trace_precedent(
                 bench_comparison=e.bench_comparison,
                 citing_para_num=e.citing_para_num,
                 quoting_excerpt=excerpt,
+                # Explicit safety guarantee: never expose uncalibrated heuristic NLP treatment labels.
+                treatment=None,
                 provenance=prov,
             )
         )
@@ -153,8 +179,8 @@ def register(mcp: Any) -> None:
             "Query the baked citation graph for cases citing ('cited_by') or cited by ('cites') a "
             "target judgment, including bench-strength comparison (larger_bench, co_equal_bench, "
             "smaller_bench) and quoting paragraph excerpts (<corpus_text>). Always stamps "
-            "precedent_status='unverified_automated' with an explicit verification notice; it never "
-            "emits uncalibrated heuristic overruled/good-law NLP labels."
+            "precedent_status='unverified_automated' with treatment=None and an explicit "
+            "verification notice; it never emits uncalibrated heuristic overruled/good-law NLP labels."
         ),
         annotations={
             "readOnlyHint": True,

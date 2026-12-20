@@ -22,10 +22,22 @@ export function humanizeError(code: string, detail = ""): string {
   if (/^no response body$|^empty response$|^empty_response$/i.test(c)) {
     return withDetail("Nyaya returned an empty response.");
   }
-  if (/^(preview_ai_unconfigured|ai_disabled)$/i.test(c)) {
+  if (/^preview_ai_unconfigured$/i.test(c)) {
     return withDetail(
       "AI Preview is not configured on this server. Use Direct MCP Runner or Brief Citation Auditor tabs.",
     );
+  }
+  if (/^preview_concurrency_limit$/i.test(c)) {
+    return withDetail("A preview turn is already active for this client. Wait for it to finish and try again.");
+  }
+  if (/^preview_capacity$/i.test(c)) {
+    return withDetail("Nyaya's preview service is temporarily at capacity. Please retry shortly.");
+  }
+  if (/^request_too_large$/i.test(c)) {
+    return withDetail("This request exceeds the maximum allowed size. Shorten your input and try again.");
+  }
+  if (/^permission_denied$/i.test(c)) {
+    return withDetail("You do not have permission to perform this action.");
   }
   if (/^validation_error$/i.test(c)) {
     return withDetail("Nyaya couldn't process this request.");
@@ -62,7 +74,7 @@ export function humanizeError(code: string, detail = ""): string {
   if (/timed?\s?out|timeout/i.test(c)) {
     return withDetail("Nyaya took too long to respond. Try resending your question.");
   }
-  if (/^(storage_unavailable|database_unavailable|bucket_unavailable)$/i.test(c)) {
+  if (/^(storage_unavailable|database_unavailable)$/i.test(c)) {
     return withDetail("Nyaya's corpus storage is temporarily unavailable. Please retry in a moment.");
   }
   if (/^query_too_broad$/i.test(c)) {

@@ -10,19 +10,20 @@ from ..models import BatchJudgmentsResponse, JudgmentViewResponse
 from ._error import structured_errors
 from ._publication_guard import DocumentBanBudget, ban_scan_budget
 from ._util import effective_commercial_safe
-from .get_judgment import ViewMode, get_judgment
+from .get_judgment import get_judgment
 
 MAX_BATCH_JUDGMENTS = 20
 # A single batch must not fan out into unbounded full-document PDF downloads and
 # ban scans. Cache hits are free; only this many cold documents are scanned per
 # request, and the rest degrade to verified metadata with a clear warning.
 MAX_BATCH_PDF_SCANS = 3
-_ALLOWED_VIEWS = frozenset({"overview", "paragraphs", "pages", "search_within", "docket"})
+BatchViewMode = Literal["overview", "paragraphs", "pages", "docket"]
+_ALLOWED_VIEWS = frozenset({"overview", "paragraphs", "pages", "docket"})
 
 
 async def get_judgments_batch(
     identifiers: list[str],
-    view: ViewMode = "overview",
+    view: BatchViewMode = "overview",
     commercial_safe_only: bool = False,
 ) -> BatchJudgmentsResponse:
     """Fetch up to 20 judgments in one partial-success call, enforcing publication bans & framing."""
@@ -37,6 +38,13 @@ async def get_judgments_batch(
             f"Batch size {len(identifiers)} exceeds maximum of {MAX_BATCH_JUDGMENTS} judgments.",
             kind="batch",
             hint=f"Split the request into batches of at most {MAX_BATCH_JUDGMENTS} identifiers.",
+        )
+    if view == "search_within":
+        raise InvalidFilter(
+            "view='search_within' is not supported in batch mode because 'within_query' is not a batch parameter.",
+            kind="view",
+            allowed_values=sorted(_ALLOWED_VIEWS),
+            hint="Call get_judgment(identifier=..., view='search_within', within_query=...) for a single judgment instead.",
         )
     if view not in _ALLOWED_VIEWS:
         raise InvalidFilter(
@@ -135,9 +143,12 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="get_judgments_batch",
         description=(
-            "Fetch up to 20 judgments (overview or docket views) in a single partial-success call. "
-            "Enforces statutory/judicial publication bans (check_publication_ban) and OWASP "
-            "<corpus_text> framing on every excerpt and snippet."
+            "Fetch up to 20 judgments (overview, paragraphs, pages, or docket views) in a single "
+            "partial-success call; search_within is not supported in batch mode. At most 3 cold "
+            "PDF ban scans run per batch (MAX_BATCH_PDF_SCANS = 3); cache hits are free and "
+            "remaining uncached items degrade to verified metadata with a warning. Enforces "
+            "statutory/judicial publication bans (check_publication_ban) and OWASP <corpus_text> "
+            "framing on every excerpt and snippet."
         ),
         annotations={
             "readOnlyHint": True,
@@ -150,7 +161,7 @@ def register(mcp: Any) -> None:
     @structured_errors
     async def _tool(
         identifiers: list[str],
-        view: ViewMode = "overview",
+        view: BatchViewMode = "overview",
         commercial_safe_only: bool = False,
     ) -> BatchJudgmentsResponse:
         return await get_judgments_batch(

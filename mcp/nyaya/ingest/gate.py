@@ -40,6 +40,7 @@ from .fetchers.official_statutes import (
     load_concordance_yaml,
     load_invalidations_yaml,
 )
+from .fetchers.tribunals_regulators import load_tax_concordance_yaml
 from .lockfile import (
     DEFAULT_LOCKFILE_PATH,
     is_non_commercial_license,
@@ -161,6 +162,43 @@ _GOLDEN_CONCORDANCE_PAIRS: tuple[tuple[str, str, str, set[str]], ...] = (
     ("IEA", "114A", "BSA", {"120"}),
 )
 
+# 2b. Golden Tax Concordance Pairs (all 33 ITAct1961 <-> ITAct2025 mappings)
+_GOLDEN_TAX_CONCORDANCE_PAIRS: tuple[tuple[str, str, str, set[str]], ...] = (
+    ("ITAct1961", "4", "ITAct2025", {"4"}),
+    ("ITAct1961", "5", "ITAct2025", {"5"}),
+    ("ITAct1961", "6", "ITAct2025", {"6"}),
+    ("ITAct1961", "10", "ITAct2025", {"11"}),
+    ("ITAct1961", "14", "ITAct2025", {"13"}),
+    ("ITAct1961", "15", "ITAct2025", {"15"}),
+    ("ITAct1961", "16", "ITAct2025", {"19"}),
+    ("ITAct1961", "17", "ITAct2025", {"17"}),
+    ("ITAct1961", "22", "ITAct2025", {"20"}),
+    ("ITAct1961", "23", "ITAct2025", {"21"}),
+    ("ITAct1961", "24", "ITAct2025", {"22"}),
+    ("ITAct1961", "28", "ITAct2025", {"26"}),
+    ("ITAct1961", "32", "ITAct2025", {"33"}),
+    ("ITAct1961", "37", "ITAct2025", {"34"}),
+    ("ITAct1961", "43B", "ITAct2025", {"37"}),
+    ("ITAct1961", "45", "ITAct2025", {"67"}),
+    ("ITAct1961", "56", "ITAct2025", {"92"}),
+    ("ITAct1961", "80C", "ITAct2025", {"123"}),
+    ("ITAct1961", "80D", "ITAct2025", {"126"}),
+    ("ITAct1961", "80G", "ITAct2025", {"133"}),
+    ("ITAct1961", "139", "ITAct2025", {"263"}),
+    ("ITAct1961", "142", "ITAct2025", {"268"}),
+    ("ITAct1961", "143", "ITAct2025", {"270"}),
+    ("ITAct1961", "144", "ITAct2025", {"271"}),
+    ("ITAct1961", "147", "ITAct2025", {"279"}),
+    ("ITAct1961", "148", "ITAct2025", {"280"}),
+    ("ITAct1961", "192", "ITAct2025", {"392"}),
+    ("ITAct1961", "194C", "ITAct2025", {"393(1)"}),
+    ("ITAct1961", "194J", "ITAct2025", {"393(1)"}),
+    ("ITAct1961", "246A", "ITAct2025", {"357"}),
+    ("ITAct1961", "253", "ITAct2025", {"362"}),
+    ("ITAct1961", "270A", "ITAct2025", {"439"}),
+    ("ITAct1961", "271AAC", "ITAct2025", {"443"}),
+)
+
 # 3. Golden Judicial Invalidations
 _GOLDEN_INVALIDATIONS: tuple[tuple[str, str], ...] = (
     ("ipc-1860:303", "struck_down"),
@@ -274,13 +312,31 @@ def check_amendments(amendments: Sequence[Mapping[str, Any]] | None = None) -> G
     return GateSuiteResult(rule_id="GATE_AMENDMENTS", passed=not errors, errors=errors)
 
 
-def check_concordance(mappings: Sequence[Mapping[str, Any]] | None = None) -> GateSuiteResult:
-    """Suite 2: Verify IPC/CrPC/IEA <-> BNS/BNSS/BSA golden pairs and anti-collapse invariant."""
-    rows = list(mappings) if mappings is not None else load_concordance_yaml()
+def check_concordance(
+    mappings: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    require_tax: bool | None = None,
+) -> GateSuiteResult:
+    """Suite 2: Verify IPC/CrPC/IEA <-> BNS/BNSS/BSA (39 golden pairs) and
+    ITAct1961 <-> ITAct2025 (33 golden tax pairs) plus anti-collapse invariants.
+    """
+    if mappings is None:
+        rows = [*load_concordance_yaml(), *load_tax_concordance_yaml()]
+        check_tax = True if require_tax is None else require_tax
+    else:
+        rows = list(mappings)
+        has_tax_rows = any(
+            str(r.get("old_act") or "").strip().upper() == "ITACT1961"
+            or str(r.get("new_act") or "").strip().upper() == "ITACT2025"
+            for r in rows
+        )
+        check_tax = has_tax_rows if require_tax is None else require_tax
+
     errors: list[str] = []
 
     lookup: dict[tuple[str, str], Mapping[str, Any]] = {}
     bns_target_counts: Counter[str] = Counter()
+    it2025_target_counts: Counter[str] = Counter()
 
     for r in rows:
         old_act = str(r.get("old_act") or "").strip().upper()
@@ -293,6 +349,10 @@ def check_concordance(mappings: Sequence[Mapping[str, Any]] | None = None) -> Ga
             new_base = str(r.get("new_base_ref") or r.get("new_ref") or "").split("(", 1)[0].strip()
             if new_base and new_base != "NONE":
                 bns_target_counts[new_base] += 1
+        elif old_act == "ITACT1961":
+            new_base = str(r.get("new_base_ref") or r.get("new_ref") or "").split("(", 1)[0].strip()
+            if new_base and new_base != "NONE":
+                it2025_target_counts[new_base] += 1
 
     # Anti-collapse invariant: no single BNS section mapped from > 12 IPC sections
     for bns_sec, cnt in bns_target_counts.items():
@@ -301,7 +361,20 @@ def check_concordance(mappings: Sequence[Mapping[str, Any]] | None = None) -> Ga
                 f"Concordance collapse detected: BNS s.{bns_sec} mapped from {cnt} IPC sections (> 12 max)."
             )
 
-    for old_act, old_ref, expected_new_act, allowed_new_refs in _GOLDEN_CONCORDANCE_PAIRS:
+    # Anti-collapse invariant: no single ITAct2025 section mapped from > 12 ITAct1961 sections
+    for tax_sec, cnt in it2025_target_counts.items():
+        if cnt > 12:
+            errors.append(
+                f"Tax concordance collapse detected: ITAct2025 s.{tax_sec} mapped from {cnt} ITAct1961 sections (> 12 max)."
+            )
+
+    pairs_to_check = (
+        (*_GOLDEN_CONCORDANCE_PAIRS, *_GOLDEN_TAX_CONCORDANCE_PAIRS)
+        if check_tax
+        else _GOLDEN_CONCORDANCE_PAIRS
+    )
+
+    for old_act, old_ref, expected_new_act, allowed_new_refs in pairs_to_check:
         row = lookup.get((old_act.upper(), old_ref.upper()))
         if row is None:
             errors.append(f"Missing golden concordance pair {old_act} {old_ref} -> {expected_new_act}.")
@@ -311,6 +384,12 @@ def check_concordance(mappings: Sequence[Mapping[str, Any]] | None = None) -> Ga
             errors.append(
                 f"Corrupted concordance {old_act} {old_ref}: expected {expected_new_act} "
                 f"{sorted(allowed_new_refs)}, got {actual_new_ref!r}."
+            )
+        actual_new_act = str(row.get("new_act") or "").strip().upper()
+        if actual_new_act and actual_new_ref != "NONE" and actual_new_act != expected_new_act.upper():
+            errors.append(
+                f"Corrupted concordance {old_act} {old_ref}: expected new_act {expected_new_act!r}, "
+                f"got {row.get('new_act')!r}."
             )
         if old_act == "IPC" and old_ref == "377":
             if str(row.get("mapping_type") or "") != "omitted":
@@ -1274,7 +1353,10 @@ def run_quality_gate(
                     {
                         "old_act": "IEA" if str(cr["old_act"]) == "EvidenceAct" else str(cr["old_act"]),
                         "old_ref": str(cr["old_ref"]),
-                        "new_act": str(cr["new_act"] or "BNS"),
+                        "new_act": str(
+                            cr["new_act"]
+                            or ("ITAct2025" if str(cr["old_act"]).upper() == "ITACT1961" else "BNS")
+                        ),
                         "new_ref": str(cr["new_ref"] or "NONE"),
                         "new_base_ref": str(cr["new_ref"] or "NONE").split("(", 1)[0],
                         "mapping_type": str(cr["mapping_type"]),
@@ -1307,7 +1389,10 @@ def run_quality_gate(
 
     suites: list[GateSuiteResult] = [
         check_amendments(db_amendments),
-        check_concordance(db_concordance),
+        check_concordance(
+            db_concordance,
+            require_tax=(db_concordance is None or not delta_mode),
+        ),
         check_invalidations(db_invalidations),
         check_coverage_and_non_truncation(
             sqlite_path=sqlite_path,

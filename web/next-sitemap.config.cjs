@@ -4,12 +4,11 @@
 module.exports = {
   siteUrl: 'https://nyaya.parag.tech',
   generateRobotsTxt: true,
-  generateIndexSitemap: true,
+  generateIndexSitemap: false,
   outDir: 'out',
   exclude: ['/404', '/_not-found', '/_next/*', '/api/*', '/mcp', '/preview/*'],
   robotsTxtOptions: {
     policies: [{ userAgent: '*', allow: '/' }],
-    additionalSitemaps: ['https://nyaya.parag.tech/sitemap.xml'],
   },
   transform: async (config, path) => {
     const trailingPath = path.endsWith('/') ? path : `${path}/`;

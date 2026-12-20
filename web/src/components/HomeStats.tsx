@@ -7,6 +7,10 @@ export default function HomeStats() {
   const { data } = useCorpusStatus();
   const c = data?.counts;
   const districtCount = c?.district_court_records ?? BASELINE_COUNTS.district_court_records;
+  const legCount = c?.legislation_jurisdictions ?? BASELINE_COUNTS.legislation_jurisdictions;
+  const regCount = c?.regulators ?? BASELINE_COUNTS.regulators;
+  const tribCount = c?.tribunals ?? BASELINE_COUNTS.tribunals;
+  const regIsInstruments = regCount > 100;
 
   return (
     <div className="left-stats">
@@ -33,9 +37,9 @@ export default function HomeStats() {
       </div>
       <div className="ls">
         <div className="ls-num num">
-          {c?.legislation_jurisdictions ?? BASELINE_COUNTS.legislation_jurisdictions} · {c?.regulators ?? BASELINE_COUNTS.regulators} · {c?.tribunals ?? BASELINE_COUNTS.tribunals}
+          {legCount} · {formatCompactCount(regCount)} · {tribCount}
         </div>
-        <div className="ls-lbl">Leg · Reg · Trib</div>
+        <div className="ls-lbl">{regIsInstruments ? "Jur · Reg Inst · Trib" : "Leg · Reg · Trib"}</div>
       </div>
     </div>
   );

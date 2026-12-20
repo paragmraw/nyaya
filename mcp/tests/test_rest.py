@@ -315,3 +315,72 @@ def test_openapi_json_and_self_contained_docs():
         assert "/openapi.json" in html
         assert "2.2.0" in html
         assert "https://" not in html and "http://" not in html
+
+
+def test_analytics_rejects_dataset_all_and_openapi_limits_aligned():
+    """L10 & OpenAPI: dataset='all' returns 400 and /api/acts limit maximum matches MAX_LIMIT=100."""
+    app = _setup_test_app()
+    with TestClient(app) as client:
+        r_all = client.get("/api/analytics?dataset=all&group_by=year")
+        assert r_all.status_code == 400
+        body = r_all.json()
+        assert body["error"] == "query_too_broad"
+        assert "high_court" in body["detail"]
+
+        r_bad = client.get("/api/analytics?dataset=bogus")
+        assert r_bad.status_code == 400
+        assert r_bad.json()["error"] == "invalid_filter"
+        assert "high_court" in r_bad.json()["detail"]
+
+        spec = client.get("/openapi.json").json()
+        acts_params = {p["name"]: p for p in spec["paths"]["/api/acts"]["get"]["parameters"]}
+        assert acts_params["limit"]["schema"]["maximum"] == 100
+        analytics_params = {p["name"]: p for p in spec["paths"]["/api/analytics"]["get"]["parameters"]}
+        assert "all" not in analytics_params["dataset"]["description"].split(",")
+
+
+def test_mcp_preview_call_surfaces_validation_errors_cleanly():
+    """M14: invalid tool arguments return descriptive validation_error instead of generic internal error."""
+    app = _setup_test_app()
+    with TestClient(app) as client:
+        r_extra = client.post(
+            "/api/mcp-preview/call",
+            json={"tool": "get_provision", "arguments": {"act": "IPC", "ref": "302", "bogus": 1}},
+        )
+        assert r_extra.status_code == 200
+        b_extra = r_extra.json()
+        assert b_extra["is_error"] is True
+        assert b_extra["result"]["error"]["code"] == "validation_error"
+        assert "bogus" in b_extra["result"]["error"]["message"]
+        assert "internal error" not in b_extra["result"]["error"]["message"].lower()
+
+        r_type = client.post(
+            "/api/mcp-preview/call",
+            json={"tool": "search_statutes", "arguments": {"query": "murder", "limit": "abc"}},
+        )
+        assert r_type.status_code == 200
+        b_type = r_type.json()
+        assert b_type["is_error"] is True
+        assert b_type["result"]["error"]["code"] == "validation_error"
+        assert "limit" in b_type["result"]["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_batch_search_within_rejected_and_statutes_resource_discloses_cap():
+    """M8 & L8: search_within fails cleanly in batch mode; nyaya://statutes discloses limit=200."""
+    from nyaya.exceptions import InvalidFilter
+    from nyaya.tools.get_judgments_batch import get_judgments_batch
+
+    with pytest.raises(InvalidFilter, match="within_query"):
+        await get_judgments_batch(["2017 INSC 801"], view="search_within")  # type: ignore[arg-type]
+
+    app = _setup_test_app()
+    resources = await app.state.mcp.list_resources()
+    statutes_res = next(r for r in resources if str(r.uri) == "nyaya://statutes")
+    assert "limit=200" in (statutes_res.description or "")
+
+    # Verify StatuteStatus Literal accepts "not_yet_in_force" (#67)
+    from nyaya.models import StatutoryValidity
+
+    val = StatutoryValidity(status="not_yet_in_force")
+    assert val.status == "not_yet_in_force"

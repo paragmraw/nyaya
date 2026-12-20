@@ -416,3 +416,151 @@ def test_railway_tsconfig_exists_and_is_strict() -> None:
     assert co["skipLibCheck"] is True
     assert co["strict"] is True
     assert cfg["include"] == ["railway.ts"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Audit hardening invariants (H1, H2, H9, M15, L4)
+# ---------------------------------------------------------------------------
+
+
+def test_strict_npm_ci_in_workflows_and_dockerfile() -> None:
+    for wf_name in ("ci.yml", "security.yml"):
+        raw, _ = _load_workflow(wf_name)
+        assert "npm ci || npm install" not in raw, f"{wf_name} must use strict npm ci"
+        assert "npm install --no-audit" not in raw, f"{wf_name} must use strict npm ci"
+        assert "npm ci --no-audit --no-fund" in raw, f"{wf_name} missing npm ci"
+
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "npm ci --no-audit --no-fund --include=dev" in dockerfile
+    assert "npm install --no-audit" not in dockerfile
+
+
+def test_dockerfile_direct_exposure_and_nyaya_ingest_cleanup() -> None:
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "NYAYA_ALLOW_DIRECT_EXPOSURE=1" in dockerfile
+    assert "rm -f /usr/local/bin/uv /usr/local/bin/nyaya-ingest" in dockerfile
+    assert "synthetic mini_corpus" in dockerfile
+
+
+def test_cause_list_majority_failure_and_artifact_upload() -> None:
+    _, parsed = _load_workflow("cause-list-refresh.yml")
+    job = parsed["jobs"]["refresh-cause-lists"]
+    steps = job["steps"]
+    runs = "\n".join(str(s.get("run", "")) for s in steps)
+
+    assert "majority_failed" in runs
+    assert "failed_count * 2 > total_portals" in runs
+    assert "unset NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME" in runs
+    assert "::notice::Missing Railway Bucket secrets" not in runs
+
+    upload_steps = [
+        s for s in steps if str(s.get("uses", "")) == "actions/upload-artifact@v7"
+    ]
+    assert len(upload_steps) == 1
+    assert "always()" in str(upload_steps[0].get("if", ""))
+    assert "cause-list-summary.json" in str((upload_steps[0].get("with") or {}).get("path", ""))
+
+
+def test_ingest_refresh_delta_eval_and_bucket_secret_handling() -> None:
+    _, parsed = _load_workflow("ingest-refresh.yml")
+    steps = parsed["jobs"]["refresh"]["steps"]
+    by_id = {str(s["id"]): s for s in steps if isinstance(s, dict) and "id" in s}
+
+    fetch_run = str(by_id["fetch_baseline"]["run"])
+    assert "::warning::Bucket secrets not fully configured" in fetch_run
+    assert "unset NYAYA_BUCKET_ENDPOINT" in fetch_run
+
+    eval_run = str(by_id["retrieval_eval"]["run"])
+    assert "baseline-manifest.json" in eval_run
+    assert "core_sqlite" in eval_run
+    assert "sha256" in eval_run
+    assert "zstandard" in eval_run
+    assert "::notice::Delta build without nyaya-core.sqlite" not in eval_run
+
+    pub_run = str(by_id["publish"]["run"])
+    assert "unset NYAYA_BUCKET_ENDPOINT" in pub_run
+    assert "::error::Missing Railway Bucket secrets" in pub_run
+    assert "exit 1" in pub_run
+    assert "::warning::Missing Railway Bucket secrets" in pub_run
+    assert "::notice::Missing Railway Bucket secrets" not in pub_run
+
+
+def test_ci_wheel_smoke_tests_missing_manifest_failure() -> None:
+    _, ci_yml = _load_workflow("ci.yml")
+    pkg_runs = "\n".join(str(s.get("run", "")) for s in ci_yml["jobs"]["packaging-smoke"]["steps"])
+    assert "-u NYAYA_MANIFEST_URL" in pkg_runs
+    assert "missing.returncode != 0" in pkg_runs
+    assert "'sync', '--pack', 'core'" in pkg_runs
+    assert "--no-download" in pkg_runs
+    assert "--offline-only" in pkg_runs
+
+
+def test_compose_railway_and_env_example_runtime_vars_in_sync() -> None:
+    compose_raw = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = yaml.safe_load(compose_raw)
+    assert isinstance(compose, dict)
+    env_list = compose["services"]["nyaya"]["environment"]
+    env_keys = {str(entry).split("=", 1)[0] for entry in env_list}
+
+    required_shared = {
+        "NYAYA_MANIFEST_URL",
+        "NYAYA_MANIFEST_TTL_S",
+        "NYAYA_OFFLINE_ONLY",
+        "NYAYA_LOG_LEVEL",
+        "NYAYA_ENABLE_OCR",
+        "NYAYA_HYBRID_SEARCH",
+        "NYAYA_EMBEDDING_ENDPOINT",
+        "NYAYA_EMBEDDING_MODEL",
+        "NYAYA_LIVE_DOCKET_API_URL",
+        "NYAYA_LIVE_DOCKET_API_KEY",
+        "NYAYA_LIVE_DOCKET_PUBLIC",
+        "NYAYA_MAX_PDF_BYTES",
+        "REDIS_URL",
+        "NYAYA_TRUSTED_PROXY_CIDRS",
+        "NYAYA_ALLOWED_HOSTS",
+        "NYAYA_ALLOWED_ORIGINS",
+        "NYAYA_OPERATOR_API_KEY",
+        "NYAYA_REQUIRE_API_KEY",
+        "NYAYA_PREVIEW_PUBLIC",
+        "OPENAI_API_KEY",
+        "NVIDIA_API_KEY",
+    }
+    missing_compose = sorted(required_shared - env_keys)
+    assert not missing_compose, f"docker-compose.yml missing runtime env vars: {missing_compose}"
+
+    railway_ts = (REPO_ROOT / ".railway" / "railway.ts").read_text(encoding="utf-8")
+    for var in (
+        "NYAYA_OPERATOR_API_KEY",
+        "NYAYA_REQUIRE_API_KEY",
+        "NYAYA_PREVIEW_PUBLIC",
+        "NYAYA_LIVE_DOCKET_PUBLIC",
+        "NYAYA_ALLOWED_HOSTS",
+        "NYAYA_ALLOWED_ORIGINS",
+        "NYAYA_TRUSTED_PROXY_CIDRS",
+        "NYAYA_LOG_LEVEL",
+        "NYAYA_MANIFEST_URL",
+        "NYAYA_MANIFEST_TTL_S",
+        "NYAYA_MAX_PDF_BYTES",
+        "NYAYA_OFFLINE_ONLY",
+    ):
+        assert f"{var}: preserve()" in railway_ts, f".railway/railway.ts missing {var}: preserve()"
+
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    for var in (
+        "HF_TOKEN",
+        "NYAYA_DUCKDB_MEMORY_LIMIT",
+        "NYAYA_INGEST_WORKERS",
+        "NYAYA_MANIFEST_TTL_S",
+        "NYAYA_PUBLIC_BASE_URL",
+        "NYAYA_REQUIRE_SOURCE_PINS",
+        "NYAYA_UPDATE_SOURCE_PINS",
+        "RAILWAY_ENVIRONMENT",
+        "NYAYA_MAX_PDF_BYTES",
+        "testserver",
+        "healthcheck.railway.app",
+        "::1/128",
+        "169.254.0.0/16",
+        "fc00::/7",
+        "fd00::/8",
+    ):
+        assert var in env_example, f".env.example missing {var!r}"

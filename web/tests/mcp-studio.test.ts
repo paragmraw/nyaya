@@ -196,6 +196,22 @@ test("FALLBACK_TOOL_SCHEMAS align search_statutes, commercial_safe_only, and ver
 
   const verifyProps = FALLBACK_TOOL_SCHEMAS.verify_citations.properties as Record<string, unknown>;
   assert.ok("verify_quotes" in verifyProps);
+
+  assert.equal(FALLBACK_TOOL_SCHEMAS.get_provision.required, undefined);
+  const getProvProps = FALLBACK_TOOL_SCHEMAS.get_provision.properties as Record<string, unknown>;
+  for (const key of ["citation", "act", "ref", "section", "jurisdiction"]) {
+    assert.ok(key in getProvProps, `get_provision should declare ${key}`);
+  }
+
+  assert.equal((searchProps.limit as { default?: number }).default, 10);
+  const browseProps = FALLBACK_TOOL_SCHEMAS.browse_statute.properties as Record<string, { default?: number }>;
+  assert.equal(browseProps.limit.default, 50);
+  const searchJudgmentsProps = FALLBACK_TOOL_SCHEMAS.search_judgments.properties as Record<string, { default?: number }>;
+  assert.equal(searchJudgmentsProps.limit.default, 10);
+  assert.equal(FALLBACK_TOOL_SCHEMAS.search_judgments.required, undefined);
+  const traceProps = FALLBACK_TOOL_SCHEMAS.trace_precedent.properties as Record<string, { default?: number }>;
+  assert.equal(traceProps.limit.default, 15);
+  assert.deepEqual(FALLBACK_TOOL_SCHEMAS.judgment_analytics.required, ["group_by"]);
 });
 
 test("extractSchemaFields resolves $defs/$ref enums inside anyOf and formatSchemaDefaultValue stringifies objects", () => {
@@ -388,6 +404,40 @@ test("postJson and fetchJson abort retry backoff immediately when caller AbortSi
       (err: unknown) => err instanceof DOMException && err.name === "AbortError",
     );
     assert.equal(getCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fetchJson parses JSON error body preserving code, error, message, and detail", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ code: "invalid_filter", detail: "bad court code" }), {
+        status: 400,
+        statusText: "Bad Request",
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => fetchJson("/api/judgments?court=BAD", { retryDelayMs: 0 }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message === "invalid_filter: bad court code" &&
+        (err as { code?: string }).code === "invalid_filter",
+    );
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ message: "rate_limited", detail: "too many requests" }), {
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => fetchJson("/api/acts", { retryDelayMs: 0 }),
+      /rate_limited: too many requests/,
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

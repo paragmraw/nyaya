@@ -5,6 +5,7 @@
 // stays single-sourced. URL fragments are only used when a matching DOM id
 // exists on the target route: the test asserts this.
 
+import { CORPUS_BASELINE } from "./legal-facts";
 import { API_VERSION, OG_IMAGE, SITE } from "./site";
 
 const ORG_ID = `${SITE}/#organization`;
@@ -40,7 +41,7 @@ export const homeSchema = {
   "@type": ["SoftwareApplication", "WebApplication"],
   name: "Nyaya",
   description:
-    "Hybrid BM25 + ONNX RRF Indian legal MCP server and assistant covering 37 legislatures, 12 regulators, 24 tribunals and Consumer Commissions, 48k+ SC judgments, 20.85M+ High Court records, and 80.9M+ DDL District records.",
+    "Hybrid BM25 + ONNX RRF Indian legal MCP server and assistant covering 37 legislatures, 12 regulators, 24 tribunals and Consumer Commissions, 48k+ SC judgments, 20.91M+ High Court records, and 80.9M+ DDL District records.",
   url: `${SITE}/`,
   applicationCategory: "LegalApplication",
   operatingSystem: "Linux, macOS, Windows, Web",
@@ -59,7 +60,7 @@ export const homeSchema = {
     "Constitution of India (articles, 12 schedules, 45,022 CAD debate chunks, Amendments 1–106)",
     "148 criminal (IPC/CrPC/IEA ↔ BNS/BNSS/BSA) & 33 Income-tax 1961↔2025 concordances",
     "37 Central & State/UT Legislation jurisdictions (58 CPC Orders) + 12 Regulators",
-    "Judiciary & Tribunals (48k+ SC, 20.85M+ HC, 80.9M+ DDL District, 24 Tribunals & Consumer Commissions)",
+    "Judiciary & Tribunals (48k+ SC, 20.91M+ HC, 80.9M+ DDL District, 24 Tribunals & Consumer Commissions)",
     "Deterministic citation parsing & verification across 25 High Court neutral citations",
     "15 MCP tools, 9 nyaya:// resources (incl. fir-portals), and 4 practitioner prompts via local stdio or HTTP",
   ],
@@ -71,7 +72,7 @@ export const corpusSchema = {
   "@type": "DataCatalog",
   name: "Nyaya Legal Corpus",
   description:
-    "Open-India-Law Pack across 23 sources in sources.lock.yaml, indexed with SQLite FTS5, 6 LanceDB tables (2.27M+ chunks; 5 with float16 ONNX + BM25, state_acts_regulators BM25 FTS), DuckDB ZSTD Parquet (102.66M+ rows), and on-demand S3/NCLAT PDFs.",
+    "Open-India-Law Pack across 23 sources in sources.lock.yaml, indexed with SQLite FTS5, 6 LanceDB tables (2.27M+ chunks; 5 with float16 ONNX + BM25, state_acts_regulators BM25 FTS), DuckDB ZSTD Parquet (102.72M+ rows), and on-demand S3/NCLAT PDFs.",
   url: `${SITE}/corpus/`,
   publisher: { "@id": ORG_ID },
   dataset: [
@@ -87,7 +88,7 @@ export const corpusSchema = {
     {
       "@type": "Dataset",
       name: "Central & State/UT Legislation (37 Jurisdictions)",
-      description: "1,569 Central Acts, 58 CPC Orders, BNS/BNSS/BSA 2023, 148 criminal & 33 Income-tax 1961↔2025 concordances, and 8,544 State/UT Acts",
+      description: "1,571 Central Acts, 58 CPC Orders, BNS/BNSS/BSA 2023, 148 criminal & 33 Income-tax 1961↔2025 concordances, and 8,544 State/UT Acts",
       url: `${SITE}/corpus/`,
       keywords: ["BNS", "BNSS", "BSA", "IPC", "CrPC", "ITAct2025", "CPC", "Central Acts", "State Acts"],
       license: "CC-BY-4.0",
@@ -105,7 +106,7 @@ export const corpusSchema = {
     {
       "@type": "Dataset",
       name: "Supreme Court of India Judgments & Cause Lists",
-      description: "48,131 Supreme Court judgments, 363,448 citation graph edges, daily cause lists, and AWS Open Data PDFs",
+      description: "48,147 Supreme Court judgments, 363,448 citation graph edges, daily cause lists, and AWS Open Data PDFs",
       url: `${SITE}/corpus/`,
       keywords: ["Supreme Court", "INSC", "AIR", "SCC", "Cause Lists", "Case Law"],
       license: "CC-BY-4.0",
@@ -114,7 +115,7 @@ export const corpusSchema = {
     {
       "@type": "Dataset",
       name: "25 High Courts Judgments & Orders",
-      description: "20.85M+ High Court orders/metadata in DuckDB ZSTD Parquet plus hot_hc_limit=200,000 reportable full-text chunks, 25 HC neutral citations, and on-demand PDFs",
+      description: "20.91M+ High Court orders/metadata in DuckDB ZSTD Parquet plus hot_hc_limit=200,000 reportable full-text chunks, 25 HC neutral citations, and on-demand PDFs",
       url: `${SITE}/corpus/`,
       keywords: ["High Court", "Neutral Citation", "CNR", "eCourts"],
       license: "CC-BY-4.0",
@@ -220,7 +221,7 @@ export const architectureSchema = {
   featureList: [
     "QueryAnalyzer with Indian statute aliases, 148 criminal & 33 Income-tax 1961↔2025 concordances",
     "Baked read-only SQLite FTS5 + Citation Graph + 58 CPC Orders + point-in-time as_of + CauseListStore",
-    "6 LanceDB tables (2.27M+ chunks: core_provisions, sc_chunks, hc_hot_chunks [hot_hc_limit=200,000], tribunal_chunks, cad_debates with float16 ONNX + BM25; state_acts_regulators BM25 FTS) and DuckDB ZSTD Parquet (102.66M+ rows)",
+    "6 LanceDB tables (2.27M+ chunks: core_provisions, sc_chunks, hc_hot_chunks [hot_hc_limit=200,000], tribunal_chunks, cad_debates with float16 ONNX + BM25; state_acts_regulators BM25 FTS) and DuckDB ZSTD Parquet (102.72M+ rows)",
     "Direct AWS Open Data S3 & NCLAT PDF extraction via Apache-2.0 pypdfium2 + 256 MB disk zstd LRU cache + 15-page bounded OCR",
     "OWASP LLM01 <corpus_text> framing, s. 228A / BNS s. 72 exclusions, DPDP Act 2023 drops, and BYO live-docket adapter",
     "15 read-only MCP tools, 9 nyaya:// resources (incl. fir-portals), and 4 prompts over local stdio or HTTP /mcp",
@@ -247,7 +248,7 @@ export const faqSchema = {
       name: "How does Nyaya handle scanned or image-only court PDFs?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "Direct AWS Open Data and NCLAT PDFs are extracted on demand with Apache-2.0 pypdfium2. Documents yielding fewer than 50 characters per page (common in pre-2010 scanned High Court orders) are automatically transcribed via Apache-2.0 OCR (NYAYA_ENABLE_OCR=true default, bounded to 15 pages per request using the first 10 + last 5 pages; pass page_start/page_end for specific slices). Set NYAYA_ENABLE_OCR=false to return scanned_image_only without OCR.",
+        text: "Direct AWS Open Data and NCLAT PDFs are extracted on demand with Apache-2.0 pypdfium2. Documents yielding fewer than 50 characters per page (common in pre-2010 scanned High Court orders) are automatically transcribed via Apache-2.0 OCR (NYAYA_ENABLE_OCR=true default, bounded to 15 pages per request). Scanned PDFs exceeding the 15-page OCR bound fail closed to metadata-only because full-document publication-ban verification cannot complete beyond 15 pages. Set NYAYA_ENABLE_OCR=false to return scanned_image_only without OCR.",
       },
     },
     {
@@ -271,7 +272,7 @@ export const faqSchema = {
       name: "Is my conversation stored anywhere?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "Only in your browser tab. The Ask transcript lives in sessionStorage under nyaya.chat.v1 (and the composer draft under nyaya.chat.draft) and is cleared when the tab closes or via the New chat button. The server holds no conversation database; preview logs carry request ids and message lengths, not message text. When using the hosted AI Ask tab, your message is sent to the configured model provider (such as NVIDIA's hosted model API); retention there is governed by that provider's terms. Direct MCP Runner and Brief Citation Auditor never send your brief to any LLM. See the Privacy page for details.",
+        text: "Only in your browser tab. The Ask transcript lives in sessionStorage under nyaya.chat.v1 (and the composer draft under nyaya.chat.draft) and is cleared when the tab closes or via the New chat button. The server holds no conversation database; preview application logs emit warnings and errors only (such as request or call IDs on failures, tool names, and retry diagnostics) rather than routine message text. When using the hosted AI Ask tab, your message is sent to the configured model provider (such as NVIDIA's hosted model API); retention there is governed by that provider's terms. Direct MCP Runner and Brief Citation Auditor never send your brief to any LLM. See the Privacy page for details.",
       },
     },
     {
@@ -279,7 +280,7 @@ export const faqSchema = {
       name: "How often is the corpus updated?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "The Supreme Court, High Court, NCDRC/NCLAT tribunal, e-Gazette, daily cause-list (Mon–Sat 06:00 IST via cause-list-refresh.yml), and central legislation delta feeds among the 23 sources in sources.lock.yaml follow a daily scheduled ingest; other packs refresh with their upstream releases. Updates ship as versioned corpus releases after an 8-suite verification gate. The current published baseline is corpus-v2026.12.01-v22. Coverage is a release snapshot, not a real-time feed (unless a user configures a BYO live docket endpoint).",
+        text: `The Supreme Court, High Court, NCDRC/NCLAT tribunal, e-Gazette, daily cause-list (Mon–Sat 06:00 IST via cause-list-refresh.yml), and central legislation delta feeds among the 23 sources in sources.lock.yaml follow a daily scheduled ingest; other packs refresh with their upstream releases. Updates ship as versioned corpus releases after an 8-suite verification gate. The current published baseline is ${CORPUS_BASELINE}. Coverage is a release snapshot, not a real-time feed (unless a user configures a BYO live docket endpoint).`,
       },
     },
     {
@@ -295,7 +296,7 @@ export const faqSchema = {
       name: "What are the usage limits?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "Per client IP, per minute: 15 preview turns, 120 REST requests, 30 MCP calls (including Direct MCP Runner and Brief Citation Auditor), and 20 analytics requests, with a 1 MB request-body cap, a 16,000-character limit per Ask preview message, and a 50,000-character limit per Brief Citation Auditor submission. Exceeding a rate limit returns HTTP 429. Retry after waiting.",
+        text: "Per client IP, per minute: 15 preview turns, 120 REST requests, 30 MCP calls (including Direct MCP Runner and Brief Citation Auditor), 20 analytics requests, 20 heavy cold-tier judgment requests, and 120 health requests, with a 1 MB request-body cap, 64 global in-flight requests (8 general, 4 MCP, and 1 chat per IP), a 45-second deadline on non-streaming HTTP requests, a 16,000-character limit per Ask preview message, and a 50,000-character limit per Brief Citation Auditor submission. Exceeding a rate or concurrency limit returns HTTP 429. Retry after waiting.",
       },
     },
   ],

@@ -51,6 +51,45 @@ record in `provenance` (`license_spdx`, `commercial_safe`, `terms_status`).
    - Justice Hub / KHOJ High Court Judges Dataset (CC-BY-4.0 subset)
      License: CC-BY-4.0
      Source: https://justicehub.in
+     (Note: entry `justicehub_khoj` is currently `enabled: false` in
+     `sources.lock.yaml` — see Section 4 below.)
+   - OpenNyAI Legal NLP Datasets (`opennyai_legal_nlp`)
+     License: MIT (`opennyaiorg/InLegalNER`, `opennyaiorg/InRhetoricalRoles`,
+     `Legal-NLP-EkStep/legal_NER`,
+     `Legal-NLP-EkStep/judgment_extractive_summarizer`);
+     Apache-2.0 (`opennyaiorg/InJudgements_dataset`).
+     Sources:
+       https://huggingface.co/datasets/opennyaiorg/InLegalNER
+       https://huggingface.co/datasets/opennyaiorg/InJudgements_dataset
+       https://huggingface.co/datasets/opennyaiorg/InRhetoricalRoles
+       https://github.com/Legal-NLP-EkStep/legal_NER
+       https://github.com/Legal-NLP-EkStep/judgment_extractive_summarizer
+     Attribution: OpenNyAI / Legal-NLP-EkStep contributors.
+   - OverTheLex Indian Court Decisions (`overthelex_decisions`)
+     License: CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/)
+     Source: https://huggingface.co/datasets/overthelex/indian-court-decisions
+     Attribution: Volodymyr Ovcharov (`overthelex`), Indian Court Decisions
+     compilation; primary judicial text under Indian Copyright Act, 1957,
+     s. 52(1)(q)(iv).
+   - LeCNet Indian Supreme Court Citation Graph (`lecnet_citations`)
+     License: CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/)
+     Source: https://zenodo.org/records/16490538 (DOI: 10.5281/zenodo.16490538)
+     Attribution: Pooja Harde, Bhavya Jain, Sarika Jain — "LeCNet: A Legal
+     Citation Network Benchmark Dataset", ACL JUST-NLP Workshop.
+   - India Public Courts Directory (`india_public_courts`)
+     License: CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/)
+     Source: https://huggingface.co/datasets/therajasekhar/india-public-courts
+     Attribution: `therajasekhar/india-public-courts` (compiled from public
+     Indian court records).
+   - National Company Law Appellate Tribunal (NCLAT) Official Orders (`nclat_orders`)
+     Basis: IN-S52-1-q (Indian Copyright Act, 1957, s. 52(1)(q)(iv))
+     Source: https://nclat.nic.in
+     Attribution: National Company Law Appellate Tribunal (NCLAT), Government
+     of India.
+   - Supreme Court of India Official Cause Lists (`sci_cause_lists`)
+     License / Basis: CC0-1.0 (Indian Copyright Act, 1957, s. 52(1)(q)(iv))
+     Source: https://sci.gov.in
+     Attribution: Supreme Court of India Registry (`sci.gov.in`).
 
 3. Non-Commercial Research Datasets (Bundled with commercial_safe=false)
    The following datasets are included in the default academic/research-inclusive
@@ -63,17 +102,38 @@ record in `provenance` (`license_spdx`, `commercial_safe`, `terms_status`).
      Attribution: Elliott Ash, Sam Asher, Aditi Bhowmick, Sandeep Bhupatiraju,
      Daniel L. Chen, Tanaya Devi, Christoph Goessmann, Paul Novosad, Bilal
      Siddiqi (Development Data Lab): Non-Commercial, ShareAlike Use Only.
-     (Predicted religion/caste columns are stripped at ingest time.)
-   - Indian Legal Documents Corpus (ILDC) Research Annotations
-     License: CC-BY-NC-4.0 (https://creativecommons.org/licenses/by-nc/4.0/)
+     (All 8 sensitive demographic columns in `DDL_BANNED_DEMOGRAPHIC_COLUMNS`
+     are stripped at ingest time: `predicted_religion`, `predicted_caste`,
+     `judge_predicted_religion`, `judge_predicted_caste`, `defendant_religion`,
+     `petitioner_religion`, `defendant_caste`, `petitioner_caste`.)
+   - Indian Legal Documents Corpus (ILDC / IL-TUR) Research Annotations (`ildc`)
+     License: CC-BY-NC-SA-4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/)
+     for the `Exploration-Lab/IL-TUR` bundle (underlying `ILDC` annotations
+     carry CC-BY-NC-4.0).
+     Source: https://huggingface.co/datasets/Exploration-Lab/IL-TUR
      Attribution: Vijit Malik, Rishabh Sanjay, Shubham Kumar Nigam, Kripabandhu
-     Ghosh, Shouvik Kumar Guha, Arnab Bhattacharya, Ashutosh Modi:
-     Non-Commercial Research Use Only.
+     Ghosh, Shouvik Kumar Guha, Arnab Bhattacharya, Ashutosh Modi (IIT Kanpur
+     Exploration Lab, ACL 2021 / IL-TUR): Non-Commercial Research Use Only.
 
-4. Key Open-Source Runtime Components
+4. Disabled Sources in `sources.lock.yaml` (Not Currently Ingested)
+   The following 6 entries are retained in
+   `mcp/nyaya/ingest/data/sources.lock.yaml` with `enabled: false` and are NOT
+   currently fetched or bundled by the active ingestion pipeline:
+   - `prs_2026_delta` (CC-BY-4.0): upstream JSON endpoint returns HTTP 404.
+   - `indiacode_central_acts` (CC0-1.0): HTML landing page / CI timeouts.
+   - `escr_judgments` (CC-BY-4.0): `digiscr.sci.gov.in` API host NXDOMAIN.
+   - `justicehub_khoj` (CC-BY-4.0): CKAN HTML page, not a direct JSON API.
+   - `ncdrc_jagriti` (IN-S52-1-q): unwired; e-Jagriti search is CAPTCHA-gated.
+   - `egazette_rules` (IN-S52-1-q): unwired crawler (pre-staged parser only).
+
+5. Key Open-Source Runtime Components & Pre-Cached Models
    - pypdfium2 & PDFium: Apache-2.0 / BSD-3-Clause
      (Used for direct PDF text extraction; copyleft PDF/OCR libraries such as
      PyMuPDF/fitz, ecourts, and surya-ocr are intentionally excluded.)
    - DuckDB & httpfs extension: MIT License
    - LanceDB: Apache-2.0
    - FastMCP: Apache-2.0
+   - fastembed (v0.9.1): Apache-2.0 (https://github.com/qdrant/fastembed)
+   - onnxruntime (v1.32.0): MIT License (https://onnxruntime.ai)
+   - BAAI/bge-small-en-v1.5 embedding model: MIT License
+     (https://huggingface.co/BAAI/bge-small-en-v1.5)

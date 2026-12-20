@@ -7,7 +7,7 @@ Thank you for your interest in contributing to nyaya! This document covers local
 ### Prerequisites
 
 - Python 3.11.5+ (`mcp/pyproject.toml` floor; CI targets Python 3.12)
-- Node.js 26+
+- Node.js `>=22.0.0` (`web/package.json` floor; CI and `Dockerfile` target Node 26)
 - [`uv`](https://docs.astral.sh/uv/) (`0.11.x`; CI pins `0.11.25`)
 
 No external database service and no API keys are required for MCP development or offline tests.
@@ -57,7 +57,7 @@ npm run build      # static export to web/out/
 ### TypeScript / React
 
 - **Linter:** ESLint 9 flat config (`next`, `@typescript-eslint`, `react-hooks`, `jsx-a11y`)
-- **Type checking:** Strict TypeScript (`tsc --noEmit` via `npm run build`)
+- **Type checking:** Strict TypeScript (`npm run typecheck`, running `tsc --noEmit` on app and tests)
 - **Static export constraint:** `web/` builds with `output: "export"`. Do not introduce dynamic `[slug]` routes; use query/hash deep-linking (`src/lib/deep-link.ts`)
 
 ## Testing & Supply-Chain Guidelines
@@ -70,14 +70,14 @@ npm run build      # static export to web/out/
 
 1. Fork the repository and branch from `main` or `development`.
 2. Add or update unit/contract tests for every behavior change.
-3. Run all CI checks locally (`ruff`, `mypy`, `pytest` coverage gates, `uv lock --check`, `eslint`, `npm test`, `npm run build`).
+3. Run all CI checks locally (`ruff`, `mypy`, `pytest` coverage gates, `uv lock --check`, `eslint`, `npm run typecheck`, `npm test`, `npm run build`).
 4. Keep PRs focused with a clear explanation of the change and verification outputs.
 
 ## Project Structure
 
 ```text
 nyaya/
-├── .github/workflows/  # ci.yml, security.yml, ingest-refresh.yml, cause-list-refresh.yml
+├── .github/workflows/  # ci.yml, security.yml, ingest-refresh.yml, cause-list-refresh.yml, nightly-evals.yml
 ├── .railway/           # Railway IaC (railway.ts)
 ├── .env.example        # Environment variable reference (zero secrets required for MCP)
 ├── Dockerfile          # Multi-stage Debian-slim build (Node 26 + Python 3.12)

@@ -441,7 +441,7 @@ export default function Topnav() {
           aria-label="Legal and trust information"
         >
           <div className="topnav-popover-note">
-            Research tool, not legal advice. Ask preview uses NVIDIA NIM; local stdio runs offline.
+            Research tool, not legal advice. Ask preview uses NVIDIA NIM; local stdio may fetch remote PDFs unless --offline-only (NYAYA_OFFLINE_ONLY=1) is set.
           </div>
           <div className="topnav-legal-list">
             {LEGAL_LINKS.map((item) => (

@@ -1042,3 +1042,33 @@ test("progressive tool_result resets idle timer across fast-tool + slow-sibling 
   assert.equal(finalTools.length, 2);
   assert.ok(finalTools.every((t) => t.state === "result"));
 });
+
+test("session forwards commercial_safe_only when provided and omits it when undefined", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const session = createChatSession({
+    fetchFn: async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return sseResponse([["token", { content: "ok" }], ["done", {}]]);
+    },
+  });
+
+  await session.run({ message: "q1", history: [], onPatch: () => {}, onError: () => {} });
+  await session.run({
+    message: "q2",
+    history: [],
+    commercialSafeOnly: true,
+    onPatch: () => {},
+    onError: () => {},
+  });
+  await session.run({
+    message: "q3",
+    history: [],
+    commercialSafeOnly: false,
+    onPatch: () => {},
+    onError: () => {},
+  });
+
+  assert.equal("commercial_safe_only" in bodies[0], false);
+  assert.equal(bodies[1].commercial_safe_only, true);
+  assert.equal(bodies[2].commercial_safe_only, false);
+});

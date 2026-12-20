@@ -503,9 +503,9 @@ def test_get_remote_address_x_forwarded_for_right_most_hop():
         "scheme": "http",
     }
     req = Request(scope)
-    assert _get_remote_address(req, trusted_proxy_hops=1) == "198.51.100.1"
-    assert _get_remote_address(req, trusted_proxy_hops=2) == "203.0.113.5"
-    assert _get_remote_address(req, trusted_proxy_hops=0) == "127.0.0.1"
+    assert _get_remote_address(req, trusted_proxy_hops=1, trust_proxy_headers=True) == "198.51.100.1"
+    assert _get_remote_address(req, trusted_proxy_hops=2, trust_proxy_headers=True) == "203.0.113.5"
+    assert _get_remote_address(req, trusted_proxy_hops=0, trust_proxy_headers=True) == "127.0.0.1"
 
 
 def test_get_remote_address_no_forwarded():
@@ -550,7 +550,7 @@ def test_get_remote_address_strips_whitespace():
         "scheme": "http",
     }
     req = Request(scope)
-    assert _get_remote_address(req, trusted_proxy_hops=1) == "198.51.100.1"
+    assert _get_remote_address(req, trusted_proxy_hops=1, trust_proxy_headers=True) == "198.51.100.1"
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +559,12 @@ def test_get_remote_address_strips_whitespace():
 
 
 def test_security_headers_coop_corp_and_x_forwarded_proto_hsts():
-    app = _make_app(SecurityHeadersMiddleware, trusted_proxy_hops=1)
+    app = _make_app(
+        SecurityHeadersMiddleware,
+        trusted_proxy_hops=1,
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs=(),
+    )
     with TestClient(app) as client:
         r_http = client.get("/health")
         assert r_http.headers.get("cross-origin-opener-policy") == "same-origin"

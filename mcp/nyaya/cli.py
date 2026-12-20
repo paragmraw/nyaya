@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import sys
@@ -30,9 +31,20 @@ import zstandard as zstd
 
 from . import __version__
 from .config import Settings, get_rate_limit_settings, get_settings
-from .storage.manifest import CorpusManifest
+from .storage.manifest import (
+    CorpusManifest,
+    safe_get_json,
+    safe_stream_get,
+    verify_partition_sha256,
+)
 
 log = logging.getLogger("nyaya.cli")
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CORE_SIDECAR_SUFFIX = ".sha256.json"
+_EXAMPLE_MANIFEST_URL = (
+    "https://github.com/paragmraw/nyaya/releases/latest/download/current-manifest.json"
+)
 
 
 def _configure_stderr_logging(level_name: str = "WARNING") -> None:
@@ -47,6 +59,134 @@ def _configure_stderr_logging(level_name: str = "WARNING") -> None:
     root.setLevel(level)
 
 
+def _require_sha256(expected_sha256: str | None, url: str) -> str:
+    """Normalize and require a valid 64-hex-character SHA-256 checksum (fail closed)."""
+    expected = (expected_sha256 or "").strip().lower()
+    if not expected:
+        raise RuntimeError(f"Missing required SHA-256 checksum for {url}")
+    if not _SHA256_RE.fullmatch(expected):
+        raise RuntimeError(
+            f"Invalid SHA-256 checksum for {url}: expected 64 lowercase hex characters"
+        )
+    return expected
+
+
+def _file_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65_536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def _core_sidecar_path(target: Path) -> Path:
+    return target.with_name(f".{target.name}{_CORE_SIDECAR_SUFFIX}")
+
+
+def _write_core_sidecar(target: Path, *, source_sha256: str, sqlite_sha256: str) -> None:
+    sidecar = _core_sidecar_path(target)
+    fd, tmp_str = tempfile.mkstemp(dir=str(target.parent), suffix=".sha256.tmp")
+    tmp_path = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(
+                {"source_sha256": source_sha256, "sqlite_sha256": sqlite_sha256},
+                f,
+            )
+        tmp_path.replace(sidecar)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _core_matches_expected(target: Path, core_info: dict[str, Any], core_url: str) -> bool:
+    """Return True if ``target`` already exists locally and matches the manifest SHA-256."""
+    if not target.is_file():
+        return False
+    expected_source = str(core_info.get("sha256") or "").strip().lower()
+    if not _SHA256_RE.fullmatch(expected_source):
+        return False
+
+    is_zst = core_url.lower().split("?", 1)[0].endswith(".zst")
+    if not is_zst:
+        return verify_partition_sha256(target, expected_source)
+
+    uncompressed_sha = str(
+        core_info.get("uncompressed_sha256") or core_info.get("sqlite_sha256") or ""
+    ).strip().lower()
+    if _SHA256_RE.fullmatch(uncompressed_sha):
+        return verify_partition_sha256(target, uncompressed_sha)
+
+    sidecar = _core_sidecar_path(target)
+    if not sidecar.is_file():
+        return False
+    try:
+        meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if str(meta.get("source_sha256") or "").strip().lower() != expected_source:
+        return False
+    recorded_sqlite_sha = str(meta.get("sqlite_sha256") or "").strip().lower()
+    return bool(
+        _SHA256_RE.fullmatch(recorded_sqlite_sha)
+        and verify_partition_sha256(target, recorded_sqlite_sha)
+    )
+
+
+def _install_core_from_url(
+    client: httpx.Client,
+    core_url: str,
+    core_info: dict[str, Any],
+    data_dir: Path,
+    target: Path,
+) -> None:
+    """Download, verify SHA-256, decompress if ``.zst``, and atomically install core SQLite."""
+    expected_sha = _require_sha256(core_info.get("sha256"), core_url)
+    tmp_dl = _download_verified_file(
+        client,
+        core_url,
+        data_dir,
+        expected_sha256=expected_sha,
+        suffix=".core.dl",
+    )
+    is_zst = core_url.lower().split("?", 1)[0].endswith(".zst")
+    if is_zst:
+        fd, out_tmp_str = tempfile.mkstemp(dir=str(data_dir), suffix=".core.tmp")
+        os.close(fd)
+        out_tmp = Path(out_tmp_str)
+        dctx = zstd.ZstdDecompressor()
+        try:
+            with tmp_dl.open("rb") as src, out_tmp.open("wb") as dst:
+                dctx.copy_stream(src, dst)
+            uncompressed_sha = str(
+                core_info.get("uncompressed_sha256") or core_info.get("sqlite_sha256") or ""
+            ).strip().lower()
+            actual_sqlite_sha = _file_sha256(out_tmp)
+            if uncompressed_sha and actual_sqlite_sha != uncompressed_sha:
+                raise RuntimeError(
+                    f"Decompressed SHA-256 mismatch for {core_url}: "
+                    f"expected {uncompressed_sha}, got {actual_sqlite_sha}"
+                )
+            out_tmp.replace(target)
+            _write_core_sidecar(
+                target,
+                source_sha256=expected_sha,
+                sqlite_sha256=actual_sqlite_sha,
+            )
+        except Exception:
+            out_tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            tmp_dl.unlink(missing_ok=True)
+    else:
+        try:
+            tmp_dl.replace(target)
+        except Exception:
+            tmp_dl.unlink(missing_ok=True)
+            raise
+        _core_sidecar_path(target).unlink(missing_ok=True)
+
+
 def _download_and_verify_core(settings: Settings) -> bool:
     """Download nyaya-core.sqlite(.zst) from settings.manifest_url if configured."""
     target = settings.data_dir / "nyaya-core.sqlite"
@@ -57,39 +197,17 @@ def _download_and_verify_core(settings: Settings) -> bool:
 
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     try:
-        with httpx.Client(follow_redirects=True, timeout=30.0) as client:
-            resp = client.get(settings.manifest_url)
-            resp.raise_for_status()
-            manifest = resp.json()
+        with httpx.Client(follow_redirects=False, timeout=30.0) as client:
+            manifest = safe_get_json(client, settings.manifest_url, context="manifest")
+            if not isinstance(manifest, dict):
+                return False
             core_info = manifest.get("core_sqlite") or {}
+            if not isinstance(core_info, dict):
+                return False
             core_url = core_info.get("url")
-            expected_sha = (core_info.get("sha256") or "").lower()
             if not core_url:
                 return False
-
-            with client.stream("GET", str(core_url)) as dl:
-                dl.raise_for_status()
-                fd, tmp_str = tempfile.mkstemp(dir=str(settings.data_dir), suffix=".download")
-                tmp_path = Path(tmp_str)
-                hasher = hashlib.sha256()
-                with os.fdopen(fd, "wb") as f:
-                    for chunk in dl.iter_bytes(65_536):
-                        f.write(chunk)
-                        hasher.update(chunk)
-
-            if expected_sha and hasher.hexdigest().lower() != expected_sha:
-                tmp_path.unlink(missing_ok=True)
-                raise RuntimeError("Downloaded nyaya-core.sqlite SHA-256 mismatch")
-
-            if str(core_url).endswith(".zst"):
-                out_tmp = settings.data_dir / "nyaya-core.sqlite.tmp"
-                dctx = zstd.ZstdDecompressor()
-                with tmp_path.open("rb") as src, out_tmp.open("wb") as dst:
-                    dctx.copy_stream(src, dst)
-                tmp_path.unlink(missing_ok=True)
-                out_tmp.replace(target)
-            else:
-                tmp_path.replace(target)
+            _install_core_from_url(client, str(core_url), core_info, settings.data_dir, target)
             return True
     except Exception as exc:
         log.warning("Could not auto-download nyaya-core.sqlite: %s", exc)
@@ -104,10 +222,10 @@ def _download_verified_file(
     expected_sha256: str | None = None,
     suffix: str = ".download",
 ) -> Path:
-    """Stream-download ``url`` to a temp file in ``dest_dir`` and verify SHA-256."""
+    """Stream-download ``url`` using SSRF-safe redirects and mandatory SHA-256 verification."""
+    expected = _require_sha256(expected_sha256, url)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    with client.stream("GET", url) as dl:
-        dl.raise_for_status()
+    with safe_stream_get(client, url, context="pack") as dl:
         fd, tmp_str = tempfile.mkstemp(dir=str(dest_dir), suffix=suffix)
         tmp_path = Path(tmp_str)
         hasher = hashlib.sha256()
@@ -120,12 +238,10 @@ def _download_verified_file(
             tmp_path.unlink(missing_ok=True)
             raise
 
-    expected = (expected_sha256 or "").strip().lower()
-    if expected and hasher.hexdigest().lower() != expected:
+    actual = hasher.hexdigest().lower()
+    if actual != expected:
         tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"SHA-256 mismatch for {url}: expected {expected}, got {hasher.hexdigest().lower()}"
-        )
+        raise RuntimeError(f"SHA-256 mismatch for {url}: expected {expected}, got {actual}")
     return tmp_path
 
 
@@ -218,34 +334,18 @@ def _sync_core_pack(
 ) -> Path | None:
     target = settings.data_dir / "nyaya-core.sqlite"
     core_info = (manifest or {}).get("core_sqlite") or {}
+    if not isinstance(core_info, dict):
+        return None
     core_url = core_info.get("url")
     if core_url and client is not None and not settings.offline_only:
-        tmp_dl = _download_verified_file(
-            client,
-            str(core_url),
-            settings.data_dir,
-            expected_sha256=core_info.get("sha256"),
-            suffix=".core.dl",
-        )
-        if str(core_url).lower().split("?", 1)[0].endswith(".zst"):
-            out_tmp = settings.data_dir / "nyaya-core.sqlite.tmp"
-            dctx = zstd.ZstdDecompressor()
-            try:
-                with tmp_dl.open("rb") as src, out_tmp.open("wb") as dst:
-                    dctx.copy_stream(src, dst)
-            finally:
-                tmp_dl.unlink(missing_ok=True)
-            out_tmp.replace(target)
-        else:
-            tmp_dl.replace(target)
+        core_url_str = str(core_url)
+        if _core_matches_expected(target, core_info, core_url_str):
+            log.info("Core pack already present and SHA-256 verified at %s", target)
+            return target
+        _install_core_from_url(client, core_url_str, core_info, settings.data_dir, target)
         return target
 
-    db_path = ensure_local_data(
-        settings,
-        no_download=settings.offline_only,
-        ensure_data=True,
-    )
-    return db_path if db_path.is_file() else None
+    return target if target.is_file() else None
 
 
 def _sync_lance_pack(
@@ -335,16 +435,57 @@ def _sync_parquet_pack(
     return synced
 
 
+def _build_fixture_packs(settings: Settings, *, pack: str) -> dict[str, Path]:
+    """Explicitly build the synthetic ``mini_corpus`` test fixture into ``settings.data_dir``."""
+    try:
+        from tests.fixtures.mini_corpus.builder import build_mini_corpus
+    except ImportError as exc:
+        raise RuntimeError(
+            "Synthetic test fixture 'tests.fixtures.mini_corpus' is not available in this "
+            "installation (wheel installs exclude tests). Set NYAYA_MANIFEST_URL to sync "
+            "published corpus packs."
+        ) from exc
+
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    build_mini_corpus(settings.data_dir)
+    synced: dict[str, Path] = {}
+    core_path = settings.data_dir / "nyaya-core.sqlite"
+    lance_dir = settings.data_dir / "lancedb"
+    manifest_path = settings.data_dir / "manifest.json"
+    if pack in ("core", "all") and core_path.is_file():
+        synced["core"] = core_path
+    if pack in ("lance", "all") and lance_dir.is_dir():
+        synced["lance"] = lance_dir
+    if pack in ("parquet", "all") and manifest_path.is_file():
+        synced["parquet_manifest"] = manifest_path
+    return synced
+
+
 def sync_packs(
     settings: Settings,
     *,
     pack: str = "core",
     commercial_safe_only: bool = False,
+    fixture: bool = False,
 ) -> dict[str, Path]:
     """Download and SHA-256-verify Nyaya data packs (``core``, ``lance``, ``parquet``, or ``all``)."""
     valid_packs = ("core", "lance", "parquet", "all")
     if pack not in valid_packs:
         raise ValueError(f"Unsupported pack {pack!r}; expected one of {valid_packs}.")
+
+    if fixture:
+        return _build_fixture_packs(settings, pack=pack)
+
+    if settings.offline_only:
+        raise RuntimeError(
+            "Cannot sync corpus packs with --offline-only unless --fixture is explicitly passed."
+        )
+    if not (settings.manifest_url or "").strip():
+        raise RuntimeError(
+            "NYAYA_MANIFEST_URL is not configured. Set NYAYA_MANIFEST_URL to a release "
+            f"manifest URL (for example, {_EXAMPLE_MANIFEST_URL}), or pass --fixture to "
+            "build the synthetic mini_corpus test fixture (development installs only)."
+        )
 
     cs_only = bool(commercial_safe_only or settings.commercial_safe_only)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -353,13 +494,11 @@ def sync_packs(
     manifest: dict[str, Any] | None = None
     client: httpx.Client | None = None
     try:
-        if not settings.offline_only and settings.manifest_url:
-            client = httpx.Client(follow_redirects=True, timeout=60.0)
-            resp = client.get(settings.manifest_url)
-            resp.raise_for_status()
-            raw = resp.json()
-            if isinstance(raw, dict):
-                manifest = raw
+        client = httpx.Client(follow_redirects=False, timeout=60.0)
+        raw = safe_get_json(client, str(settings.manifest_url), context="manifest")
+        if not isinstance(raw, dict):
+            raise RuntimeError(f"Invalid manifest JSON returned from {settings.manifest_url}")
+        manifest = raw
 
         if pack in ("core", "all"):
             core_path = _sync_core_pack(settings, manifest, client)
@@ -377,6 +516,10 @@ def sync_packs(
         if client is not None:
             client.close()
 
+    if not synced:
+        raise RuntimeError(
+            f"No artifacts were synced for pack {pack!r} from {settings.manifest_url}."
+        )
     return synced
 
 
@@ -419,12 +562,24 @@ def ensure_local_data(
     return settings.data_dir / "nyaya-core.sqlite"
 
 
+def _resolve_prog_name() -> str:
+    """Resolve CLI program name from ``sys.argv[0]`` with fallback to ``nyaya-mcp``."""
+    argv0 = sys.argv[0] if sys.argv else ""
+    name = Path(argv0).name if argv0 else ""
+    if name.lower().endswith(".exe"):
+        name = name[:-4]
+    if not name or name in {"__main__.py", "cli.py", "-c"}:
+        return "nyaya-mcp"
+    return name
+
+
 def build_parser() -> argparse.ArgumentParser:
+    prog = _resolve_prog_name()
     parser = argparse.ArgumentParser(
-        prog="nyaya-mcp",
+        prog=prog,
         description="Nyaya v2.0 Indian Law MCP Server (stdio & HTTP)",
     )
-    parser.add_argument("--version", action="version", version=f"nyaya-mcp {__version__}")
+    parser.add_argument("--version", action="version", version=f"{prog} {__version__}")
     parser.add_argument(
         "subcommand",
         nargs="?",
@@ -468,6 +623,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["core", "lance", "parquet", "all"],
         default="core",
         help="Data pack to sync when running `nyaya-mcp sync`.",
+    )
+    parser.add_argument(
+        "--fixture",
+        action="store_true",
+        default=False,
+        help=(
+            "Build the synthetic mini_corpus test fixture during `sync` instead of "
+            "downloading from NYAYA_MANIFEST_URL (development/testing only)."
+        ),
     )
     parser.add_argument(
         "--host",
@@ -531,21 +695,35 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.subcommand == "sync":
         _configure_stderr_logging(settings.log_level)
-        synced = sync_packs(
-            settings,
-            pack=str(args.pack),
-            commercial_safe_only=bool(args.commercial_safe_only or settings.commercial_safe_only),
-        )
+        try:
+            synced = sync_packs(
+                settings,
+                pack=str(args.pack),
+                commercial_safe_only=bool(args.commercial_safe_only or settings.commercial_safe_only),
+                fixture=bool(args.fixture),
+            )
+        except (RuntimeError, ValueError) as exc:
+            log.error("%s", exc)
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
         log.info("Synced Nyaya %s pack: %s", args.pack, {k: str(v) for k, v in synced.items()})
         return 0
 
     if transport == "stdio":
         _configure_stderr_logging(os.environ.get("NYAYA_LOG_LEVEL", "ERROR"))
-        ensure_local_data(
+        db_path = ensure_local_data(
             settings,
             no_download=bool(args.no_download),
             ensure_data=bool(args.ensure_data),
         )
+        if not db_path.is_file():
+            sys.stderr.write(
+                f"WARNING nyaya.cli: SQLite core database not found at {db_path}. "
+                "Queries will return degraded/empty results until corpus data is synced. "
+                "Set NYAYA_MANIFEST_URL and run `nyaya-mcp sync --pack core`, "
+                "or pass --data-dir pointing to a directory containing nyaya-core.sqlite.\n"
+            )
+            sys.stderr.flush()
         from .mcp_app import create_mcp
 
         mcp = create_mcp()

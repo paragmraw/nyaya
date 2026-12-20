@@ -143,6 +143,29 @@ def test_grounded_keys_include_only_confirmed_subsections() -> None:
     assert "statute::IPC::302::(1)" not in keys_missing
 
 
+def test_grounded_keys_and_markers_preserve_stored_subsection_ref() -> None:
+    payload = json.dumps(
+        {
+            "doc_id": "bns-2023:318(4)",
+            "act": "BNS",
+            "ref": "318(4)",
+            "title": "Cheating and dishonestly inducing delivery of property",
+        }
+    )
+    keys = extract_grounded_keys([payload])
+    assert "statute::BNS::318" in keys
+    assert "statute::BNS::318::(4)" in keys
+    assert "statute::BNS::318::(999)" not in keys
+
+    answer = (
+        "grounded [[act: BNS, ref: 318(4)]] "
+        "fabricated [[act: BNS, ref: 318(999)]]."
+    )
+    out = verify_inline_markers(answer, [payload], had_tool_calls=True)
+    assert "[[act: BNS, ref: 318(4)]]" in out
+    assert "318(999)" not in out
+
+
 def test_verify_citations_rejects_fabricated_subsection(
     mini_corpus_paths: dict[str, Path],
 ) -> None:

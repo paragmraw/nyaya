@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import logging
 import math
@@ -611,7 +612,7 @@ class SqliteStore:
         act_rows = con.execute("SELECT short_name, full_name FROM acts").fetchall()
         for r in act_rows:
             short = str(r["short_name"])
-            full = str(r["full_name"] or "").strip()
+            full = html.unescape(str(r["full_name"] or "")).strip()
             if short:
                 alias_map[short.lower()] = short
             if full:
@@ -841,7 +842,7 @@ class SqliteStore:
             doc_id=str(row["doc_id"]),
             act_id=str(row["act_id"]),
             act=str(row["act_short_name"]),
-            act_full_name=str(row["act_full_name"]),
+            act_full_name=html.unescape(str(row["act_full_name"])),
             jurisdiction=str(row["act_jurisdiction"]),
             kind=row["kind"],
             ref=str(row["ref"]),
@@ -915,7 +916,7 @@ class SqliteStore:
                 ActInfo(
                     act_id=str(r["act_id"]),
                     short_name=str(r["short_name"]),
-                    full_name=str(r["full_name"]),
+                    full_name=html.unescape(str(r["full_name"])),
                     year=r["year"],
                     act_number=r["act_number"],
                     jurisdiction=str(r["jurisdiction"]),
@@ -960,7 +961,7 @@ class SqliteStore:
         act_info = ActInfo(
             act_id=str(act_row["act_id"]),
             short_name=str(act_row["short_name"]),
-            full_name=str(act_row["full_name"]),
+            full_name=html.unescape(str(act_row["full_name"])),
             year=act_row["year"],
             act_number=act_row["act_number"],
             jurisdiction=str(act_row["jurisdiction"]),
@@ -2243,6 +2244,16 @@ class SqliteStore:
             else _cnt(f"SELECT count(DISTINCT court_code) FROM judgments_meta WHERE tier='tribunal'{cs_filter}")
         )
 
+        edge_cols = self._table_columns(con, "citation_edges")
+        if cs_only:
+            edge_cs_filter = (
+                " AND commercial_safe = 1"
+                if "commercial_safe" in edge_cols
+                else _legacy_edge_cs_predicate("citation_edges")
+            )
+        else:
+            edge_cs_filter = ""
+
         counts = CorpusCounts(
             legislation_jurisdictions=_cnt(f"SELECT count(DISTINCT jurisdiction) FROM acts WHERE 1=1{cs_filter}"),
             central_acts=_cnt(f"SELECT count(*) FROM acts WHERE category='central_act'{cs_filter}"),
@@ -2260,9 +2271,26 @@ class SqliteStore:
             hc_judgments=_cnt(f"SELECT count(*) FROM judgments_meta WHERE tier='hc'{cs_filter}"),
             tribunal_orders=_cnt(f"SELECT count(*) FROM judgments_meta WHERE tier='tribunal'{cs_filter}"),
             district_court_records=_cnt(f"SELECT count(*) FROM judgments_meta WHERE tier='district'{cs_filter}"),
-            citation_edges=_cnt("SELECT count(*) FROM citation_edges"),
+            citation_edges=_cnt(f"SELECT count(*) FROM citation_edges WHERE 1=1{edge_cs_filter}"),
             cause_lists=cause_lists_count,
         )
+
+        # Compute exact per-source counts from live SQLite tables so sources[]
+        # does not stay stuck at 0 or stale pre-build counts when rows exist.
+        live_source_counts: dict[str, int] = {}
+        if include_sources:
+            for tbl, col_filter in (
+                ("provisions", cs_filter),
+                ("judgments_meta", cs_filter),
+                ("citation_edges", edge_cs_filter),
+            ):
+                if tbl == "citation_edges" and "source_id" not in edge_cols:
+                    continue
+                for r_cnt in con.execute(
+                    f"SELECT source_id, count(*) AS cnt FROM {tbl} WHERE source_id IS NOT NULL{col_filter} GROUP BY source_id"
+                ).fetchall():
+                    sid = str(r_cnt["source_id"])
+                    live_source_counts[sid] = live_source_counts.get(sid, 0) + int(r_cnt["cnt"])
 
         sources: list[SourceStatusEntry] = []
         as_of: Date | None = None
@@ -2274,12 +2302,15 @@ class SqliteStore:
             if cs_only and not bool(r["commercial_safe"]):
                 continue
             if include_sources:
+                sid = str(r["source_id"])
+                stored_cnt = int(r["record_count"])
+                effective_cnt = max(stored_cnt, live_source_counts.get(sid, 0))
                 sources.append(
                     SourceStatusEntry(
-                        source_id=str(r["source_id"]),
-                        record_count=int(r["record_count"]),
+                        source_id=sid,
+                        record_count=effective_cnt,
                         provenance=SourceProvenance(
-                            source_id=str(r["source_id"]),
+                            source_id=sid,
                             source_name=str(r["name"]),
                             source_url=str(r["url"]),
                             license_spdx=str(r["license_spdx"]),
@@ -2297,27 +2328,29 @@ class SqliteStore:
             if matches:
                 court_detail = matches[0].model_dump(mode="json")
 
-        return CorpusStatusResponse(
-            as_of=as_of,
-            commercial_safe_locked=self.default_commercial_safe_only,
-            tiers={"sqlite_core": "ok"},
-            counts=counts,
-            sources=sources,
-            licensing={
-                "code_license": "Apache-2.0",
-                "corpus_license": "CC-BY-4.0" if cs_only else "CC-BY-NC-SA-4.0",
-                "data_license_doc": "DATA_LICENSE.md",
-                "commercial_safe_default": not self.default_commercial_safe_only,
-                "nc_datasets": ["ddl_district_courts", "ildc_research"],
-                "dataset_licenses": {
-                    "core_statutes": "CC-BY-4.0",
-                    "sc_judgments": "CC-BY-4.0",
-                    "hc_judgments": "CC-BY-4.0",
-                    "ddl_district_courts": "CC-BY-NC-SA-4.0",
-                    "ildc_research": "CC-BY-NC-SA-4.0",
+        return reconcile_corpus_sources(
+            CorpusStatusResponse(
+                as_of=as_of,
+                commercial_safe_locked=self.default_commercial_safe_only,
+                tiers={"sqlite_core": "ok"},
+                counts=counts,
+                sources=sources,
+                licensing={
+                    "code_license": "Apache-2.0",
+                    "corpus_license": "CC-BY-4.0" if cs_only else "CC-BY-NC-SA-4.0",
+                    "data_license_doc": "DATA_LICENSE.md",
+                    "commercial_safe_default": self.default_commercial_safe_only,
+                    "nc_datasets": ["ddl_81m", "ildc"],
+                    "dataset_licenses": {
+                        "core_statutes": "CC-BY-4.0",
+                        "sc_judgments": "CC-BY-4.0",
+                        "hc_judgments": "CC-BY-4.0",
+                        "ddl_district_courts": "CC-BY-NC-SA-4.0",
+                        "ildc_research": "CC-BY-NC-SA-4.0",
+                    },
                 },
-            },
-            court_detail=court_detail,
+                court_detail=court_detail,
+            )
         )
 
     def search_cause_lists(
@@ -2354,3 +2387,30 @@ class SqliteStore:
             cnr=cnr,
             limit=limit,
         )
+
+
+_SOURCE_LIVE_COUNT_FIELD: dict[str, str] = {
+    "ddl_81m": "district_court_records",
+    "dattam_sc_judgments": "sc_judgments",
+    "dattam_hc_judgments": "hc_judgments",
+    "cad_debates": "cad_debates",
+}
+
+
+def reconcile_corpus_sources(resp: CorpusStatusResponse) -> CorpusStatusResponse:
+    """Reconcile stale/zero ``sources[]`` counts against live ``counts`` without falsifying unpopulated sources."""
+    if not resp.sources:
+        return resp
+    reconciled: list[SourceStatusEntry] = []
+    changed = False
+    for entry in resp.sources:
+        count_field = _SOURCE_LIVE_COUNT_FIELD.get(entry.source_id)
+        live_count = int(getattr(resp.counts, count_field, 0)) if count_field else 0
+        if live_count > entry.record_count:
+            prov = entry.provenance
+            if resp.as_of is not None and (prov.as_of is None or resp.as_of > prov.as_of):
+                prov = prov.model_copy(update={"as_of": resp.as_of})
+            entry = entry.model_copy(update={"record_count": live_count, "provenance": prov})
+            changed = True
+        reconciled.append(entry)
+    return resp.model_copy(update={"sources": reconciled}) if changed else resp

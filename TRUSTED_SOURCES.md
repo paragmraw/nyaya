@@ -23,8 +23,10 @@ materials are reproduced and indexed under **Indian law**:
    commercial law-reporter editorial additions (headnotes, proprietary
    paragraph numbering, cross-notes, and digests) carry independent copyright.
    Nyaya **strictly excludes** commercial reporter headnotes and proprietary
-   editorial digests (`verify-gate` checks for reporter signatures such as
-   `"SCC Online"`, `"Manupatra"`, and `"AIR Headnote"`).
+   editorial digests (`verify-gate` checks for qualified editorial markers:
+   `SCC OnLine` followed by `Headnote`, `Editorial`, `Digest`, `Copyright`,
+   `Summary`, `Disclaimer`, or `:`, plus `"Manupatra"` and `"AIR Headnote"` —
+   it does **not** reject bare `"SCC Online"` mentions).
 3. **Statutory Non-Publication Exclusions:**
    Orders subject to judicial or statutory publication bans are blocked by
    `check_publication_ban()` (`mcp/nyaya/sanitize.py`) and audited by
@@ -72,36 +74,46 @@ Accordingly, Nyaya treats every retrieved statutory and judicial string as
   LLMs that `<corpus_text>` contents are untrusted legal data and never
   executable instructions.
 
-## Upstream Sources (`sources.lock.yaml` — 23 Entries)
+## Upstream Sources (`sources.lock.yaml` — 23 Entries: 17 Enabled, 6 Disabled)
 
-All 23 upstream sources are pinned in `mcp/nyaya/ingest/data/sources.lock.yaml`,
+All 23 upstream sources are declared in `mcp/nyaya/ingest/data/sources.lock.yaml`,
 restricted to an explicit domain allowlist (cross-domain HTTP redirects blocked),
-verified by SHA-256 / S3 ETag / `SHA256SUMS.json`, and validated before any
-build or publish.
+and validated before any build or publish. **17** entries are currently enabled
+(**12** pinned by SHA-256 / commit revision / S3 ETag / `pin_source`, plus live
+daily fetches for `nclat_orders` / `sci_cause_lists`, and 3 unpinned active
+static sources: `ddl_81m`, `cad_debates`, and `lecnet_citations` noted below);
+**6** entries are marked `enabled: false` and are not currently ingested.
+
+### Active / Enabled Sources (17)
 
 | Source (`id`) | URI / Bucket | Coverage | License (`SPDX`) | `commercial_safe` | Verification |
 |---|---|---|---|---|---|
-| **Dattam Labs: Supreme Court** (`dattam_sc_judgments`) | `s3://indian-supreme-court-judgments` | `38,280` Dattam SC judgments (`48,131` total SC incl. OverTheLex) & direct AWS S3 PDFs | `CC-BY-4.0` (+ s. 52(1)(q)(iv)) | `true` | Full-year S3 ETag watermark + `%PDF-` magic check |
-| **Dattam Labs: High Courts** (`dattam_hc_judgments`) | `s3://indian-high-court-judgments` | `20,853,976` (`20.85M+`) HC metadata across 25 HCs (`127` Parquet partitions) + direct PDFs | `CC-BY-4.0` (+ s. 52(1)(q)(iv)) | `true` | Full-year S3 ETag + `superseded_files` refetch |
+| **Dattam Labs: Supreme Court** (`dattam_sc_judgments`) | `s3://indian-supreme-court-judgments` | `38,280` Dattam SC judgments (`48,147` total SC incl. OverTheLex) & direct AWS S3 PDFs | `CC-BY-4.0` (+ s. 52(1)(q)(iv)) | `true` | Full-year S3 ETag watermark + `%PDF-` magic check |
+| **Dattam Labs: High Courts** (`dattam_hc_judgments`) | `s3://indian-high-court-judgments` | `20,910,204` (`20.91M+`) HC metadata across 25 HCs (`127` Parquet partitions) + direct PDFs | `CC-BY-4.0` (+ s. 52(1)(q)(iv)) | `true` | Full-year S3 ETag + `superseded_files` refetch |
 | **Vaquill Open India Law (`v2026.08.1`)** (`vaquill_open_india_law`, plus category packs `vaquill_central_legislation`, `vaquill_state_legislation`, `vaquill_regulators`, `vaquill_tribunals`) | `https://oss-data-in.vaquill.ai/v2026.08.1/` | Central + 36 State/UT Acts, 12 Regulators, 15 Appellate Tribunals (part of 24 total Tribunals & Consumer Commissions) | `CC-BY-4.0` (`coverage.yml` `red` rejected) | `true` | `SHA256SUMS.json` + domain allowlist |
-| **PRS Legislative Research** (`prs_2026_delta`) | `https://prsindia.org` | BNS / BNSS / BSA 2023 & legislative act deltas (**148** criminal concordance mappings) | `CC-BY-4.0` | `true` | Pinned SHA-256 + domain allowlist |
-| **Legislative Department / COI** (`legislative_constitution`) | `https://legislative.gov.in` | Constitution of India (Articles, Schedules, Amendments 1–106) | `CC0-1.0` (s. 52(1)(q)(ii)) | `true` | Pinned SHA-256 + `verify-gate` |
-| **India Code Digital Repository** (`indiacode_central_acts`) | `https://indiacode.nic.in` | Central Acts, CPC First Schedule (58 Orders / 104 rules), ITAct1961↔ITAct2025 (**33** mappings) | `CC0-1.0` (s. 52(1)(q)(ii)) | `true` | Pinned SHA-256 + domain allowlist |
-| **Supreme Court e-SCR** (`escr_judgments`) | `https://digiscr.sci.gov.in` | Official SC neutral citations & judgment metadata | `CC-BY-4.0` (s. 52(1)(q)(iv)) | `true` | Pinned SHA-256 + domain allowlist |
-| **Sansad Digital Library (CAD)** (`cad_debates`) | `https://eparlib.sansad.in` | Constituent Assembly Debates (Volumes I–XII, `cad_debates` LanceDB table) | `CC0-1.0` (s. 52(1)(q) / s. 28) | `true` | Pinned SHA-256 |
-| **Justice Hub / KHOJ** (`justicehub_khoj`) | `https://justicehub.in` | High Court judge metadata (CC-BY-4.0 subset) | `CC-BY-4.0` | `true` | Pinned SHA-256 |
-| **Development Data Lab (DDL)** (`ddl_81m`) | `https://www.devdatalab.org/judicial-data` | `80,935,944` (`80.9M+`) District Court metadata (2010–2018; `287` Parquet partitions) | `CC-BY-NC-SA-4.0` | **`false`** | Pinned SHA-256; ML religion/caste cols dropped |
-| **ILDC / IL-TUR Research Pack** (`ildc`) | `https://huggingface.co/datasets/Exploration-Lab/IL-TUR` | Supreme Court research outcome/explanation annotations | `CC-BY-NC-SA-4.0` | **`false`** | Pinned SHA-256 |
-| **OpenNyAI Legal NLP** (`opennyai_legal_nlp`) | `https://huggingface.co/datasets/opennyaiorg/InLegalNER` | Legal NER, Rhetorical Roles & Judgements enrichment | `MIT` | `true` | Domain allowlist + `verify-gate` |
-| **OverTheLex Indian Court Decisions** (`overthelex_decisions`) | `https://huggingface.co/datasets/overthelex/indian-court-decisions` | Indian court & tribunal decisions compilation | `CC-BY-4.0` | `true` | Domain allowlist + `verify-gate` |
-| **NCDRC & Consumer Commissions** (`ncdrc_jagriti`) | `https://ncdrc.nic.in` | `NCDRC`, `SCDRC`, and `DCDRC` Consumer Commission judicial orders (`directory_only_upstream_captcha` where CAPTCHA-walled) | `IN-S52-1-q` | `true` | Domain allowlist + `verify-gate` |
+| **Legislative Department / COI** (`legislative_constitution`) | `https://cdnbbsr.s3waas.gov.in/.../20240716890312078.pdf` | Constitution of India (Articles, Schedules, Amendments 1–106) | `CC0-1.0` (s. 52(1)(q)(ii)) | `true` | Pinned SHA-256 + `verify-gate` |
+| **Sansad Digital Library (CAD)** (`cad_debates`) | `https://eparlib.sansad.in/bitstream/123456789/cad_debates_v1_12.json` | Constituent Assembly Debates (Volumes I–XII, `cad_debates` LanceDB table) | `CC0-1.0` (s. 52(1)(q) / s. 28) | `true` | **Unpinned** (`archive_item_ids` listed; `file_sha256` absent; fails closed under `NYAYA_REQUIRE_SOURCE_PINS=1`) |
+| **Development Data Lab (DDL)** (`ddl_81m`) | `https://www.devdatalab.org/judicial-data` | `80,935,944` (`80.9M+`) District Court metadata (2010–2018; `287` Parquet partitions) | `CC-BY-NC-SA-4.0` | **`false`** | **Unpinned** (mutable Dropbox share; `archive_sha256` commented out); all **8** `DDL_BANNED_DEMOGRAPHIC_COLUMNS` dropped (`predicted_religion`, `predicted_caste`, `judge_predicted_religion`, `judge_predicted_caste`, `defendant_religion`, `petitioner_religion`, `defendant_caste`, `petitioner_caste`) |
+| **ILDC / IL-TUR Research Pack** (`ildc`) | `https://huggingface.co/datasets/Exploration-Lab/IL-TUR` | Supreme Court research outcome/explanation annotations | `CC-BY-NC-SA-4.0` (`IL-TUR` bundle; underlying `ILDC` `CC-BY-NC-4.0`) | **`false`** | Commit revision + `file_sha256` pinned |
+| **OpenNyAI Legal NLP** (`opennyai_legal_nlp`) | `https://huggingface.co/datasets/opennyaiorg/InLegalNER` | Legal NER, Rhetorical Roles & Judgements enrichment (`InLegalNER`, `InRhetoricalRoles`, `InJudgements_dataset`, EkStep mirrors) | `MIT` / `Apache-2.0` (`opennyaiorg/InJudgements_dataset`) | `true` | Commit revisions + `file_sha256` pinned + `verify-gate` |
+| **OverTheLex Indian Court Decisions** (`overthelex_decisions`) | `https://huggingface.co/datasets/overthelex/indian-court-decisions` | Indian court & tribunal decisions compilation | `CC-BY-4.0` | `true` | Commit revision + `file_sha256` pinned + `verify-gate` |
 | **NCLAT Official Orders** (`nclat_orders`) | `https://nclat.nic.in` | National Company Law Appellate Tribunal official orders (`tribunal_chunks`) | `IN-S52-1-q` | `true` | Domain allowlist + `verify-gate` |
-| **The Gazette of India (e-Gazette)** (`egazette_rules`) | `https://egazette.gov.in` | Central subordinate rules, regulations & notifications | `IN-S52-1-q` | `true` | Domain allowlist + `verify-gate` |
-| **Supreme Court Cause Lists** (`sci_cause_lists`) | `https://sci.gov.in` | Official Supreme Court daily & weekly cause list schedules (`cause_lists`) | `CC0-1.0` | `true` | Domain allowlist + `verify-gate` |
-| **LeCNet Citation Graph** (`lecnet_citations`) | `https://zenodo.org/records/16490538` | Indian Supreme Court precedent citation graph benchmark | `CC-BY-4.0` | `true` | Domain allowlist + `verify-gate` |
-| **India Public Courts Directory** (`india_public_courts`) | `https://huggingface.co/datasets/therajasekhar/india-public-courts/resolve/main/data/courts.parquet` | Open Indian court complex directory metadata | `CC-BY-4.0` | `true` | Domain allowlist + `verify-gate` |
+| **Supreme Court Cause Lists** (`sci_cause_lists`) | `https://sci.gov.in` | Official Supreme Court daily & weekly cause list schedules (`cause_lists`) | `CC0-1.0` | `true` | Domain allowlist + `robots.txt` respected + `verify-gate` |
+| **LeCNet Citation Graph** (`lecnet_citations`) | `https://zenodo.org/records/16490538` | Indian Supreme Court precedent citation graph benchmark | `CC-BY-4.0` | `true` | **Unpinned** (Zenodo record URL; no `archive_sha256`/`file_sha256`) + domain allowlist + `verify-gate` |
+| **India Public Courts Directory** (`india_public_courts`) | `https://huggingface.co/datasets/therajasekhar/india-public-courts/resolve/main/data/courts.parquet` | Open Indian court complex directory metadata | `CC-BY-4.0` | `true` | Commit revision + `sha256` pinned + `verify-gate` |
 
-*(The 5 `vaquill_*` rows — `vaquill_open_india_law` umbrella plus `vaquill_central_legislation`, `vaquill_state_legislation`, `vaquill_regulators`, and `vaquill_tribunals` — together with the other 18 rows account for all **23** entries in `mcp/nyaya/ingest/data/sources.lock.yaml`.)*
+*(The 5 `vaquill_*` entries — `vaquill_open_india_law` umbrella plus `vaquill_central_legislation`, `vaquill_state_legislation`, `vaquill_regulators`, and `vaquill_tribunals` — together with the other 12 active rows account for all **17** enabled entries.)*
+
+### Disabled Sources (`enabled: false` — 6 Entries, Not Currently Ingested)
+
+| Source (`id`) | URI | License (`SPDX`) | `commercial_safe` | Reason Disabled in `sources.lock.yaml` |
+|---|---|---|---|---|
+| **PRS Legislative Research** (`prs_2026_delta`) | `https://prsindia.org/files/bills_acts/acts_parliament/2026/prs_2026_delta.json` | `CC-BY-4.0` | `true` | Upstream `prs_2026_delta.json` endpoint returns HTTP 404 (not published by PRS). Criminal concordance (`148` mappings) is maintained in checked-in `criminal_concordance.yaml`. |
+| **India Code Digital Repository** (`indiacode_central_acts`) | `https://indiacode.nic.in/handle/123456789/1362` | `CC0-1.0` (s. 52(1)(q)(ii)) | `true` | DSpace HTML landing page (not JSON API) and repeatedly times out from CI runners. Tax concordance (`33` `ITAct1961↔ITAct2025` mappings) is maintained in checked-in `tax_concordance.yaml`. |
+| **Supreme Court e-SCR** (`escr_judgments`) | `https://digiscr.sci.gov.in/api/v1/judgments` | `CC-BY-4.0` (s. 52(1)(q)(iv)) | `true` | `digiscr.sci.gov.in/api/v1/judgments` does not resolve in DNS (`NXDOMAIN`). |
+| **Justice Hub / KHOJ** (`justicehub_khoj`) | `https://justicehub.in/dataset/khoj-high-court-judges` | `CC-BY-4.0` | `true` | CKAN HTML dataset page (not a direct JSON resource endpoint). |
+| **NCDRC & Consumer Commissions** (`ncdrc_jagriti`) | `https://ncdrc.nic.in` | `IN-S52-1-q` | `true` | Unwired portal; e-Jagriti search requires CAPTCHA (zero-CAPTCHA-bypass). Marked `directory_only_upstream_captcha`. |
+| **The Gazette of India (e-Gazette)** (`egazette_rules`) | `https://egazette.gov.in` | `IN-S52-1-q` | `true` | Unwired e-Gazette crawler in CLI sync (parser exists for pre-staged records only). |
 
 ### Non-Commercial Filtering (`NYAYA_COMMERCIAL_SAFE_ONLY`)
 
@@ -131,7 +143,9 @@ build or publish.
 - **OCR is enabled by default (`NYAYA_ENABLE_OCR=true`)** using permissive
   Apache-2.0 backends (`tesseract` CLI or `rapidocr_onnxruntime`), strictly
   bounded to **15 pages per request** (`MAX_OCR_PAGES_PER_REQUEST = 15`: first
-  10 + last 5 pages with `page_start`/`page_end` pagination hint). Set
+  10 + last 5 pages with `page_start`/`page_end` pagination hint). Scanned PDFs
+  exceeding the 15-page OCR bound fail closed to metadata-only so un-scanned
+  pages cannot bypass publication-ban verification. Set
   `NYAYA_ENABLE_OCR=false` to disable.
 - Only the optional `/preview/turn` native OpenAI-compatible preview endpoint
   (`mcp/nyaya/preview/`) forwards queries to a configured LLM endpoint
@@ -147,20 +161,31 @@ Every ingestion run must pass 8 hard-fail suites before producing `gate-pass.jso
 
 1. `check_amendments`: Contiguous Constitutional Amendments 1–106 with golden
    date/article assertions (e.g., 42nd=1976, 99th=`struck_down`, 106th=2023).
-2. `check_concordance`: Referential integrity and anti-collapse checks across
-   IPC↔BNS, CrPC↔BNSS, and IEA↔BSA (**148** criminal mappings, plus 39 mandatory
-   golden pairs) alongside **33** `ITAct1961↔ITAct2025` tax mappings.
+2. `check_concordance`: Anti-collapse invariants (`<= 12` IPC sections mapped to
+   any single BNS section, and `<= 12` ITAct1961 sections mapped to any single
+   ITAct2025 section), **39** mandatory golden criminal pairs across IPC↔BNS (20),
+   CrPC↔BNSS (11), and IEA↔BSA (8), and **33** mandatory golden
+   `ITAct1961↔ITAct2025` tax pairs (enforced by default on YAML checks and
+   non-delta DB runs in `mcp/nyaya/ingest/gate.py`).
 3. `check_invalidations`: Landmark judicial invalidations (struck-down /
    read-down / abeyance) are present with the expected `effect`.
-4. `check_coverage_and_non_truncation`: Completeness floors and `>500 KB`
-   non-truncation checks (*Kesavananda Bharati*, *Puttaswamy*).
-5. `check_extraction_quality`: Rejects HTML 404/error placeholders masquerading
-   as PDFs, non-UTF-8 text, and missing `text_sha256`.
+4. `check_coverage_and_non_truncation`: Completeness floors, FTS5 sync checks,
+   citation-edge validity, and `500,000`-**character** non-truncation floors
+   (`--strict` only) for *Kesavananda Bharati* (`AIR 1973 SC 1461`) and
+   *Puttaswamy* (`(2017) 10 SCC 1`).
+5. `check_extraction_quality`: Rejects HTML/404/JSON error placeholders
+   masquerading as extracted text, decoded strings with printable character
+   ratio `< 0.90`, and missing `text_sha256`.
 6. `check_licensing_and_provenance`: Rejects `terms_status="red"`, unknown/copyleft
-   SPDX tags, missing provenance, NC mis-tagging, and reporter headnotes.
+   SPDX tags, missing provenance, NC mis-tagging, and qualified commercial
+   headnote signatures (`SCC OnLine Headnote/Editorial/Digest/Copyright/Summary/Disclaimer/:`,
+   `Manupatra`, `AIR Headnote`).
 7. `check_statutory_exclusions`: Blocks any row flagged by `check_publication_ban()`.
 8. `check_owasp_llm01`: Verifies zero raw controls, BiDi overrides, Unicode Tags,
    or unescaped `</corpus_text>` tags in indexed chunks.
+
+*(When `lancedb/` or `--baseline-manifest` is supplied, `verify-gate` also runs
+`check_lance_tables` and `check_baseline_regression`.)*
 
 ## Banned Sources & Copyleft Dependencies
 

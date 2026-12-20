@@ -188,11 +188,15 @@ def register(mcp: Any) -> None:
     @mcp.tool(
         name="search_judgments",
         description=(
-            "Multi-facet search across Indian Supreme Court (38k+), 25 High Courts (20.7M+), "
-            "24 Tribunals & Consumer Commissions (NCLT, NCLAT, NCDRC, ITAT, NGT, SAT, etc.), and DDL District Courts (81M metadata). "
+            "Multi-facet search across Indian Supreme Court (48k+), 25 High Courts (~20.9M), "
+            "24 Tribunals & Consumer Commissions (NCLT, NCLAT, NCDRC, ITAT, NGT, SAT, etc.), and DDL District Courts (~80.9M metadata). "
             "Supports authority-weighted sorting for a target forum via binding_for_court, automatic "
             "IPC<->BNS / CrPC<->BNSS / IEA<->BSA pari-materia expansion via include_equivalent_provisions=True, "
-            "bench-strength filtering, and commercial_safe_only enforcement."
+            "bench-strength filtering, and commercial_safe_only enforcement. "
+            "Parquet cold-tier searches require court_tier='high_court'|'district_court'|'tribunal' "
+            "(court_tier='all' searches indexed hot tiers only) and partition-narrowing filters "
+            "(High Court: court, state, cnr, or <=5-year window; District Court: state, cnr, or <=5-year window; "
+            "free-text act/judge/party filters do not prune partitions)."
         ),
         annotations={
             "readOnlyHint": True,

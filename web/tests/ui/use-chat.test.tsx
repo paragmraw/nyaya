@@ -191,4 +191,23 @@ describe("useChat", () => {
     expect(result.current.error).toBeNull();
     expect(window.sessionStorage.getItem(STORAGE_KEY)).toBeNull();
   });
+
+  it("forwards optional commercialSafeOnly flag to POST /preview/turn", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      makeSseResponse([
+        ["token", { content: "Filtered answer" }],
+        ["done", {}],
+      ]),
+    );
+    globalThis.fetch = fetchMock;
+
+    const { result } = renderHook(() => useChat());
+    await act(async () => {
+      await result.current.send("Check Article 21", { commercialSafeOnly: true });
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body ?? "{}")) as Record<string, unknown>;
+    expect(body.commercial_safe_only).toBe(true);
+  });
 });

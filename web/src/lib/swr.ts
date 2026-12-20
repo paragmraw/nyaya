@@ -6,11 +6,7 @@ import {
   buildQuery,
   type ActsQuery,
   type ActsResponse,
-  type AnalyticsQuery,
-  type AnalyticsResponse,
   type CorpusStatusResponse,
-  type JudgmentsQuery,
-  type JudgmentsResponse,
   type ToolsResponse,
 } from "./api";
 import corpusStatsFile from "@/data/corpus-stats.json";
@@ -39,22 +35,6 @@ export function useCorpusStatus() {
 export function useActs(params?: ActsQuery, fallbackData?: ActsResponse) {
   const key = `/api/acts${buildQuery(params)}`;
   return useSWR<ActsResponse>(key, () => api.acts(params), {
-    ...SWR_OPTS,
-    fallbackData,
-  });
-}
-
-export function useJudgments(params?: JudgmentsQuery, fallbackData?: JudgmentsResponse) {
-  const key = `/api/judgments${buildQuery(params)}`;
-  return useSWR<JudgmentsResponse>(key, () => api.judgments(params), {
-    ...SWR_OPTS,
-    fallbackData,
-  });
-}
-
-export function useAnalytics(params?: AnalyticsQuery, fallbackData?: AnalyticsResponse) {
-  const key = `/api/analytics${buildQuery(params)}`;
-  return useSWR<AnalyticsResponse>(key, () => api.analytics(params), {
     ...SWR_OPTS,
     fallbackData,
   });

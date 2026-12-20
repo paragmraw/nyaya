@@ -78,7 +78,8 @@ jobs:
             echo "::notice::Fixture mode enabled; syncing locally without bucket publish."
             uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" "${EXTRA_ARGS[@]}" | tee "$SUMMARY_JSON"
           elif [ "${#MISSING_SECRETS[@]}" -gt 0 ]; then
-            echo "::notice::Missing Railway Bucket secrets (${MISSING_SECRETS[*]}); syncing locally without bucket upload."
+            echo "::warning::Missing Railway Bucket secrets (${MISSING_SECRETS[*]}); syncing locally without bucket upload."
+            unset NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME NYAYA_BUCKET_ACCESS_KEY_ID NYAYA_BUCKET_SECRET_ACCESS_KEY
             uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" "${EXTRA_ARGS[@]}" | tee "$SUMMARY_JSON"
           else
             uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" --publish-bucket "${EXTRA_ARGS[@]}" | tee "$SUMMARY_JSON"
@@ -86,6 +87,7 @@ jobs:
 
           python3 - "$SUMMARY_JSON" "$INPUT_DRY_RUN" <<'PY'
           import json
+          import math
           import os
           import pathlib
           import sys
@@ -101,6 +103,13 @@ jobs:
               else [(str(i), str(e)) for i, e in enumerate(raw_errors)]
           )
           published = bool(summary.get("published"))
+          succeeded_count = sum(1 for count in by_forum.values() if int(count or 0) > 0)
+          failed_forums = {str(forum) for forum, _ in error_items}
+          all_forums = {str(forum) for forum in by_forum.keys()} | failed_forums
+          total_portals = len(all_forums)
+          failed_count = len(failed_forums)
+          majority_failed = total_portals > 0 and failed_count * 2 > total_portals
+          required_ok = math.ceil(total_portals / 2) if total_portals > 0 else 0
 
           for forum, msg in error_items:
               print(f"::warning::Cause list portal error ({forum}): {msg}")
@@ -110,6 +119,7 @@ jobs:
               lines = [
                   "## Daily Cause List Refresh",
                   f"- **Total entries:** `{total_entries}`",
+                  f"- **Portals succeeded:** `{succeeded_count}/{total_portals}` (`{failed_count}` failed)",
                   f"- **Published to bucket:** `{published}`",
                   "",
                   "| Forum | Entries |",
@@ -127,4 +137,19 @@ jobs:
           if not dry_run and total_entries == 0:
               print("::error::Zero total cause-list entries collected on non-dry-run.", file=sys.stderr)
               sys.exit(1)
+          if not dry_run and majority_failed:
+              print(
+                  f"::error::Majority of cause-list portals failed ({failed_count}/{total_portals} failed; "
+                  f"only {succeeded_count} succeeded, expected >= {required_ok}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
           PY
+
+      - name: Upload cause-list diagnostic summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cause-list-summary
+          path: ${{ runner.temp }}/nyaya-cause-lists/work/cause-list-summary.json
+          if-no-files-found: ignore

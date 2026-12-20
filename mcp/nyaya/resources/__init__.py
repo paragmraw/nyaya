@@ -1,4 +1,4 @@
-"""MCP v2.1 9 ``nyaya://`` resources and resource templates."""
+"""MCP v2.2 9 ``nyaya://`` resources and resource templates."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def read_corpus_status() -> str:
 
 
 def read_statutes() -> str:
-    """nyaya://statutes -> Compact index of all indexed Central/State/UT Acts & Regulators."""
+    """nyaya://statutes -> Compact index of indexed Central/State/UT Acts & Regulators (capped at limit=200)."""
     res = browse_statute(act=None, limit=200)
     return res.model_dump_json(indent=2)
 
@@ -131,7 +131,7 @@ def read_fir_portals() -> str:
 
 
 def register(mcp: Any) -> None:
-    """Register the 9 canonical ``nyaya://`` MCP v2.1 resources and templates."""
+    """Register the 9 canonical ``nyaya://`` MCP v2.2 resources and templates."""
 
     @mcp.resource(
         "nyaya://corpus/status",
@@ -149,7 +149,8 @@ def register(mcp: Any) -> None:
         "nyaya://statutes",
         name="All indexed statutes & regulators",
         description=(
-            "Compact index of all 37 Central+State/UT jurisdictions & 12 Regulators "
+            "Compact index of Central+State/UT jurisdictions & Regulators "
+            "(capped at limit=200 entries; use browse_statute with offset to paginate further) "
             "(short_name, full_name, jurisdiction, year, status, provision_count, provenance)."
         ),
         mime_type="application/json",

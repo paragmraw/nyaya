@@ -8,7 +8,7 @@ from typing import Any
 
 from ..exceptions import InvalidFilter, NyayaError
 from ..limits import MAX_FILTER_LENGTH, validate_text_length
-from ..models import BatchProvisionsResponse, ProvisionResponse, StatutoryLink
+from ..models import BatchProvisionsResponse, PointInTimeMeta, ProvisionResponse, StatutoryLink
 from ..storage import get_backend
 from ._error import structured_errors
 from ._util import (
@@ -146,6 +146,7 @@ def get_provisions_batch(
         raw_text = rec.text
         validity = rec.validity
         pit_payload: dict[str, Any] | None = None
+        as_of_meta: PointInTimeMeta | None = None
 
         if as_of_date is not None:
             raw_text, validity, pit_payload = apply_point_in_time(
@@ -154,6 +155,7 @@ def get_provisions_batch(
                 as_of_date,
                 commercial_safe_only=cs_only,
             )
+            as_of_meta = PointInTimeMeta.model_validate(pit_payload)
 
         framed_links: list[StatutoryLink] = []
         for link in rec.top_links[:15]:
@@ -190,9 +192,11 @@ def get_provisions_batch(
             validity=validity,
             top_links=framed_links,
             provenance=rec.provenance,
+            as_of_meta=as_of_meta,
         )
         item_dict = prov_resp.model_dump(mode="json")
         if pit_payload is not None:
+            # Retain legacy `point_in_time` key alongside canonical `as_of_meta`.
             item_dict["point_in_time"] = pit_payload
         results.append(item_dict)
 

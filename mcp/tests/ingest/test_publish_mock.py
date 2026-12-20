@@ -236,8 +236,9 @@ def test_publish_merge_baseline_approach_a_preserves_untouched_datasets_and_tabl
         uploaded_lance_tables=["sc_chunks", "hc_hot_chunks"],
         delta_mode=True,
     )
-    assert migrated.lancedb_tables["cad_debates"] == "lancedb"
+    assert migrated.lancedb_tables["cad_debates"] == "releases/v2026.11.01/lancedb"
     assert migrated.lancedb_tables["sc_chunks"] == "releases/v2026.12.07/lancedb"
+    assert all(p.startswith("releases/") and p.endswith("/lancedb") for p in migrated.lancedb_tables.values())
 
     report = run_quality_gate(
         tmp_path,
@@ -568,5 +569,229 @@ def test_merge_release_manifest_replaces_hc_decade_when_year_max_advances() -> N
     assert len(hc_parts) == 1
     assert hc_parts[0].year_max == 2026
     assert merged.datasets["high_court"].row_count == 125
+
+
+def test_merge_release_manifest_carries_forward_core_sqlite_and_normalizes_mixed_lance_prefixes() -> None:
+    from nyaya.ingest.publish import merge_release_manifest
+    from nyaya.storage.manifest import CorpusManifest, DatasetManifest, PartitionEntry
+
+    # Case 1: legacy v2.0 baseline (no release_tag, no lancedb_prefix, no lancedb_tables),
+    # with partition s3_keys carrying releases/corpus-v2026.12.01-v22/...
+    legacy_baseline = CorpusManifest(
+        release_tag=None,
+        lancedb_prefix=None,
+        lancedb_tables={},
+        core_sqlite={
+            "s3_key": "releases/corpus-v2026.12.01-v22/nyaya-core.sqlite.zst",
+            "url": "https://github.com/paragmraw/nyaya/releases/download/corpus-v2026.12.01-v22/nyaya-core.sqlite.zst",
+            "public_url": "https://github.com/paragmraw/nyaya/releases/download/corpus-v2026.12.01-v22/nyaya-core.sqlite.zst",
+            "sha256": "e" * 64,
+            "bytes": 75_766_402,
+        },
+        datasets={
+            "district_court": DatasetManifest(
+                license_spdx="CC-BY-NC-SA-4.0",
+                commercial_safe=False,
+                terms_status="non_commercial_only",
+                row_count=100,
+                partitions=[
+                    PartitionEntry(
+                        state_code="MH",
+                        year_min=2015,
+                        year_max=2015,
+                        rows=100,
+                        s3_key="releases/corpus-v2026.12.01-v22/parquet/district_court/state=MH/year=2015.parquet",
+                        public_url="https://github.com/paragmraw/nyaya/releases/download/corpus-v2026.12.01-v22/dc.parquet",
+                        sha256="a" * 64,
+                    )
+                ],
+            )
+        },
+    )
+    cand = CorpusManifest(datasets={})
+    merged = merge_release_manifest(
+        cand,
+        legacy_baseline,
+        tag="corpus-v2026.12.20-34",
+        uploaded_lance_tables=["sc_chunks", "hc_hot_chunks"],
+        delta_mode=False,
+    )
+    assert merged.core_sqlite == legacy_baseline.core_sqlite
+    assert merged.lancedb_tables["sc_chunks"] == "releases/corpus-v2026.12.20-34/lancedb"
+    assert merged.lancedb_tables["hc_hot_chunks"] == "releases/corpus-v2026.12.20-34/lancedb"
+    for untouched in ("state_acts_regulators", "core_provisions", "tribunal_chunks", "cad_debates"):
+        assert merged.lancedb_tables[untouched] == "releases/corpus-v2026.12.01-v22/lancedb"
+    assert all(p.startswith("releases/") and p.endswith("/lancedb") for p in merged.lancedb_tables.values())
+
+    # Case 2: already-mixed baseline like corpus-v2026.12.20-33
+    mixed_baseline = CorpusManifest(
+        release_tag="corpus-v2026.12.20-33",
+        lancedb_prefix="releases/corpus-v2026.12.20-33/lancedb",
+        lancedb_tables={
+            "sc_chunks": "releases/corpus-v2026.12.20-33/lancedb",
+            "hc_hot_chunks": "releases/corpus-v2026.12.20-33/lancedb",
+            "state_acts_regulators": "lancedb",
+            "core_provisions": "lancedb",
+            "tribunal_chunks": "lancedb",
+            "cad_debates": "lancedb",
+        },
+        datasets={},
+    )
+    fixed = merge_release_manifest(
+        cand,
+        mixed_baseline,
+        tag="corpus-v2026.12.21-35",
+        uploaded_lance_tables=["sc_chunks", "hc_hot_chunks"],
+        delta_mode=True,
+    )
+    assert fixed.lancedb_tables["sc_chunks"] == "releases/corpus-v2026.12.21-35/lancedb"
+    for untouched in ("state_acts_regulators", "core_provisions", "tribunal_chunks", "cad_debates"):
+        assert fixed.lancedb_tables[untouched] == "releases/corpus-v2026.12.20-33/lancedb"
+    assert "lancedb" not in fixed.lancedb_tables.values()
+
+
+def test_merge_release_manifest_strips_private_hf_urls_and_caches_probe() -> None:
+    from nyaya.ingest.publish import merge_release_manifest
+    from nyaya.storage.manifest import CorpusManifest, DatasetManifest, PartitionEntry
+
+    hf_base = "https://huggingface.co/datasets/nyaya-mcp/corpus/resolve/main/releases/corpus-v2026.12.01-v22"
+    gh_url = "https://github.com/paragmraw/nyaya/releases/download/corpus-v2026.12.01-v22/sc.parquet"
+    baseline = CorpusManifest(
+        release_tag="corpus-v2026.12.01-v22",
+        core_sqlite={
+            "s3_key": "releases/corpus-v2026.12.01-v22/nyaya-core.sqlite.zst",
+            "url": f"{hf_base}/nyaya-core.sqlite.zst",
+            "public_url": f"{hf_base}/nyaya-core.sqlite.zst",
+            "sha256": "d" * 64,
+        },
+        datasets={
+            "district_court": DatasetManifest(
+                license_spdx="CC-BY-NC-SA-4.0",
+                commercial_safe=False,
+                terms_status="non_commercial_only",
+                row_count=200,
+                partitions=[
+                    PartitionEntry(
+                        state_code="MH",
+                        year_min=2015,
+                        year_max=2015,
+                        rows=100,
+                        s3_key="releases/corpus-v2026.12.01-v22/parquet/district_court/state=MH/year=2015.parquet",
+                        public_url=f"{hf_base}/parquet/district_court/state=MH/year=2015.parquet",
+                        sha256="a" * 64,
+                    ),
+                    PartitionEntry(
+                        state_code="DL",
+                        year_min=2015,
+                        year_max=2015,
+                        rows=100,
+                        s3_key="releases/corpus-v2026.12.01-v22/parquet/district_court/state=DL/year=2015.parquet",
+                        public_url=f"{hf_base}/parquet/district_court/state=DL/year=2015.parquet",
+                        sha256="b" * 64,
+                    ),
+                ],
+            ),
+            "supreme_court": DatasetManifest(
+                license_spdx="CC-BY-4.0",
+                row_count=50,
+                partitions=[
+                    PartitionEntry(
+                        court_code="SCI",
+                        rows=50,
+                        s3_key="releases/corpus-v2026.12.01-v22/parquet/supreme_court/sc_metadata.parquet",
+                        public_url=gh_url,
+                        sha256="c" * 64,
+                    )
+                ],
+            ),
+        },
+    )
+
+    # Without a probe, unverified HF URLs are stripped by default; non-HF URLs stay.
+    stripped_default = merge_release_manifest(
+        CorpusManifest(datasets={}),
+        baseline,
+        tag="corpus-v2026.12.21-35",
+        delta_mode=True,
+    )
+    assert all(p.public_url is None for p in stripped_default.datasets["district_court"].partitions)
+    assert stripped_default.datasets["supreme_court"].partitions[0].public_url == gh_url
+    assert stripped_default.core_sqlite is not None
+    assert stripped_default.core_sqlite["sha256"] == "d" * 64
+    assert stripped_default.core_sqlite["url"] is None
+    assert stripped_default.core_sqlite["public_url"] is None
+
+    # Probe returning False (401) is memoized per HF dataset+ref prefix (1 call for 2 shards + core_sqlite).
+    probed_urls: list[str] = []
+
+    def _deny_probe(url: str) -> bool:
+        probed_urls.append(url)
+        return False
+
+    stripped_probed = merge_release_manifest(
+        CorpusManifest(datasets={}),
+        baseline,
+        tag="corpus-v2026.12.21-35",
+        delta_mode=True,
+        public_url_probe=_deny_probe,
+    )
+    assert len(probed_urls) == 1
+    assert all(p.public_url is None for p in stripped_probed.datasets["district_court"].partitions)
+
+    # Probe returning True keeps verified public HF URLs.
+    kept_verified = merge_release_manifest(
+        CorpusManifest(datasets={}),
+        baseline,
+        tag="corpus-v2026.12.21-35",
+        delta_mode=True,
+        public_url_probe=lambda _url: True,
+    )
+    assert all(
+        (p.public_url or "").startswith("https://huggingface.co/")
+        for p in kept_verified.datasets["district_court"].partitions
+    )
+    assert kept_verified.core_sqlite is not None
+    assert (kept_verified.core_sqlite["public_url"] or "").startswith("https://huggingface.co/")
+
+
+def test_publish_release_refuses_null_core_sqlite_in_delta_and_private_hf_base_url(
+    tmp_path: Path,
+) -> None:
+    from nyaya.storage.manifest import CorpusManifest
+
+    bundle = create_mini_ingest_input()
+    build_lance_fts_tables(tmp_path / "lancedb", input_data=bundle)
+    build_compacted_parquets(tmp_path, input_data=bundle)
+    baseline_no_sqlite = CorpusManifest(
+        release_tag="corpus-v2026.12.01-v22",
+        core_sqlite=None,
+        datasets={},
+    )
+    report = run_quality_gate(tmp_path, baseline_manifest=baseline_no_sqlite, delta_mode=True)
+    assert report.passed
+
+    bucket_client = InMemoryUploadClient()
+    with pytest.raises(PublishGateError, match="core_sqlite=null"):
+        publish_release(
+            tmp_path,
+            tag="corpus-v2026.12.21-35",
+            target="railway-bucket",
+            bucket_client=bucket_client,
+            baseline_manifest=baseline_no_sqlite,
+            merge_baseline=True,
+            delta_mode=True,
+        )
+    assert bucket_client.uploads == {}
+
+    with pytest.raises(PublishGateError, match="Hugging Face"):
+        publish_release(
+            tmp_path,
+            tag="corpus-v2026.12.21-35",
+            target="railway-bucket",
+            bucket_client=bucket_client,
+            public_base_url="https://huggingface.co/datasets/nyaya-mcp/corpus/resolve/main",
+            public_url_probe=lambda _u: False,
+        )
+    assert bucket_client.uploads == {}
 
 

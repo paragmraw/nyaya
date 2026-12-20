@@ -13,6 +13,7 @@ import yaml
 from pydantic import ValidationError
 
 from nyaya.ingest.fetchers.http import SafeHttpFetcher, SecurityError
+from nyaya.ingest.fetchers.research_packs import DDL_BANNED_DEMOGRAPHIC_COLUMNS
 from nyaya.ingest.lockfile import (
     DEFAULT_LOCKFILE_PATH,
     Lockfile,
@@ -58,6 +59,14 @@ def test_real_checked_in_sources_lockfile_is_valid() -> None:
     assert ddl.terms_status == "non_commercial_only"
     assert "predicted_religion" in ddl.drop_columns
     assert "predicted_caste" in ddl.drop_columns
+    assert "defendant_caste" in ddl.drop_columns
+    assert "petitioner_caste" in ddl.drop_columns
+    assert len(ddl.drop_columns) == 8
+    assert set(ddl.drop_columns) == set(DDL_BANNED_DEMOGRAPHIC_COLUMNS)
+    assert ddl.archive_sha256 is None  # documented as unpinned mutable Dropbox share
+
+    cad = by_id["cad_debates"]
+    assert not cad.file_sha256  # documented as unpinned archive_item_ids only
 
     assert "ildc" in by_id
     ildc = by_id["ildc"]

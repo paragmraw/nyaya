@@ -40,7 +40,7 @@ Default hybrid ONNX semantic search, 15-page bounded OCR by default, `80.9M+` DD
   - Added [`DATA_LICENSE.md`](DATA_LICENSE.md) documenting `Apache-2.0` code vs. `CC-BY-NC-SA-4.0` hosted `nyaya-corpus` bundle vs. `CC-BY-4.0` commercial-safe subset (`NYAYA_COMMERCIAL_SAFE_ONLY=1`); expanded `sources.lock.yaml` to 23 pinned entries; added `cad_debates`, `cause_lists`, `populated_tribunals`, `retrieval_mode`, and `licensing` metadata to `CorpusStatusResponse` (`mcp/nyaya/models.py`, `sqlite_store.py`, `storage/__init__.py`).
 
 ### Changed
-- **Version Standardization (`2.2.0`):** Bumped version `2.1.0` -> `2.2.0` across `mcp/nyaya/__init__.py`, `chat/nyaya_chat/__init__.py`, `web/package.json`, `web/package-lock.json`, `mcp/nyaya/models.py`, and `web/src/lib/site.ts`, and synced `web/` to `corpus-v2026.12.01-v22`.
+- **Version Standardization (`2.2.0`):** Bumped version `2.1.0` -> `2.2.0` across `mcp/nyaya/__init__.py`, `chat/nyaya_chat/__init__.py` *(subsequently removed in v2.2.0 cleanup)*, `web/package.json`, `web/package-lock.json`, `mcp/nyaya/models.py`, and `web/src/lib/site.ts`, and synced `web/` to `corpus-v2026.12.01-v22`.
 - **Default Runtime & Infra Config:** Flipped `Settings.enable_ocr` and `Settings.hybrid_search` defaults to `True` in `mcp/nyaya/config.py`, `Dockerfile`, `.railway/railway.ts`, and `.env.example` (documenting `FASTEMBED_CACHE_PATH`).
 - **CI Workflows:** Hardened `license-hygiene` in `.github/workflows/security.yml` (`DATA_LICENSE.md` + `sources.lock.yaml` NC checks).
 

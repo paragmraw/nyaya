@@ -324,9 +324,12 @@ def test_compute_embeddings_float32_and_fts_degradation_when_vector_missing(
         tbl = store32._open_table(CORE_PROVISIONS_TABLE)
         vec_field = tbl.schema.field("vector")
         assert pa.types.is_float32(vec_field.type.value_type)
-        assert vec_field.type.list_size == 256
+        assert vec_field.type.list_size == 384
     finally:
         store32.close()
+
+    # Default HashedNgramEmbeddingProvider dim matches 384-dim LanceDB tables
+    assert HashedNgramEmbeddingProvider().dim == 384
 
     # 3. Offline FastEmbed without cached ONNX model returns is_available() == False without downloading
     empty_cache = tmp_path / "empty_fe_cache"

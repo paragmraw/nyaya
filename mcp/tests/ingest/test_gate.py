@@ -21,6 +21,7 @@ from nyaya.ingest.fetchers.official_statutes import (
     load_concordance_yaml,
     load_invalidations_yaml,
 )
+from nyaya.ingest.fetchers.tribunals_regulators import load_tax_concordance_yaml
 from nyaya.ingest.gate import (
     check_amendments,
     check_concordance,
@@ -46,6 +47,11 @@ def test_real_checked_in_curated_yaml_tables_pass_gate() -> None:
     concordance = load_concordance_yaml()
     res_conc = check_concordance(concordance)
     assert res_conc.passed, f"Concordance check failed: {res_conc.errors}"
+
+    tax_concordance = load_tax_concordance_yaml()
+    assert len(tax_concordance) == 33
+    res_conc_full = check_concordance()
+    assert res_conc_full.passed, f"Full criminal+tax concordance check failed: {res_conc_full.errors}"
 
     invalidations = load_invalidations_yaml()
     res_inval = check_invalidations(invalidations)
@@ -120,6 +126,88 @@ def test_negative_mutations_on_concordance() -> None:
     res_col = check_concordance(mut_collapse)
     assert not res_col.passed
     assert any("collapse" in err.lower() or "303" in err for err in res_col.errors)
+
+
+def test_negative_mutations_on_tax_concordance(tmp_path: Path) -> None:
+    criminal = load_concordance_yaml()
+    tax = load_tax_concordance_yaml()
+    combined = [*criminal, *tax]
+
+    # Passing criminal-only rows explicitly stays compatible (no tax rows present)
+    assert check_concordance(criminal).passed
+    # Requiring tax rows against criminal-only input fails
+    res_req_tax = check_concordance(criminal, require_tax=True)
+    assert not res_req_tax.passed
+    assert any("ITAct1961" in err for err in res_req_tax.errors)
+
+    # 1. Corrupt ITAct1961 s.43B -> ITAct2025 s.34 (instead of s.37)
+    mut_43b = copy.deepcopy(combined)
+    for m in mut_43b:
+        if m["old_act"] == "ITAct1961" and str(m["old_ref"]) == "43B":
+            m["new_ref"] = "34"
+            m["new_base_ref"] = "34"
+    res_43b = check_concordance(mut_43b)
+    assert not res_43b.passed
+    assert res_43b.rule_id == "GATE_CONCORDANCE"
+    assert any("43B" in err for err in res_43b.errors)
+
+    # 2. Missing golden tax pair ITAct1961 s.194C
+    mut_missing = [
+        m for m in copy.deepcopy(combined)
+        if not (m["old_act"] == "ITAct1961" and str(m["old_ref"]) == "194C")
+    ]
+    res_missing = check_concordance(mut_missing)
+    assert not res_missing.passed
+    assert any("194C" in err for err in res_missing.errors)
+
+    # 3. Wrong new_act on ITAct1961 s.4
+    mut_act = copy.deepcopy(combined)
+    for m in mut_act:
+        if m["old_act"] == "ITAct1961" and str(m["old_ref"]) == "4":
+            m["new_act"] = "BNS"
+    res_act = check_concordance(mut_act)
+    assert not res_act.passed
+    assert any("new_act" in err and "4" in err for err in res_act.errors)
+
+    # 4. Anti-collapse violation: >12 ITAct1961 sections collapsing onto ITAct2025 s.393
+    mut_collapse = copy.deepcopy(combined)
+    for idx in range(1, 14):
+        mut_collapse.append(
+            {
+                "old_act": "ITAct1961",
+                "old_act_id": "it-act-1961",
+                "old_ref": f"194X{idx}",
+                "new_act": "ITAct2025",
+                "new_act_id": "it-act-2025",
+                "new_ref": "393(1)",
+                "new_base_ref": "393",
+                "mapping_type": "many_to_one",
+                "substantive_delta": "corrupted collapse",
+                "verified_by": "corrupted",
+            }
+        )
+    res_col = check_concordance(mut_collapse)
+    assert not res_col.passed
+    assert any("collapse" in err.lower() and "393" in err for err in res_col.errors)
+
+    # 5. Full gate on SQLite DB detects deletion of tax concordance rows
+    bundle = create_mini_ingest_input()
+    build_sqlite_core(tmp_path / "nyaya-core.sqlite", input_data=bundle)
+    build_lance_fts_tables(tmp_path / "lancedb", input_data=bundle)
+    build_compacted_parquets(tmp_path, input_data=bundle)
+
+    con = sqlite3.connect(tmp_path / "nyaya-core.sqlite")
+    try:
+        con.execute("DELETE FROM concordance WHERE old_doc_id = 'it-act-1961:43B'")
+        con.commit()
+    finally:
+        con.close()
+
+    rep = run_quality_gate(tmp_path, write_gate_pass=False)
+    assert not rep.passed
+    conc_suite = next(r for r in rep.results if r.rule_id == "GATE_CONCORDANCE")
+    assert not conc_suite.passed
+    assert any("ITAct1961 43B" in err for err in conc_suite.errors)
 
 
 def test_negative_mutations_on_landmark_truncation_html_licensing_ban_and_owasp() -> None:

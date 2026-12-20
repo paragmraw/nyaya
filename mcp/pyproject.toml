@@ -43,6 +43,10 @@ ingest = [
     "lxml>=6.1.0,<7",
     "boto3>=1.35,<2",
 ]
+# Note on optional OCR (M11): `rapidocr_onnxruntime` (Apache-2.0) is lazily
+# imported by `nyaya.ingest.extract.ocr.RapidOcrEngine` when user-installed,
+# and is intentionally NOT declared as a dependency extra or pinned in `uv.lock`
+# (the slim container image ships system `tesseract-ocr` instead).
 dev = [
     "pytest>=9.0.3,<10",
     "pytest-asyncio>=0.25,<1.5",

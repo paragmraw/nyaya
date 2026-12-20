@@ -119,7 +119,10 @@ def rank_judgment_cards(
     ]
 
     if sort_by == "date_desc":
-        stamped.sort(key=lambda c: (c.decision_date or "", rrf_scores.get(c.case_id, 0.0)), reverse=True)
+        stamped.sort(
+            key=lambda c: (str(c.decision_date) if c.decision_date else "", rrf_scores.get(c.case_id, 0.0)),
+            reverse=True,
+        )
     elif sort_by == "date_asc":
         stamped.sort(key=lambda c: (str(c.decision_date or "9999-99-99"), -rrf_scores.get(c.case_id, 0.0)))
     elif sort_by == "bench_strength_desc":

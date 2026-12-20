@@ -2,7 +2,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CorpusTable from "@/components/CorpusTable";
-import { CURATED } from "@/lib/data";
+import { BASELINE_COUNTS, CURATED } from "@/lib/data";
 
 describe("CorpusTable", () => {
   const originalScrollIntoView = Element.prototype.scrollIntoView;
@@ -91,5 +91,28 @@ describe("CorpusTable", () => {
 
     expect(Element.prototype.scrollIntoView).toHaveBeenCalledTimes(1);
     expect(screen.getByText("2099-01-15")).toBeInTheDocument();
+  });
+
+  it("renders live counts instead of stale curated strings when counts prop is passed", () => {
+    render(
+      <CorpusTable
+        acts={[]}
+        counts={{
+          ...BASELINE_COUNTS,
+          sc_judgments: 48147,
+          hc_judgments: 20910204,
+          tribunal_orders: 813215,
+          district_court_records: 80935944,
+          regulators: 12152,
+          populated_tribunals: 15,
+          tribunals: 24,
+        }}
+      />,
+    );
+
+    expect(screen.getByText(/48,147 judgments/)).toBeInTheDocument();
+    expect(screen.getByText(/2,09,10,204 orders\/metadata/)).toBeInTheDocument();
+    expect(screen.getByText(/8,13,215 matters across 15 populated forums/)).toBeInTheDocument();
+    expect(screen.getByText(/12,152 instruments/)).toBeInTheDocument();
   });
 });

@@ -117,8 +117,15 @@ jobs:
           NYAYA_BUCKET_URL_STYLE: vhost
         run: |
           set -euo pipefail
-          if [ -z "${NYAYA_BUCKET_ENDPOINT:-}" ] || [ -z "${NYAYA_BUCKET_NAME:-}" ] || [ -z "${NYAYA_BUCKET_ACCESS_KEY_ID:-}" ] || [ -z "${NYAYA_BUCKET_SECRET_ACCESS_KEY:-}" ]; then
-            echo "::notice::Bucket secrets not fully configured; skipping baseline manifest fetch."
+          MISSING_SECRETS=()
+          for var in NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME NYAYA_BUCKET_ACCESS_KEY_ID NYAYA_BUCKET_SECRET_ACCESS_KEY; do
+            if [ -z "${!var:-}" ]; then
+              MISSING_SECRETS+=("$var")
+            fi
+          done
+          if [ "${#MISSING_SECRETS[@]}" -gt 0 ]; then
+            echo "::warning::Bucket secrets not fully configured (${MISSING_SECRETS[*]}); skipping baseline manifest fetch."
+            unset NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME NYAYA_BUCKET_ACCESS_KEY_ID NYAYA_BUCKET_SECRET_ACCESS_KEY
             exit 0
           fi
           fetched=0
@@ -248,6 +255,12 @@ jobs:
           set -euo pipefail
           df -h
           free -m
+          if [ -z "${NYAYA_BUCKET_ENDPOINT:-}" ] || [ -z "${NYAYA_BUCKET_NAME:-}" ] || [ -z "${NYAYA_BUCKET_ACCESS_KEY_ID:-}" ] || [ -z "${NYAYA_BUCKET_SECRET_ACCESS_KEY:-}" ]; then
+            if [ -n "${NYAYA_BUCKET_ENDPOINT:-}${NYAYA_BUCKET_NAME:-}${NYAYA_BUCKET_ACCESS_KEY_ID:-}${NYAYA_BUCKET_SECRET_ACCESS_KEY:-}" ]; then
+              echo "::warning::Partial Railway Bucket secrets detected in build-parquet; unsetting bucket env vars to avoid invalid endpoint probes."
+            fi
+            unset NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME NYAYA_BUCKET_ACCESS_KEY_ID NYAYA_BUCKET_SECRET_ACCESS_KEY
+          fi
           echo "[$(date -u +%H:%M:%SZ)] Starting build-parquet..."
           PARQUET_ARGS=(
             --work-dir "$NYAYA_WORK_DIR"
@@ -320,12 +333,126 @@ jobs:
         id: retrieval_eval
         if: ${{ inputs.dry_run != true }}
         timeout-minutes: 15
+        env:
+          NYAYA_BUCKET_ENDPOINT: ${{ secrets.NYAYA_BUCKET_ENDPOINT }}
+          NYAYA_BUCKET_NAME: ${{ secrets.NYAYA_BUCKET_NAME }}
+          NYAYA_BUCKET_ACCESS_KEY_ID: ${{ secrets.NYAYA_BUCKET_ACCESS_KEY_ID }}
+          NYAYA_BUCKET_SECRET_ACCESS_KEY: ${{ secrets.NYAYA_BUCKET_SECRET_ACCESS_KEY }}
+          NYAYA_BUCKET_REGION: auto
+          NYAYA_BUCKET_URL_STYLE: vhost
         run: |
           set -euo pipefail
           if [ -f "$NYAYA_BUILD_DIR/nyaya-core.sqlite" ]; then
             uv run --no-sync python eval/retrieval_eval.py --fixture "$NYAYA_BUILD_DIR" | tee "$NYAYA_BUILD_DIR/retrieval-eval.txt"
+          elif [ -f "$NYAYA_WORK_DIR/baseline-manifest.json" ]; then
+            EVAL_DIR="$NYAYA_WORK_DIR/eval-fixture"
+            rm -rf "$EVAL_DIR"
+            mkdir -p "$EVAL_DIR"
+            if uv run --no-sync python - "$NYAYA_WORK_DIR/baseline-manifest.json" "$EVAL_DIR" <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+
+          manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          eval_dir = pathlib.Path(sys.argv[2])
+          core = manifest.get("core_sqlite")
+          if not isinstance(core, dict) or not (core.get("public_url") or core.get("url") or core.get("s3_key")):
+              print("::warning::Baseline manifest is missing core_sqlite metadata; cannot run delta retrieval eval.", file=sys.stderr)
+              sys.exit(2)
+
+          expected_sha = str(core.get("sha256") or "").strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+              print("::warning::Baseline core_sqlite is missing a valid 64-hex SHA-256 checksum; refusing delta retrieval eval.", file=sys.stderr)
+              sys.exit(2)
+          s3_key = str(core.get("s3_key") or "").lstrip("/")
+          url = str(core.get("public_url") or core.get("url") or "").strip()
+          is_zst = s3_key.endswith(".zst") or url.endswith(".zst")
+          tmp_path = eval_dir / ("nyaya-core.sqlite.zst" if is_zst else "nyaya-core.sqlite")
+          out_path = eval_dir / "nyaya-core.sqlite"
+
+          downloaded = False
+          endpoint = os.environ.get("NYAYA_BUCKET_ENDPOINT", "").strip()
+          bucket = os.environ.get("NYAYA_BUCKET_NAME", "").strip()
+          access_key = os.environ.get("NYAYA_BUCKET_ACCESS_KEY_ID", "").strip()
+          secret_key = os.environ.get("NYAYA_BUCKET_SECRET_ACCESS_KEY", "").strip()
+          if endpoint and bucket and access_key and secret_key and s3_key:
+              try:
+                  import boto3
+                  from botocore.config import Config
+
+                  ep = endpoint if "://" in endpoint else f"https://{endpoint}"
+                  style = (os.environ.get("NYAYA_BUCKET_URL_STYLE") or "vhost").strip().lower()
+                  s3 = boto3.client(
+                      "s3",
+                      endpoint_url=ep,
+                      aws_access_key_id=access_key,
+                      aws_secret_access_key=secret_key,
+                      region_name=(os.environ.get("NYAYA_BUCKET_REGION") or "auto").strip() or "auto",
+                      config=Config(s3={"addressing_style": "virtual" if style == "vhost" else "path"}),
+                  )
+                  s3.download_file(bucket, s3_key, str(tmp_path))
+                  downloaded = True
+              except Exception as exc:
+                  print(f"::warning::Failed to fetch baseline core_sqlite from bucket ({s3_key}): {exc}", file=sys.stderr)
+
+          if not downloaded and url:
+              if not url.startswith("https://"):
+                  print(f"::warning::Refusing non-HTTPS baseline core_sqlite URL: {url}", file=sys.stderr)
+                  sys.exit(2)
+              import httpx
+              from nyaya.storage.manifest import safe_stream_get
+
+              with httpx.Client(follow_redirects=False, trust_env=False, timeout=120.0) as client:
+                  with safe_stream_get(client, url) as resp:
+                      with open(tmp_path, "wb") as fh:
+                          for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                              fh.write(chunk)
+              downloaded = True
+
+          if not downloaded:
+              print("::warning::Could not download baseline core_sqlite for delta retrieval eval.", file=sys.stderr)
+              sys.exit(2)
+
+          digest = hashlib.sha256()
+          with open(tmp_path, "rb") as fh:
+              for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  digest.update(chunk)
+          actual_sha = digest.hexdigest()
+          if actual_sha != expected_sha:
+              tmp_path.unlink(missing_ok=True)
+              print(f"::error::Baseline core_sqlite SHA-256 mismatch: expected {expected_sha}, got {actual_sha}", file=sys.stderr)
+              sys.exit(1)
+
+          if is_zst:
+              import zstandard
+
+              dctx = zstandard.ZstdDecompressor()
+              with open(tmp_path, "rb") as src, open(out_path, "wb") as dst:
+                  dctx.copy_stream(src, dst)
+              tmp_path.unlink(missing_ok=True)
+          PY
+            then
+              if [ -d "$NYAYA_BUILD_DIR/lancedb" ]; then
+                ln -sfn "$NYAYA_BUILD_DIR/lancedb" "$EVAL_DIR/lancedb"
+              fi
+              if [ -d "$NYAYA_BUILD_DIR/parquet" ]; then
+                ln -sfn "$NYAYA_BUILD_DIR/parquet" "$EVAL_DIR/parquet"
+              fi
+              uv run --no-sync python eval/retrieval_eval.py --fixture "$EVAL_DIR" | tee "$NYAYA_BUILD_DIR/retrieval-eval.txt"
+            else
+              rc=$?
+              if [ "$rc" -eq 1 ]; then
+                exit 1
+              fi
+              echo "::warning::Delta build could not obtain baseline nyaya-core.sqlite; pre-publish retrieval eval skipped."
+              echo "SKIPPED: baseline nyaya-core.sqlite unavailable for delta build" > "$NYAYA_BUILD_DIR/retrieval-eval.txt"
+            fi
           else
-            echo "::notice::Delta build without nyaya-core.sqlite; skipping pre-publish retrieval eval."
+            echo "::warning::No nyaya-core.sqlite or baseline-manifest.json present; pre-publish retrieval eval skipped."
+            echo "SKIPPED: no nyaya-core.sqlite or baseline-manifest.json" > "$NYAYA_BUILD_DIR/retrieval-eval.txt"
           fi
 
       - name: Atomic blue/green publish
@@ -354,11 +481,12 @@ jobs:
           done
           TARGET="$INPUT_PUBLISH_TARGET"
           if [ "${#MISSING_SECRETS[@]}" -gt 0 ]; then
+            unset NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME NYAYA_BUCKET_ACCESS_KEY_ID NYAYA_BUCKET_SECRET_ACCESS_KEY
             if [ "$TARGET" = "railway-bucket" ]; then
-              echo "::notice::Missing Railway Bucket secrets (${MISSING_SECRETS[*]}); skipping remote bucket publish."
-              exit 0
+              echo "::error::Missing Railway Bucket secrets (${MISSING_SECRETS[*]}); cannot publish to railway-bucket." >&2
+              exit 1
             elif [ "$TARGET" = "all" ]; then
-              echo "::notice::Missing Railway Bucket secrets (${MISSING_SECRETS[*]}); publishing to gh-release only."
+              echo "::warning::Missing Railway Bucket secrets (${MISSING_SECRETS[*]}); falling back to gh-release only."
               TARGET="gh-release"
             fi
           fi
@@ -406,6 +534,13 @@ jobs:
               f"**Dry run:** `{os.environ.get('INPUT_DRY_RUN', 'false')}`"
           )
           print(f"- **Baseline manifest:** `{(work_dir / 'baseline-manifest.json').is_file()}`")
+          baseline_path = work_dir / "baseline-manifest.json"
+          if baseline_path.is_file():
+              bdata = json.loads(baseline_path.read_text(encoding="utf-8"))
+              has_core = isinstance(bdata.get("core_sqlite"), dict) and bool(bdata["core_sqlite"])
+              print(f"- **Baseline `core_sqlite` present:** `{has_core}`")
+              if not has_core:
+                  print("  - Warning: baseline manifest has `core_sqlite: null` (delta publish cannot preserve core SQLite metadata).")
           print(
               "- **Outcomes:** "
               f"sync=`{os.environ.get('OUTCOME_SYNC', '')}`, "

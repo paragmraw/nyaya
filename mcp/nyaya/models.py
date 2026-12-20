@@ -1,4 +1,4 @@
-"""Canonical Pydantic v2 models, enums, query schemas, and tool responses for Nyaya MCP v2.1."""
+"""Canonical Pydantic v2 models, enums, query schemas, and tool responses for Nyaya MCP v2.2."""
 
 from __future__ import annotations
 
@@ -68,6 +68,7 @@ StatuteStatus = Literal[
     "partially_struck_down",
     "kept_in_abeyance",
     "substituted",
+    "not_yet_in_force",
     "unverified",
 ]
 
@@ -814,7 +815,7 @@ class CorpusStatusResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Batch, Cause-List, and Live Docket Models (v2.1)
+# Batch, Cause-List, and Live Docket Models (v2.2)
 # ---------------------------------------------------------------------------
 
 

@@ -72,9 +72,17 @@ test("preview studio error codes are humanized cleanly", () => {
     humanizeError("preview_ai_unconfigured"),
     "AI Preview is not configured on this server. Use Direct MCP Runner or Brief Citation Auditor tabs.",
   );
+  assert.match(humanizeError("preview_concurrency_limit"), /already active/i);
+  assert.match(humanizeError("preview_capacity"), /at capacity/i);
+  assert.match(humanizeError("request_too_large"), /maximum allowed size/i);
+  assert.match(humanizeError("permission_denied"), /permission/i);
   assert.equal(
     humanizeError("ai_disabled"),
-    "AI Preview is not configured on this server. Use Direct MCP Runner or Brief Citation Auditor tabs.",
+    "Something went wrong while getting an answer. (ai_disabled)",
+  );
+  assert.equal(
+    humanizeError("bucket_unavailable"),
+    "Something went wrong while getting an answer. (bucket_unavailable)",
   );
   assert.equal(humanizeError("empty_response"), "Nyaya returned an empty response.");
   assert.match(humanizeError("upstream_timeout"), /too long to respond/i);

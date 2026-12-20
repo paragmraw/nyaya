@@ -89,6 +89,26 @@ test("resolveMcpEndpoint handles SSR null, trailing slashes, localhost, and prod
     insecureError: false,
   });
 
+  assert.deepEqual(resolveMcpEndpoint("http://[::1]:3000/", true), {
+    url: "http://[::1]:3000/mcp",
+    insecureError: false,
+  });
+
+  assert.deepEqual(resolveMcpEndpoint("http://localhost.evil.com", true), {
+    url: "http://localhost.evil.com/mcp",
+    insecureError: true,
+  });
+
+  assert.deepEqual(resolveMcpEndpoint("http://evil.com/?localhost", true), {
+    url: "http://evil.com/?localhost/mcp",
+    insecureError: true,
+  });
+
+  assert.deepEqual(resolveMcpEndpoint("http://[invalid", true), {
+    url: "http://[invalid/mcp",
+    insecureError: true,
+  });
+
   assert.deepEqual(resolveMcpEndpoint("http://insecure.invalid", true), {
     url: "http://insecure.invalid/mcp",
     insecureError: true,
@@ -125,16 +145,16 @@ test("buildLocalMcpJson builds stdio uv config with optional commercial-safe env
   });
 });
 
-test("buildRemoteMcpJson sets url and transport=http", () => {
+test("buildRemoteMcpJson sets url and omits non-standard transport key", () => {
   const parsed = JSON.parse(buildRemoteMcpJson("https://nyaya.parag.tech/mcp"));
   assert.deepEqual(parsed, {
     mcpServers: {
       nyaya: {
         url: "https://nyaya.parag.tech/mcp",
-        transport: "http",
       },
     },
   });
+  assert.equal("transport" in parsed.mcpServers.nyaya, false);
 });
 
 test("buildGeminiSettingsJson uses httpUrl and omits url", () => {
@@ -174,7 +194,22 @@ test("local and remote transport tabs return expected views and key instructions
   assert.equal(localView.steps.length, 2);
   assert.match(localView.snippet, /NYAYA_COMMERCIAL_SAFE_ONLY/);
   const localText = flattenSteps(localView.steps);
-  for (const term of ["Cursor", "Windsurf", "Antigravity", "OpenCode", "uv", "/path/to/nyaya/mcp"]) {
+  for (const term of [
+    "Cursor",
+    "Windsurf",
+    "Antigravity",
+    "OpenCode",
+    "opencode.json",
+    "opencode.jsonc",
+    "mcp.servers.nyaya",
+    'type: "local"',
+    'command: ["uv", "run", "--directory", "/path/to/nyaya/mcp", "nyaya-mcp"]',
+    "uv",
+    "/path/to/nyaya/mcp",
+    "NYAYA_MANIFEST_URL",
+    "nyaya-mcp sync",
+    "--data-dir",
+  ]) {
     assert.ok(localText.includes(term), `local steps missing ${term}`);
   }
 
@@ -230,6 +265,7 @@ test("claude sub-modes return accurate snippets, meta fields, and instructions",
   for (const term of [
     "--scope user",
     "claude mcp add nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp",
+    "-e NYAYA_COMMERCIAL_SAFE_ONLY=1",
     "/mcp",
   ]) {
     assert.ok(codeText.includes(term), `claude-code steps missing ${term}`);
@@ -281,6 +317,7 @@ test("gemini sub-modes return accurate snippets and httpUrl warning", () => {
   ]) {
     assert.ok(appText.includes(term), `gemini-app steps missing ${term}`);
   }
+  assert.match(appDefault.tip, /Workspace/i);
 
   const cliHttp = getMcpGuideView("gemini", "gemini-cli-http", opts);
   assert.equal(cliHttp.subMode, "gemini-cli-http");

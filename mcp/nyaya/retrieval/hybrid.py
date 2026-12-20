@@ -123,7 +123,7 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
 class HashedNgramEmbeddingProvider:
     """Pure-Python hashed word/char n-gram + legal-synonym embedding provider (zero external deps)."""
 
-    def __init__(self, dim: int = 256, *, include_legal_synonyms: bool = True) -> None:
+    def __init__(self, dim: int = DEFAULT_FASTEMBED_DIM, *, include_legal_synonyms: bool = True) -> None:
         if dim <= 0:
             raise ValueError(f"Embedding dimension must be positive, got {dim}.")
         self.dim = int(dim)

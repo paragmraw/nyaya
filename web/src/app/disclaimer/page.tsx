@@ -10,7 +10,7 @@ export const metadata: Metadata = {
   openGraph: pageOpenGraph({
     title: "Nyaya Disclaimer - not legal advice, verify before filing",
     description:
-      "Nyaya surfaces raw evidence and explicit caveats, not certainty: precedent status is unverified_automated, scanned PDFs are rejected, and every citation must be verified against primary texts.",
+      "Nyaya surfaces raw evidence and explicit caveats, not certainty: precedent status is unverified_automated, scanned PDFs use default-enabled 15-page bounded OCR (failing closed to metadata-only over 15 pages for publication-ban safety, or scanned_image_only if disabled), and every citation must be verified against primary texts.",
   }),
 };
 
@@ -88,10 +88,11 @@ export default function DisclaimerPage() {
               <strong>Scanned, image-only PDFs use bounded 15-page OCR by default.</strong>{" "}
               Court documents yielding fewer than 50 characters per page (common
               in pre-2010 scanned High Court orders) are transcribed via
-              Apache-2.0 OCR (<code>NYAYA_ENABLE_OCR=true</code>, capped at 15
-              pages per request using the first 10 and last 5 pages; use{" "}
-              <code>page_start</code>/<code>page_end</code> for targeted slices).
-              OCR quality depends on scan clarity, and disabling OCR
+              Apache-2.0 OCR (<code>NYAYA_ENABLE_OCR=true</code>, bounded to 15
+              pages per request). Scanned PDFs exceeding the 15-page OCR bound
+              fail closed to <code>metadata_only</code> because full-document
+              publication-ban verification cannot complete beyond 15 pages. OCR
+              quality depends on scan clarity, and disabling OCR
               (<code>NYAYA_ENABLE_OCR=false</code>) returns{" "}
               <code>scanned_image_only</code> rather than machine-guessed text.
             </p>

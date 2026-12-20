@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
+import zstandard as zstd
 
 from nyaya import cli
+from nyaya.config import Settings
 from tests.test_tools_contract import EXPECTED_15_TOOLS
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
@@ -116,6 +120,8 @@ def test_stdio_jsonrpc_handshake_and_tools_list_zero_env_zero_stdout_noise(tmp_p
         remaining_out = proc.stdout.read()
         stderr_out = proc.stderr.read()
         assert rc == 0, f"stdio failed (rc={rc}): stderr={stderr_out!r}"
+        assert "SQLite core database not found" in stderr_out
+        assert "NYAYA_MANIFEST_URL" in stderr_out
 
         for line in remaining_out.splitlines():
             if line.strip():
@@ -134,8 +140,34 @@ def test_stdio_jsonrpc_handshake_and_tools_list_zero_env_zero_stdout_noise(tmp_p
             proc.stderr.close()
 
 
-def test_cli_sync_subcommand_builds_local_core(tmp_path: Path):
-    """`nyaya-mcp sync --data-dir <tmp>` builds/ensures nyaya-core.sqlite offline."""
+def _make_cli_settings(
+    tmp_path: Path,
+    *,
+    manifest_url: str | None = None,
+    offline_only: bool = False,
+) -> Settings:
+    return Settings(
+        data_dir=tmp_path / "data",
+        cache_dir=tmp_path / "cache",
+        bucket_endpoint=None,
+        bucket_name=None,
+        bucket_access_key_id=None,
+        bucket_secret_access_key=None,
+        bucket_region="auto",
+        bucket_url_style="vhost",
+        manifest_url=manifest_url,
+        commercial_safe_only=False,
+        offline_only=offline_only,
+        duckdb_ext_dir=None,
+        log_level="WARNING",
+        port=8000,
+        redis_url=None,
+        trusted_proxy_hops=0,
+    )
+
+
+def test_cli_sync_subcommand_builds_local_core_with_explicit_fixture(tmp_path: Path):
+    """`nyaya-mcp sync --pack core --fixture --data-dir <tmp>` builds nyaya-core.sqlite."""
     prev_env = dict(os.environ)
     try:
         rc = cli.main(
@@ -146,6 +178,7 @@ def test_cli_sync_subcommand_builds_local_core(tmp_path: Path):
                 "--data-dir",
                 str(tmp_path),
                 "--offline-only",
+                "--fixture",
             ]
         )
         assert rc == 0
@@ -153,3 +186,267 @@ def test_cli_sync_subcommand_builds_local_core(tmp_path: Path):
     finally:
         os.environ.clear()
         os.environ.update(prev_env)
+
+
+@pytest.mark.parametrize("pack", ["core", "lance", "parquet", "all"])
+def test_cli_sync_without_manifest_url_fails_clearly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    pack: str,
+):
+    """H6: sync without NYAYA_MANIFEST_URL and without --fixture must fail non-zero."""
+    prev_env = dict(os.environ)
+    try:
+        monkeypatch.delenv("NYAYA_MANIFEST_URL", raising=False)
+        monkeypatch.delenv("NYAYA_OFFLINE_ONLY", raising=False)
+        rc = cli.main(["sync", "--pack", pack, "--data-dir", str(tmp_path)])
+        captured = capsys.readouterr()
+        assert rc != 0
+        assert "NYAYA_MANIFEST_URL" in captured.err
+        assert "--fixture" in captured.err
+        assert not (tmp_path / "nyaya-core.sqlite").exists()
+    finally:
+        os.environ.clear()
+        os.environ.update(prev_env)
+        cli.get_settings.cache_clear()
+
+
+def test_cli_sync_offline_only_without_fixture_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """H6: sync --offline-only without --fixture fails even when manifest URL is set."""
+    prev_env = dict(os.environ)
+    try:
+        monkeypatch.setenv(
+            "NYAYA_MANIFEST_URL",
+            "https://github.com/paragmraw/nyaya/releases/latest/download/current-manifest.json",
+        )
+        rc = cli.main(["sync", "--pack", "core", "--offline-only", "--data-dir", str(tmp_path)])
+        captured = capsys.readouterr()
+        assert rc != 0
+        assert "--offline-only" in captured.err
+        assert "--fixture" in captured.err
+    finally:
+        os.environ.clear()
+        os.environ.update(prev_env)
+        cli.get_settings.cache_clear()
+
+
+def test_cli_sync_fixture_unavailable_fails_clearly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """H6: wheel-like install missing tests.fixtures.mini_corpus fails instead of no-oping."""
+    monkeypatch.setitem(sys.modules, "tests.fixtures.mini_corpus.builder", None)
+    settings = _make_cli_settings(tmp_path, offline_only=True)
+    with pytest.raises(RuntimeError, match="not available"):
+        cli.sync_packs(settings, pack="core", fixture=True)
+
+
+def test_cli_sync_empty_manifest_pack_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """H6: manifest with core_sqlite: null must fail instead of exiting 0 with {}."""
+    manifest_url = "https://github.com/paragmraw/nyaya/releases/download/v1/current-manifest.json"
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"core_sqlite": None})
+    )
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        cli.httpx,
+        "Client",
+        lambda *a, **kw: real_client(*a, transport=transport, **kw),
+    )
+    settings = _make_cli_settings(tmp_path, manifest_url=manifest_url)
+    with pytest.raises(RuntimeError, match="No artifacts were synced"):
+        cli.sync_packs(settings, pack="core")
+
+
+@pytest.mark.parametrize(
+    "redirect_location",
+    [
+        "http://objects.githubusercontent.com/nyaya-core.sqlite.zst",
+        "https://127.0.0.1/nyaya-core.sqlite.zst",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://evil.example.com/nyaya-core.sqlite.zst",
+    ],
+)
+def test_cli_sync_blocks_unsafe_redirects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    redirect_location: str,
+):
+    """H8: CLI downloads reject HTTP downgrade, private/metadata IPs, and untrusted hosts."""
+    manifest_url = "https://github.com/paragmraw/nyaya/releases/download/v1/manifest.json"
+    core_url = "https://github.com/paragmraw/nyaya/releases/download/v1/nyaya-core.sqlite"
+    good_sha = hashlib.sha256(b"SQLite format 3\x00").hexdigest()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == manifest_url:
+            return httpx.Response(
+                200,
+                json={"core_sqlite": {"url": core_url, "sha256": good_sha}},
+            )
+        if str(request.url) == core_url:
+            return httpx.Response(302, headers={"Location": redirect_location})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        cli.httpx,
+        "Client",
+        lambda *a, **kw: real_client(*a, transport=transport, **kw),
+    )
+    settings = _make_cli_settings(tmp_path, manifest_url=manifest_url)
+    with pytest.raises(ValueError, match="Blocked"):
+        cli.sync_packs(settings, pack="core")
+
+
+def test_cli_sync_allows_trusted_https_redirect_and_requires_sha256(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """H8: trusted HTTPS redirect succeeds; missing/empty SHA-256 fails closed before download."""
+    payload = b"SQLite format 3\x00redirect-ok"
+    payload_sha = hashlib.sha256(payload).hexdigest()
+    manifest_url = "https://github.com/paragmraw/nyaya/releases/download/v1/manifest.json"
+    core_url = "https://github.com/paragmraw/nyaya/releases/download/v1/nyaya-core.sqlite"
+    cdn_url = "https://objects.githubusercontent.com/asset/nyaya-core.sqlite"
+    hits: list[str] = []
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        hits.append(str(request.url))
+        if str(request.url) == manifest_url:
+            return httpx.Response(
+                200,
+                json={"core_sqlite": {"url": core_url, "sha256": payload_sha}},
+            )
+        if str(request.url) == core_url:
+            return httpx.Response(302, headers={"Location": cdn_url})
+        if str(request.url) == cdn_url:
+            return httpx.Response(200, content=payload)
+        return httpx.Response(404)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        cli.httpx,
+        "Client",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(_ok_handler), **kw),
+    )
+    s_ok = _make_cli_settings(tmp_path / "ok", manifest_url=manifest_url)
+    synced = cli.sync_packs(s_ok, pack="core")
+    assert synced["core"].read_bytes() == payload
+    assert cdn_url in hits
+
+    # Missing SHA-256 must fail closed without fetching core_url
+    hits.clear()
+
+    def _no_sha_handler(request: httpx.Request) -> httpx.Response:
+        hits.append(str(request.url))
+        if str(request.url) == manifest_url:
+            return httpx.Response(200, json={"core_sqlite": {"url": core_url, "sha256": ""}})
+        return httpx.Response(200, content=payload)
+
+    monkeypatch.setattr(
+        cli.httpx,
+        "Client",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(_no_sha_handler), **kw),
+    )
+    s_no_sha = _make_cli_settings(tmp_path / "nosha", manifest_url=manifest_url)
+    with pytest.raises(RuntimeError, match="Missing required SHA-256"):
+        cli.sync_packs(s_no_sha, pack="core")
+    assert core_url not in hits
+    assert not (s_no_sha.data_dir / "nyaya-core.sqlite").exists()
+
+    # Auto-download path also rejects HTTP manifest URLs
+    s_http = _make_cli_settings(tmp_path / "http", manifest_url="http://example.org/manifest.json")
+    assert cli._download_and_verify_core(s_http) is False
+
+
+def test_cli_sync_skips_redundant_core_redownload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """L4: _sync_core_pack skips re-download when local file passes SHA-256 (plain and .zst)."""
+    real_client = httpx.Client
+
+    # 1. Plain uncompressed SQLite
+    raw = b"SQLite format 3\x00skip-redownload"
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    raw_url = "https://github.com/paragmraw/nyaya/releases/download/v1/nyaya-core.sqlite"
+    dl_count = 0
+
+    def _raw_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal dl_count
+        if str(request.url) == raw_url:
+            dl_count += 1
+            return httpx.Response(200, content=raw)
+        return httpx.Response(404)
+
+    s_raw = _make_cli_settings(tmp_path / "raw")
+    s_raw.data_dir.mkdir(parents=True, exist_ok=True)
+    with real_client(transport=httpx.MockTransport(_raw_handler), follow_redirects=False) as client:
+        mf_raw = {"core_sqlite": {"url": raw_url, "sha256": raw_sha}}
+        assert cli._sync_core_pack(s_raw, mf_raw, client) == s_raw.data_dir / "nyaya-core.sqlite"
+        assert dl_count == 1
+        assert cli._sync_core_pack(s_raw, mf_raw, client) == s_raw.data_dir / "nyaya-core.sqlite"
+        assert dl_count == 1
+        # Corrupted local file triggers re-download
+        (s_raw.data_dir / "nyaya-core.sqlite").write_bytes(b"corrupted")
+        assert cli._sync_core_pack(s_raw, mf_raw, client) == s_raw.data_dir / "nyaya-core.sqlite"
+        assert dl_count == 2
+        assert (s_raw.data_dir / "nyaya-core.sqlite").read_bytes() == raw
+
+    # 2. Compressed .zst SQLite (sidecar tracks source + decompressed SHA-256)
+    zst_bytes = zstd.ZstdCompressor().compress(raw)
+    zst_sha = hashlib.sha256(zst_bytes).hexdigest()
+    zst_url = "https://github.com/paragmraw/nyaya/releases/download/v1/nyaya-core.sqlite.zst"
+    zst_dl_count = 0
+
+    def _zst_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal zst_dl_count
+        if str(request.url) == zst_url:
+            zst_dl_count += 1
+            return httpx.Response(200, content=zst_bytes)
+        return httpx.Response(404)
+
+    s_zst = _make_cli_settings(tmp_path / "zst")
+    s_zst.data_dir.mkdir(parents=True, exist_ok=True)
+    with real_client(transport=httpx.MockTransport(_zst_handler), follow_redirects=False) as client:
+        mf_zst = {"core_sqlite": {"url": zst_url, "sha256": zst_sha}}
+        assert cli._sync_core_pack(s_zst, mf_zst, client) == s_zst.data_dir / "nyaya-core.sqlite"
+        assert zst_dl_count == 1
+        assert cli._sync_core_pack(s_zst, mf_zst, client) == s_zst.data_dir / "nyaya-core.sqlite"
+        assert zst_dl_count == 1
+        # Tampered local sqlite triggers re-download
+        (s_zst.data_dir / "nyaya-core.sqlite").write_bytes(b"tampered")
+        assert cli._sync_core_pack(s_zst, mf_zst, client) == s_zst.data_dir / "nyaya-core.sqlite"
+        assert zst_dl_count == 2
+        assert (s_zst.data_dir / "nyaya-core.sqlite").read_bytes() == raw
+
+
+@pytest.mark.parametrize(
+    ("argv0", "expected_prog"),
+    [
+        ("/usr/local/bin/nyaya", "nyaya"),
+        ("/usr/local/bin/nyaya-mcp", "nyaya-mcp"),
+        (r"C:\venv\Scripts\nyaya.exe", "nyaya"),
+        ("/pkg/nyaya/__main__.py", "nyaya-mcp"),
+        ("/pkg/nyaya/cli.py", "nyaya-mcp"),
+        ("-c", "nyaya-mcp"),
+    ],
+)
+def test_build_parser_resolves_prog_name(
+    monkeypatch: pytest.MonkeyPatch,
+    argv0: str,
+    expected_prog: str,
+):
+    """L4: parser prog adapts to invocation name instead of hardcoding nyaya-mcp."""
+    monkeypatch.setattr(sys, "argv", [argv0])
+    parser = cli.build_parser()
+    assert parser.prog == expected_prog

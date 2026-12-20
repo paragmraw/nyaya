@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
+import typing
 import uuid
 import weakref
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, field_validator
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
@@ -43,7 +45,7 @@ from .preview.mcp_bridge import (
 )
 from .sanitize import check_publication_ban, strip_corpus_frames_deep
 from .storage import enrich_corpus_status, get_analytics, get_backend, get_retrieval
-from .storage.sqlite_store import SqliteStore
+from .storage.sqlite_store import SqliteStore, reconcile_corpus_sources
 from .tools._util import MAX_DRAFT_TEXT_LENGTH, effective_commercial_safe
 from .tools.verify_citations import QuoteCheckInput, verify_citations
 
@@ -333,7 +335,9 @@ async def _build_corpus_status_dict(
             commercial_safe_only=cs_only,
         )
         if hasattr(resp, "counts"):
-            resp = enrich_corpus_status(resp, commercial_safe_only=cs_only)
+            resp = reconcile_corpus_sources(
+                enrich_corpus_status(resp, commercial_safe_only=cs_only)
+            )
         data = resp.model_dump(mode="json") if hasattr(resp, "model_dump") else dict(resp)
         data.setdefault("version", __version__)
         data.setdefault("service_version", __version__)
@@ -575,11 +579,25 @@ async def analytics_endpoint(request: Request) -> JSONResponse:
         "district_court": "district_court",
         "tribunal": "tribunal",
         "regulator": "regulator",
-        "all": "all",
     }
+    valid_ds = "sc, supreme_court, hc, high_court, district, district_court, tribunal, regulator"
+    if ds_raw == "all":
+        return JSONResponse(
+            {
+                "error": "query_too_broad",
+                "detail": (
+                    "Analytics across dataset='all' is too broad; select a specific dataset "
+                    f"({valid_ds})."
+                ),
+            },
+            status_code=400,
+        )
     if ds_raw not in ds_map:
         return JSONResponse(
-            {"error": "invalid_filter", "detail": f"Invalid dataset {ds_raw!r}"},
+            {
+                "error": "invalid_filter",
+                "detail": f"Invalid dataset {ds_raw!r}. Valid datasets: {valid_ds}.",
+            },
             status_code=400,
         )
     dataset = ds_map[ds_raw]
@@ -589,7 +607,7 @@ async def analytics_endpoint(request: Request) -> JSONResponse:
     if cs_only and dataset == "district_court":
         return _error_response(
             CommercialLicenseBlocked(
-                "District Court dataset (DDL 81M, CC-BY-NC-SA-4.0) is blocked when commercial_safe_only=True.",
+                "District Court dataset (ddl_81m, CC-BY-NC-SA-4.0) is blocked when commercial_safe_only=True.",
                 license_spdx="CC-BY-NC-SA-4.0",
             ),
             request,
@@ -724,6 +742,103 @@ async def tools_endpoint(request: Request) -> JSONResponse:
         return _error_response(exc, request)
 
 
+def _format_tool_validation_error(exc: ValidationError) -> str:
+    """Format Pydantic argument validation errors concisely without leaking raw inputs."""
+    parts: list[str] = []
+    errors = exc.errors()
+    for err in errors[:5]:
+        loc = ".".join(str(x) for x in err.get("loc") or ())
+        msg = str(err.get("msg") or "invalid value")
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    extra = len(errors) - len(parts)
+    summary = "; ".join(parts) or "Invalid tool arguments."
+    if extra > 0:
+        summary = f"{summary} (+{extra} more)"
+    return summary
+
+
+_TOOL_ARGS_MODELS: weakref.WeakKeyDictionary[Any, type[BaseModel]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_tool_args_model(
+    fn: Callable[..., Any],
+    tool_name: str,
+    *,
+    cache_key: Any | None = None,
+) -> type[BaseModel]:
+    key = fn if cache_key is None else cache_key
+    cached = _TOOL_ARGS_MODELS.get(key)
+    if cached is not None:
+        return cached
+    sig = inspect.signature(fn)
+    try:
+        hints = typing.get_type_hints(fn)
+    except Exception:
+        hints = {}
+    fields: dict[str, Any] = {}
+    for pname, param in sig.parameters.items():
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
+            continue
+        ann = hints.get(
+            pname, Any if param.annotation is inspect.Parameter.empty else param.annotation
+        )
+        default = ... if param.default is inspect.Parameter.empty else param.default
+        fields[pname] = (ann, default)
+    model = create_model(
+        f"_{tool_name}_Args",
+        __config__=ConfigDict(extra="forbid", arbitrary_types_allowed=True),
+        **fields,
+    )
+    try:
+        _TOOL_ARGS_MODELS[key] = model
+    except TypeError:
+        pass
+    return model
+
+
+async def _validate_preview_tool_arguments(
+    mcp: Any,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> str | None:
+    """Validate MCP preview tool arguments before execution so client errors are not masked."""
+    get_tool = getattr(mcp, "get_tool", None)
+    if not callable(get_tool):
+        return None
+    try:
+        tool = await get_tool(tool_name)
+    except Exception:
+        return None
+    fn = getattr(tool, "fn", None)
+    if not callable(fn):
+        return None
+    params = getattr(tool, "parameters", None)
+    props = params.get("properties") if isinstance(params, dict) else None
+    clean_args = dict(arguments)
+    if isinstance(props, dict) and "commercial_safe_only" not in props:
+        clean_args.pop("commercial_safe_only", None)
+    try:
+        from fastmcp.server.dependencies import without_injected_parameters
+
+        wrapper_fn = without_injected_parameters(
+            fn, run_in_thread=bool(getattr(tool, "run_in_thread", False))
+        )
+        args_model = _get_tool_args_model(wrapper_fn, tool_name, cache_key=fn)
+        args_model.model_validate(clean_args)
+    except ValidationError as exc:
+        return _format_tool_validation_error(exc)
+    except TypeError as exc:
+        return str(exc) or "Invalid tool arguments."
+    except Exception:
+        return None
+    return None
+
+
 async def mcp_preview_call_endpoint(request: Request) -> JSONResponse:
     """POST /api/mcp-preview/call -> execute any of the 15 FastMCP tools deterministically."""
     mcp = getattr(request.app.state, "mcp", None)
@@ -769,13 +884,39 @@ async def mcp_preview_call_endpoint(request: Request) -> JSONResponse:
             status_code=404,
         )
 
+    call_id = f"studio_{uuid.uuid4().hex[:8]}"
+    validation_msg = await _validate_preview_tool_arguments(mcp, tool_name, arguments)
+    if validation_msg is not None:
+        err_payload = {
+            "error": {
+                "code": "validation_error",
+                "message": validation_msg,
+            }
+        }
+        req_env, resp_env = build_jsonrpc_envelope(
+            call_id, tool_name, arguments, err_payload, is_error=True
+        )
+        return JSONResponse(
+            _cap_api_envelope(
+                {
+                    "tool": tool_name,
+                    "is_error": True,
+                    "duration_ms": 0.0,
+                    "summary": f"validation_error: {validation_msg}",
+                    "result": err_payload,
+                    "jsonrpc_request": req_env,
+                    "jsonrpc_response": resp_env,
+                }
+            )
+        )
+
     effective_cs = effective_commercial_safe(
         bool(arguments.get("commercial_safe_only")) or _query_commercial_safe(request)
     )
     try:
         async with asyncio.timeout(PREVIEW_CALL_TIMEOUT_S):
             rec = await bridge.call_tool_logged(
-                f"studio_{uuid.uuid4().hex[:8]}",
+                call_id,
                 tool_name,
                 arguments,
                 commercial_safe_only=effective_cs,
@@ -1006,7 +1147,7 @@ def _build_openapi_spec() -> dict[str, Any]:
                         _qparam("jurisdiction", {"type": "string"}, "Jurisdiction code or state name."),
                         _qparam("category", {"type": "string"}, "Act category (central_act, state_act, constitution, regulator, etc.)."),
                         _qparam("q", {"type": "string"}, "Substring/keyword search query."),
-                        _qparam("limit", {"type": "integer", "default": 50, "minimum": 1, "maximum": 200}, "Page size."),
+                        _qparam("limit", {"type": "integer", "default": 50, "minimum": 1, "maximum": MAX_LIMIT}, "Page size."),
                         _qparam("offset", {"type": "integer", "default": 0, "minimum": 0}, "Pagination offset."),
                         cs_param,
                     ],
@@ -1035,7 +1176,7 @@ def _build_openapi_spec() -> dict[str, Any]:
                     "summary": "Aggregate corpus analytics across court tiers",
                     "operationId": "getAnalytics",
                     "parameters": [
-                        _qparam("dataset", {"type": "string", "default": "high_court"}, "Dataset tier: sc, hc, district, tribunal, regulator, all."),
+                        _qparam("dataset", {"type": "string", "default": "high_court"}, "Dataset tier: sc, hc, district, tribunal, regulator."),
                         _qparam("group_by", {"type": "string", "default": "year"}, "Grouping dimension (year, court, state, judge, act, etc.)."),
                         _qparam("court", {"type": "string"}, "Court filter."),
                         _qparam("state", {"type": "string"}, "State filter."),

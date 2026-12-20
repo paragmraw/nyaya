@@ -33,8 +33,8 @@ const STAGES: Stage[] = [
     detail: (
       <>
         <strong>Baked Core:</strong> read-only SQLite3 FTS5 + 181 concordances + 58 CPC Orders + invalidations + citation graph + cause lists.<br />
-        <strong>Bucket Warm/Cold:</strong> 6 LanceDB tables (2.27M+ chunks: <code>core_provisions</code>, <code>sc_chunks</code>, <code>hc_hot_chunks</code> [<code>hot_hc_limit=200,000</code>], <code>tribunal_chunks</code>, <code>cad_debates</code> with float16 ONNX + BM25; <code>state_acts_regulators</code> BM25 FTS) + compacted DuckDB ZSTD Parquet (102.66M+ rows, 256 MB / 10s cap).<br />
-        <strong>Direct S3 &amp; Portal PDFs:</strong> anonymous HTTPS reads from AWS Open Data &amp; NCLAT via Apache-2.0 <code>pypdfium2</code> (50 MiB / 1,200-page cap + slice/OCR-aware 256 MB zstd LRU) with 15-page bounded Apache-2.0 OCR by default (<code>NYAYA_ENABLE_OCR=true</code>).
+        <strong>Bucket Warm/Cold:</strong> 6 LanceDB tables (2.27M+ chunks: <code>core_provisions</code>, <code>sc_chunks</code>, <code>hc_hot_chunks</code> [<code>hot_hc_limit=200,000</code>], <code>tribunal_chunks</code>, <code>cad_debates</code> with float16 ONNX + BM25; <code>state_acts_regulators</code> BM25 FTS) + compacted DuckDB ZSTD Parquet (102.72M+ rows, 256 MB / 10s cap).<br />
+        <strong>Direct S3 &amp; Portal PDFs:</strong> anonymous HTTPS reads from AWS Open Data &amp; NCLAT via Apache-2.0 <code>pypdfium2</code> (200 MiB / 1,200-page cap + slice/OCR-aware 256 MB zstd LRU) with 15-page bounded Apache-2.0 OCR by default (<code>NYAYA_ENABLE_OCR=true</code>).
       </>
     ),
   },

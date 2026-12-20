@@ -21,7 +21,7 @@ const getSearchServer = () => "";
 export default function CorpusDeepLink({ acts }: { acts: ActLike[] | undefined }) {
   const [dismissed, setDismissed] = useState(false);
   const { data: liveStatus } = useCorpusStatus();
-  const { data: liveActs } = useActs({ limit: 200 });
+  const { data: liveActs } = useActs({ limit: 100 });
 
   const search = useSyncExternalStore(subscribeNoop, getSearch, getSearchServer);
   const link = useMemo<CorpusDeepLink | null>(
@@ -75,6 +75,7 @@ export default function CorpusDeepLink({ acts }: { acts: ActLike[] | undefined }
       <CorpusTable
         acts={effectiveActs}
         sources={liveStatus?.sources}
+        counts={liveStatus?.counts}
         snapshotDate={liveStatus?.as_of}
         highlightAct={matched ?? undefined}
       />

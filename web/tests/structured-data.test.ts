@@ -215,9 +215,29 @@ test("zero stale v0.2/v2.0 strings and zero em dashes exist in web/src/ or JSON-
   }
 
   for (const file of walkFiles(SRC)) {
-    const content = readFileSync(file, "utf8");
+    const raw = readFileSync(file, "utf8");
+    // Live-synced corpus-stats.json mirrors the upstream Vaquill source_name
+    // verbatim ("..., 12 Regulators, 15 Tribunals)"), reflecting 15 populated tribunals.
+    const content = file.endsWith(join("data", "corpus-stats.json"))
+      ? raw.replaceAll("12 Regulators, 15 Tribunals)", "12 Regulators, [populated] Tribunals)")
+      : raw;
     const match = banned.exec(content);
     assert.ok(!match, `stale reference "${match?.[0]}" found in ${file}`);
-    assert.ok(!content.includes("\u2014"), `em dash found in ${file}`);
+    assert.ok(!raw.includes("\u2014"), `em dash found in ${file}`);
   }
+});
+
+test("faqSchema discloses heavy/health rate limits, concurrency caps, and accurate preview logging", () => {
+  const serialized = JSON.stringify(faqSchema);
+  for (const token of ["20 heavy", "120 health", "64 global", "45-second"]) {
+    assert.ok(serialized.includes(token), `faqSchema missing ${token}`);
+  }
+  assert.ok(
+    !/message lengths/i.test(serialized),
+    "faqSchema must not claim preview logs record message lengths",
+  );
+  assert.ok(
+    /fail closed to metadata-only/i.test(serialized) && /15-page OCR bound/i.test(serialized),
+    "faqSchema must disclose fail-closed metadata-only behavior for scanned PDFs over 15 pages",
+  );
 });

@@ -392,3 +392,122 @@ def test_amendment_count_matches_provision_history_and_amendment_44(
         assert store.get_provision("Constitution", "21").validity.amendment_count == 1
     finally:
         store.close()
+
+
+def test_corpus_status_licensing_citation_edges_cs_and_html_unescape(tmp_path: Path) -> None:
+    """M10/M13/L1: citation_edges cs filter, accurate licensing flags/IDs, source reconciliation, HTML unescape."""
+    import sqlite3
+    from datetime import date as Date
+
+    from nyaya.models import CorpusCounts, CorpusStatusResponse, SourceProvenance, SourceStatusEntry
+    from nyaya.storage.sqlite_store import SCHEMA_DDL, reconcile_corpus_sources
+
+    db_path = tmp_path / "m10_l1.sqlite"
+    con = sqlite3.connect(db_path)
+    try:
+        con.executescript(SCHEMA_DDL)
+        con.executemany(
+            "INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("vaquill_central_legislation", "Vaquill", "https://example.invalid", "CC-BY-4.0", 1, "cleared", "v1", "2026-11-27", "h1", 0, None),
+                ("ddl_81m", "DDL 81M", "https://example.invalid", "CC-BY-NC-SA-4.0", 0, "non_commercial_only", "v1", "2026-11-27", "h2", 0, None),
+                ("prs_2026_delta", "PRS Disabled", "https://example.invalid", "CC-BY-4.0", 1, "cleared", "v1", "2026-11-27", "h3", 0, None),
+            ],
+        )
+        con.execute(
+            "INSERT INTO acts VALUES ('tribhuvan','TRIBHUVAN','&quot;Tribhuvan&quot; Sahkari University Act, 2025',"
+            "2025,NULL,'Central','central_act','in_force',NULL,NULL,NULL,'sqlite_core','vaquill_central_legislation',1,'2026-11-27')"
+        )
+        con.execute(
+            "INSERT INTO provisions VALUES ('tribhuvan:1','tribhuvan','TRIBHUVAN','section','1','1',1,NULL,NULL,NULL,"
+            "'Short title','This Act may be called the Tribhuvan Act.','in_force',NULL,NULL,'{}',"
+            "'vaquill_central_legislation','https://example.invalid','hp1',1)"
+        )
+        con.executemany(
+            "INSERT INTO citation_edges (from_id,from_kind,to_id,to_kind,relation,commercial_safe,source_id) "
+            "VALUES (?,?,?,?,?,?,?)",
+            [
+                ("j1", "judgment", "j2", "judgment", "cites", 1, "vaquill_central_legislation"),
+                ("j1", "judgment", "j3", "judgment", "cites", 0, "ddl_81m"),
+            ],
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    store = SqliteStore(db_path, default_commercial_safe_only=False)
+    try:
+        # L1: act titles are HTML-unescaped across browse_statute (catalog + TOC) and get_provision
+        catalog = store.browse_statute(act=None)
+        assert catalog.acts[0].full_name == '"Tribhuvan" Sahkari University Act, 2025'
+        toc = store.browse_statute(act="TRIBHUVAN")
+        assert toc.act_info is not None
+        assert toc.act_info.full_name == '"Tribhuvan" Sahkari University Act, 2025'
+        prov = store.get_provision("TRIBHUVAN", "1")
+        assert prov is not None
+        assert prov.act_full_name == '"Tribhuvan" Sahkari University Act, 2025'
+
+        # M10: licensing flags and nc_datasets match sources.lock.yaml IDs
+        st_all = store.corpus_status(commercial_safe_only=False)
+        assert st_all.counts.citation_edges == 2
+        assert st_all.licensing["commercial_safe_default"] is False
+        assert st_all.licensing["nc_datasets"] == ["ddl_81m", "ildc"]
+
+        st_cs = store.corpus_status(commercial_safe_only=True)
+        assert st_cs.counts.citation_edges == 1
+
+        # SQLite live per-source count bumped vaquill_central_legislation from 0 -> 2 (1 prov + 1 edge)
+        by_id = {s.source_id: s for s in st_all.sources}
+        assert by_id["vaquill_central_legislation"].record_count == 2
+        assert by_id["prs_2026_delta"].record_count == 0
+    finally:
+        store.close()
+
+    locked_store = SqliteStore(db_path, default_commercial_safe_only=True)
+    try:
+        assert locked_store.corpus_status().licensing["commercial_safe_default"] is True
+    finally:
+        locked_store.close()
+
+    # M13: reconcile_corpus_sources updates 1:1 live counts + as_of without falsifying unpopulated sources
+    def _mk_src(sid: str, cnt: int) -> SourceStatusEntry:
+        return SourceStatusEntry(
+            source_id=sid,
+            record_count=cnt,
+            provenance=SourceProvenance(
+                source_id=sid,
+                source_name=sid,
+                source_url="https://example.invalid",
+                license_spdx="CC-BY-4.0",
+                commercial_safe=sid != "ddl_81m",
+                terms_status="cleared",
+                as_of=Date(2026, 11, 27),
+            ),
+        )
+
+    reconciled = reconcile_corpus_sources(
+        CorpusStatusResponse(
+            as_of=Date(2026, 12, 20),
+            counts=CorpusCounts(
+                district_court_records=80_935_944,
+                sc_judgments=48_131,
+                hc_judgments=20_853_976,
+                cad_debates=45_022,
+            ),
+            sources=[
+                _mk_src("ddl_81m", 0),
+                _mk_src("dattam_sc_judgments", 100),
+                _mk_src("dattam_hc_judgments", 1000),
+                _mk_src("cad_debates", 10),
+                _mk_src("prs_2026_delta", 0),
+            ],
+        )
+    )
+    rmap = {s.source_id: s for s in reconciled.sources}
+    assert rmap["ddl_81m"].record_count == 80_935_944
+    assert rmap["ddl_81m"].provenance.as_of == Date(2026, 12, 20)
+    assert rmap["dattam_sc_judgments"].record_count == 48_131
+    assert rmap["dattam_hc_judgments"].record_count == 20_853_976
+    assert rmap["cad_debates"].record_count == 45_022
+    assert rmap["prs_2026_delta"].record_count == 0
+    assert rmap["prs_2026_delta"].provenance.as_of == Date(2026, 11, 27)

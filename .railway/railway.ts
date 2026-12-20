@@ -64,8 +64,23 @@ export default defineRailway(() =>
           // Header trust is an explicit opt-in; direct deployments leave both at 0.
           NYAYA_TRUSTED_PROXY_HOPS: "1",
           NYAYA_TRUST_PROXY_HEADERS: "1",
+          NYAYA_TRUSTED_PROXY_CIDRS: preserve(),
+          // FastMCP Host/Origin allowlists (defaults in mcp/nyaya/config.py).
+          NYAYA_ALLOWED_HOSTS: preserve(),
+          NYAYA_ALLOWED_ORIGINS: preserve(),
           // The container listens on 0.0.0.0 behind the Railway edge.
           NYAYA_ALLOW_DIRECT_EXPOSURE: "1",
+          // Core runtime flags & overrides; preserve() keeps live Railway Variables.
+          NYAYA_LOG_LEVEL: preserve(),
+          NYAYA_MANIFEST_URL: preserve(),
+          NYAYA_MANIFEST_TTL_S: preserve(),
+          NYAYA_OFFLINE_ONLY: preserve(),
+          NYAYA_MAX_PDF_BYTES: preserve(),
+          // Capability auth & public-access flags (optional operator API key).
+          NYAYA_OPERATOR_API_KEY: preserve(),
+          NYAYA_REQUIRE_API_KEY: preserve(),
+          NYAYA_PREVIEW_PUBLIC: preserve(),
+          NYAYA_LIVE_DOCKET_PUBLIC: preserve(),
           // Academic/research-inclusive default (CC-BY-NC-SA-4.0 hosted corpus due to
           // DDL 81M & ILDC/IL-TUR tagged commercial_safe=false); set "true" for
           // commercial-only CC-BY-4.0 lock (see DATA_LICENSE.md).

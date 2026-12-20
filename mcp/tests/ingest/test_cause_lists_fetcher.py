@@ -595,3 +595,148 @@ def test_get_cause_list_empty_backend_falls_back_to_bucket(
         set_cause_list_store(None)
         clear_cause_list_bucket_cache()
 
+
+def test_fetcher_identity_encoding_bad_gzip_raw_deflate_404_and_robots_policy(
+    tmp_path: Path,
+) -> None:
+    import gzip
+    import zlib
+
+    from nyaya.ingest.fetchers.cause_lists import CauseListPortalFetcher
+
+    nclat_pdf = _make_minimal_pdf(
+        [
+            "NATIONAL COMPANY LAW APPELLATE TRIBUNAL",
+            "Date: 2026-12-20",
+            "1  Comp. App. (AT) (Ins) No. 99/2026  Acme v. Zenith  Adv. R. Verma  For Orders",
+        ]
+    )
+    ngt_pdf = _make_minimal_pdf(
+        [
+            "NATIONAL GREEN TRIBUNAL",
+            "Date: 2026-12-20",
+            "1  O.A. 55/2026  Green Trust v. State Board  Adv. M. Sen  For Hearing",
+        ]
+    )
+    seen_accept_encodings: list[str | None] = []
+    fetched_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_accept_encodings.append(request.headers.get("accept-encoding"))
+        host = request.url.host or ""
+        path = request.url.path
+        if path == "/robots.txt":
+            if host == "www.sci.gov.in":
+                return httpx.Response(200, text="User-agent: *\nDisallow: /cause-list/\n")
+            if host == "judiciary.karnataka.gov.in":
+                return httpx.Response(403, text="Forbidden")
+            if host == "nclt.gov.in":
+                return httpx.Response(200, text="User-agent: *\nDisallow: /all-cause-list\n")
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+
+        fetched_paths.append(f"{host}{path}")
+
+        # NCLAT: lying Content-Encoding: gzip on uncompressed HTML AND PDF
+        # Use stream=httpx.ByteStream(...) to simulate raw wire bytes before httpx decodes.
+        if host == "nclat.nic.in":
+            if path == "/cause-list":
+                raw_html = (
+                    b'<html><body><a href="/sites/default/files/2026-12/daily.pdf">Daily</a></body></html>'
+                )
+                return httpx.Response(
+                    200,
+                    stream=httpx.ByteStream(raw_html),
+                    headers={"content-type": "text/html", "content-encoding": "gzip"},
+                )
+            if path == "/sites/default/files/2026-12/daily.pdf":
+                return httpx.Response(
+                    200,
+                    stream=httpx.ByteStream(nclat_pdf),
+                    headers={"content-type": "application/pdf", "content-encoding": "gzip"},
+                )
+
+        # NGT: raw deflate (no zlib header) HTML + valid gzip PDF
+        if host == "www.greentribunal.gov.in":
+            if path == "/":
+                raw_html = (
+                    b'<html><body><a href="/sites/default/files/ngt_daily.pdf">NGT Daily</a></body></html>'
+                )
+                comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+                raw_deflate = comp.compress(raw_html) + comp.flush()
+                return httpx.Response(
+                    200,
+                    stream=httpx.ByteStream(raw_deflate),
+                    headers={"content-type": "text/html", "content-encoding": "deflate"},
+                )
+            if path == "/sites/default/files/ngt_daily.pdf":
+                return httpx.Response(
+                    200,
+                    stream=httpx.ByteStream(gzip.compress(ngt_pdf)),
+                    headers={"content-type": "application/pdf", "content-encoding": "gzip"},
+                )
+
+        # BHC: 404 Not Found
+        if host == "bombayhighcourt.gov.in":
+            return httpx.Response(404, text="Not Found")
+
+        # DHC: empty HTML ok
+        if host == "delhihighcourt.nic.in":
+            return httpx.Response(200, text="<html><body></body></html>")
+
+        return httpx.Response(404, text="Not Found")
+
+    fetcher = CauseListPortalFetcher(
+        transport=httpx.MockTransport(handler),
+        target_date=Date(2026, 12, 20),
+    )
+    summary = fetcher.sync_all(tmp_path)
+
+    # Every request (including robots.txt) asks for identity encoding.
+    assert seen_accept_encodings
+    assert all(enc == "identity" for enc in seen_accept_encodings)
+
+    # NCLAT & NGT parsed cleanly despite lying gzip / raw deflate / valid gzip.
+    assert summary.by_forum.get("NCLAT", 0) == 1
+    assert summary.by_forum.get("NGT", 0) == 1
+    assert "NCLAT" not in summary.errors
+    assert "NGT" not in summary.errors
+
+    # BHC 404 reported clearly without swallowing or guessing.
+    assert "BHC" in summary.errors
+    assert "404 Not Found" in summary.errors["BHC"]
+    assert "moved" in summary.errors["BHC"]
+
+    # robots.txt strictly honored for SC, KAR, NCLT with clear policy status.
+    assert "www.sci.gov.in/cause-list/" not in fetched_paths
+    assert "judiciary.karnataka.gov.in/entire_causelist.php" not in fetched_paths
+    assert "nclt.gov.in/all-cause-list" not in fetched_paths
+    assert "policy=200" in summary.errors["SC"]
+    assert "policy=403" in summary.errors["KAR"]
+    assert "policy=200" in summary.errors["NCLT"]
+
+
+def test_decode_response_bytes_rejects_gzip_bomb_and_handles_bad_deflate() -> None:
+    import gzip
+
+    from nyaya.ingest.fetchers.cause_lists import _decode_response_bytes
+
+    bomb = gzip.compress(b"A" * 4096)
+    with pytest.raises(ValueError, match="max_bytes"):
+        _decode_response_bytes(
+            bomb,
+            "gzip",
+            max_bytes=1024,
+            url="https://nclat.nic.in/bomb",
+        )
+
+    plain = b"<html><body>plain html</body></html>"
+    assert (
+        _decode_response_bytes(
+            plain,
+            "deflate",
+            max_bytes=1024,
+            url="https://www.greentribunal.gov.in/",
+        )
+        == plain
+    )
+

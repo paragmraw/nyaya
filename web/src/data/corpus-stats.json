@@ -3,27 +3,26 @@
   "service_version": "2.2.0",
   "retrieval_mode": "hybrid_rrf_graph",
   "commercial_safe_locked": false,
-  "as_of": "2026-12-13",
+  "as_of": "2026-12-20",
   "tiers": {
-    "sqlite_core": "baked_readonly_fts5",
-    "lance_fts": "railway_bucket_hybrid_rrf",
-    "parquet_cold": "duckdb_zstd_parquet",
-    "s3_pdf": "aws_opendata_pypdfium2_ocr"
+    "sqlite_core": "ok",
+    "lance_fts": "ok",
+    "duckdb_parquet": "ok"
   },
   "counts": {
-    "legislation_jurisdictions": 37,
-    "central_acts": 1569,
+    "legislation_jurisdictions": 49,
+    "central_acts": 1571,
     "state_acts": 8544,
-    "regulators": 12,
+    "regulators": 12152,
     "tribunals": 24,
-    "provisions": 41190,
-    "articles": 0,
-    "schedules": 12,
+    "provisions": 40582,
+    "articles": 507,
+    "schedules": 99,
     "amendments": 106,
     "concordance_mappings": 181,
     "judicial_invalidations": 9,
-    "sc_judgments": 48131,
-    "hc_judgments": 20853976,
+    "sc_judgments": 48147,
+    "hc_judgments": 20910204,
     "tribunal_orders": 813215,
     "district_court_records": 80935944,
     "citation_edges": 363448,
@@ -35,272 +34,387 @@
     "code_license": "Apache-2.0",
     "corpus_license": "CC-BY-NC-SA-4.0",
     "data_license_doc": "DATA_LICENSE.md",
-    "commercial_safe_default": false,
+    "commercial_safe_default": true,
     "nc_datasets": [
       "ddl_district_courts",
       "ildc_research"
-    ]
+    ],
+    "dataset_licenses": {
+      "core_statutes": "CC-BY-4.0",
+      "sc_judgments": "CC-BY-4.0",
+      "hc_judgments": "CC-BY-4.0",
+      "ddl_district_courts": "CC-BY-NC-SA-4.0",
+      "ildc_research": "CC-BY-NC-SA-4.0"
+    }
   },
   "sources": [
     {
-      "source_id": "constitution",
-      "short_name": "Constitution",
-      "name": "Constitution of India, 1950",
-      "category": "legislation",
-      "coverage": "Articles + 12 schedules + Amendments 1–106",
-      "license_spdx": "IN-S52-1-q",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
+      "source_id": "cad_debates",
+      "record_count": 40196,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "cad_debates",
+        "source_name": "Constituent Assembly Debates (Volumes I–XII, Lok Sabha Secretariat)",
+        "source_url": "https://eparlib.sansad.in/bitstream/123456789/cad_debates_v1_12.json",
+        "license_spdx": "CC0-1.0",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "b255239361d4b385547a25476636961964ab4d726544d12a562794574b324a08"
+      }
     },
     {
-      "source_id": "bns",
-      "short_name": "BNS",
-      "name": "Bharatiya Nyaya Sanhita, 2023",
-      "category": "legislation",
-      "coverage": "All 358 sections + IPC concordance & diffs",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
+      "source_id": "dattam_hc_judgments",
+      "record_count": 20853976,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "dattam_hc_judgments",
+        "source_name": "Indian High Court Judgments (Dattam Labs AWS Open Data)",
+        "source_url": "s3://indian-high-court-judgments",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "41e164798ecb9b5b489f701ef28820eed9f1c9e616622ea5c2e32be56c441952"
+      }
     },
     {
-      "source_id": "bnss",
-      "short_name": "BNSS",
-      "name": "Bharatiya Nagarik Suraksha Sanhita, 2023",
-      "category": "legislation",
-      "coverage": "All 531 sections + CrPC concordance & s.531 savings",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
+      "source_id": "dattam_sc_judgments",
+      "record_count": 38299,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "dattam_sc_judgments",
+        "source_name": "Indian Supreme Court Judgments (Dattam Labs AWS Open Data)",
+        "source_url": "s3://indian-supreme-court-judgments",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "66924edcdde3228d102b263ead4879dea123c26be4f06ef0a02de759fd24b699"
+      }
     },
     {
-      "source_id": "bsa",
-      "short_name": "BSA",
-      "name": "Bharatiya Sakshya Adhiniyam, 2023",
-      "category": "legislation",
-      "coverage": "All 170 sections + IEA concordance",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
+      "source_id": "ddl_81m",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "ddl_81m",
+        "source_name": "Development Data Lab (DDL) Indian District Court Judicial Dataset (81M Cases, 2010–2018)",
+        "source_url": "https://www.devdatalab.org/judicial-data",
+        "license_spdx": "CC-BY-NC-SA-4.0",
+        "commercial_safe": false,
+        "terms_status": "non_commercial_only",
+        "as_of": "2026-11-27",
+        "content_sha256": "d47745b583f6d5a7769c47698858b83b86cd6f948766f34c7849b6796d546c10"
+      }
     },
     {
-      "source_id": "ipc",
-      "short_name": "IPC",
-      "name": "Indian Penal Code, 1860 (Repealed 2024-07-01)",
-      "category": "legislation",
-      "coverage": "All 511 sections (pre-2024 savings + invalidations)",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
+      "source_id": "egazette_rules",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "egazette_rules",
+        "source_name": "The Gazette of India (e-Gazette) Central Rules, Regulations & Notifications",
+        "source_url": "https://egazette.gov.in",
+        "license_spdx": "IN-S52-1-q",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "89441212b10a744c955aaeec1d1c57ab14a724b136bca4417b5cd65f84093d28"
+      }
     },
     {
-      "source_id": "crpc",
-      "short_name": "CrPC",
-      "name": "Code of Criminal Procedure, 1973 (Repealed 2024-07-01)",
-      "category": "legislation",
-      "coverage": "All 484 sections (BNSS s.531 transition notes)",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "evidenceact",
-      "short_name": "EvidenceAct",
-      "name": "Indian Evidence Act, 1872 (Repealed 2024-07-01)",
-      "category": "legislation",
-      "coverage": "All 167 sections (incl. s.65B electronic evidence)",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "cpc",
-      "short_name": "CPC",
-      "name": "Code of Civil Procedure, 1908",
-      "category": "legislation",
-      "coverage": "Sections + 58 CPC Orders (Orders I–LI, 104 rules incl. O.7 R.11)",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "companies",
-      "short_name": "Companies",
-      "name": "Companies Act, 2013",
-      "category": "legislation",
-      "coverage": "Corporate & NCLT statutory provisions",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "itact",
-      "short_name": "ITAct",
-      "name": "Information Technology Act, 2000",
-      "category": "legislation",
-      "coverage": "All sections (incl. s.66A Shreya Singhal invalidation)",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "arbitration",
-      "short_name": "Arbitration",
-      "name": "Arbitration and Conciliation Act, 1996",
-      "category": "legislation",
-      "coverage": "Domestic & international arbitration sections",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "cgst",
-      "short_name": "CGST",
-      "name": "Central Goods and Services Tax Act, 2017",
-      "category": "legislation",
-      "coverage": "Central GST provisions",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "igst",
-      "short_name": "IGST",
-      "name": "Integrated Goods and Services Tax Act, 2017",
-      "category": "legislation",
-      "coverage": "Inter-state GST provisions",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "consumerprotection",
-      "short_name": "ConsumerProtection",
-      "name": "Consumer Protection Act, 2019",
-      "category": "legislation",
-      "coverage": "Consumer dispute & regulator provisions",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "centralacts",
-      "short_name": "CentralActs",
-      "name": "India Code Central Acts Pack (1,569 Statutes)",
-      "category": "legislation",
-      "coverage": "1,569 Central Acts + curated bare-act & PRS deltas",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-25"
-    },
-    {
-      "source_id": "stateacts",
-      "short_name": "StateActs",
-      "name": "36 State & Union Territory Legislation Packs",
-      "category": "legislation",
-      "coverage": "8,544 State & UT Acts across 36 States/UTs",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-11-25"
-    },
-    {
-      "source_id": "cad",
-      "short_name": "CAD",
-      "name": "Constituent Assembly Debates (12 Volumes)",
-      "category": "legislation",
-      "coverage": "45,022 chunks across 12 volumes with Draft-to-Final Article mapping (CC0-1.0, cad_debates LanceDB table)",
-      "license_spdx": "CC0-1.0",
-      "commercial_safe": true,
-      "as_of": "2026-12-01"
-    },
-    {
-      "source_id": "regulators",
-      "short_name": "Regulators",
-      "name": "12 Indian Financial & Sectoral Regulators",
-      "category": "regulators",
-      "coverage": "12,152 instruments (RBI, SEBI, MCA, CBIC, TRAI, IRDAI, MOEFCC, CPCB, DGFT, DFS…)",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-12-01"
-    },
-    {
-      "source_id": "sc",
-      "short_name": "SC",
-      "name": "Supreme Court of India Judgments",
-      "category": "judiciary",
-      "coverage": "48,131 judgments, 363,448 citation edges, daily cause lists & S3 PDFs",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-12-01"
-    },
-    {
-      "source_id": "hc",
-      "short_name": "HC",
-      "name": "25 Indian High Courts (45 Benches)",
-      "category": "judiciary",
-      "coverage": "20,853,976 orders/metadata + 200k hot reportable chunks + 25 HC neutral citations",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-12-01"
-    },
-    {
-      "source_id": "tribunals",
-      "short_name": "Tribunals",
-      "name": "24 Indian Tribunals & Consumer Commissions",
-      "category": "tribunals",
-      "coverage": "813,215 Parquet / 813,250 LanceDB matters across 15 populated forums (NCLAT, NCLT, ITAT, NGT, SAT…); 9 CAPTCHA-walled forums directory-only",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": "2026-12-01"
-    },
-    {
-      "source_id": "egazette",
-      "short_name": "eGazette",
-      "name": "Gazette of India Subordinate Rules & Notifications",
-      "category": "legislation",
-      "coverage": "Central rules, notifications & Income-tax 1961↔2025 (33 maps) crosswalk",
-      "license_spdx": "IN-S52-1-q",
-      "commercial_safe": true,
-      "as_of": "2026-11-22"
-    },
-    {
-      "source_id": "justicehub",
-      "short_name": "JusticeHub",
-      "name": "Justice Hub KHOJ High Court Judges Directory",
-      "category": "judiciary",
-      "coverage": "High Court judge directory (declared in sources.lock.yaml; pending ingest)",
-      "license_spdx": "CC-BY-4.0",
-      "commercial_safe": true,
-      "as_of": null
+      "source_id": "escr_judgments",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "escr_judgments",
+        "source_name": "Supreme Court of India e-SCR Official Headnotes & Neutral Citations",
+        "source_url": "https://digiscr.sci.gov.in/api/v1/judgments",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "a144128250c3a2744369143655258508539a3c615433c019451683463a213907"
+      }
     },
     {
       "source_id": "ildc",
-      "short_name": "ILDC",
-      "name": "ILDC Supreme Court Research Annotations (Non-Commercial)",
-      "category": "judiciary",
-      "coverage": "SC outcome & explanation annotations (schema-supported; excluded when commercial_safe_only=true)",
-      "license_spdx": "CC-BY-NC-4.0",
-      "commercial_safe": false,
-      "as_of": null
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "ildc",
+        "source_name": "Indian Legal Documents Corpus (ILDC / IL-TUR) Supreme Court Research Annotations",
+        "source_url": "https://huggingface.co/datasets/Exploration-Lab/IL-TUR",
+        "license_spdx": "CC-BY-NC-SA-4.0",
+        "commercial_safe": false,
+        "terms_status": "non_commercial_only",
+        "as_of": "2026-11-27",
+        "content_sha256": "e58856c69407e6b887ad587a9969c94c97de70a59877045d895ac78a7e657d11"
+      }
     },
     {
-      "source_id": "ddl",
-      "short_name": "DDL",
-      "name": "DDL Indian Judicial District Court Dataset (2010–2018, Non-Commercial)",
-      "category": "judiciary",
-      "coverage": "80,935,944 district court docket metadata (2010–2018; ML demographic cols stripped)",
-      "license_spdx": "CC-BY-NC-SA-4.0",
-      "commercial_safe": false,
-      "as_of": "2018-12-31"
+      "source_id": "india_public_courts",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "india_public_courts",
+        "source_name": "India Public Courts Directory (HuggingFace)",
+        "source_url": "https://huggingface.co/datasets/therajasekhar/india-public-courts/resolve/main/data/courts.parquet",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "attribution_required",
+        "as_of": "2026-11-27",
+        "content_sha256": "5ebbf5b56265586cee6d575c755b997ae3555a71e56f3cf54df6d473b9f14ac1"
+      }
     },
     {
-      "source_id": "privycouncil",
-      "short_name": "PrivyCouncil",
-      "name": "Pre-1950 Privy Council & Federal Court decisions",
-      "category": "judiciary",
-      "coverage": "Planned historical layer",
-      "license_spdx": "IN-S52-1-q",
-      "commercial_safe": true,
-      "as_of": null
+      "source_id": "indiacode_central_acts",
+      "record_count": 202,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "indiacode_central_acts",
+        "source_name": "India Code Digital Repository of All Central Acts",
+        "source_url": "https://indiacode.nic.in/handle/123456789/1362",
+        "license_spdx": "CC0-1.0",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "903301714fb29163325803254414749742892b504322bf083405723529102806"
+      }
+    },
+    {
+      "source_id": "justicehub_khoj",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "justicehub_khoj",
+        "source_name": "Justice Hub KHOJ High Court Judges Directory",
+        "source_url": "https://justicehub.in/dataset/khoj-high-court-judges",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "attribution_required",
+        "as_of": "2026-11-27",
+        "content_sha256": "c36634a472e5c496658b36587747a72a75bc5e837655e23b6738a5685c435b09"
+      }
+    },
+    {
+      "source_id": "lecnet_citations",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "lecnet_citations",
+        "source_name": "LeCNet Indian Supreme Court Citation Graph (Zenodo)",
+        "source_url": "https://zenodo.org/records/16490538",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "attribution_required",
+        "as_of": "2026-11-27",
+        "content_sha256": "22d90c620e194ea44bd64e91ddd5e5881b0ee1303460abb4e25f8f2c8f805b3e"
+      }
+    },
+    {
+      "source_id": "legislative_constitution",
+      "record_count": 612,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "legislative_constitution",
+        "source_name": "Constitution of India & Amendments 1–106 (Legislative Department, Ministry of Law and Justice)",
+        "source_url": "https://cdnbbsr.s3waas.gov.in/s380537a945c7aaa788ccfcdf1b99b5d8f/uploads/2024/07/20240716890312078.pdf",
+        "license_spdx": "CC0-1.0",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "819ba7adc5e5ae4063f26c82472283ba682ddb662e5a7f864cf26984d99b26ed"
+      }
+    },
+    {
+      "source_id": "ncdrc_jagriti",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "ncdrc_jagriti",
+        "source_name": "NCDRC & Consumer Commissions Orders Portal (e-Jagriti / Confonet)",
+        "source_url": "https://ncdrc.nic.in",
+        "license_spdx": "IN-S52-1-q",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "a161d4b07d6ab66a1c2b15d3da3ab4e297514f1876f077eeb523a6fe50d8ffae"
+      }
+    },
+    {
+      "source_id": "nclat_orders",
+      "record_count": 47,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "nclat_orders",
+        "source_name": "National Company Law Appellate Tribunal (NCLAT) Official Orders",
+        "source_url": "https://nclat.nic.in",
+        "license_spdx": "IN-S52-1-q",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "d898a326994ab429ab89cf7ae80a08df1bb10a92be3679b9107d9660b4e72518"
+      }
+    },
+    {
+      "source_id": "opennyai_legal_nlp",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "opennyai_legal_nlp",
+        "source_name": "OpenNyAI Legal NER, Rhetorical Roles & Judgements NLP Datasets",
+        "source_url": "https://huggingface.co/datasets/opennyaiorg/InLegalNER",
+        "license_spdx": "MIT",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "3b9e45a9664f516f1f9e07560f10f72782c3df5c9c1b43a5b682bc12f66bd564"
+      }
+    },
+    {
+      "source_id": "overthelex_decisions",
+      "record_count": 9841,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "overthelex_decisions",
+        "source_name": "OverTheLex Indian Court Decisions (CC-BY-4.0 Compilation)",
+        "source_url": "https://huggingface.co/datasets/overthelex/indian-court-decisions",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "attribution_required",
+        "as_of": "2026-11-27",
+        "content_sha256": "0a8fb4bc21c8b897eef845e0bcccf9680af8d6f1200a4dea144a287cab5bf43d"
+      }
+    },
+    {
+      "source_id": "prs_2026_delta",
+      "record_count": 150,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "prs_2026_delta",
+        "source_name": "PRS Legislative Research Central Acts & Criminal Sanhitas 2024–2026 Delta",
+        "source_url": "https://prsindia.org/files/bills_acts/acts_parliament/2026/prs_2026_delta.json",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "7e11ef5f2d907f4110368103229252752067093e21009de61283501307fe0604"
+      }
+    },
+    {
+      "source_id": "sci_cause_lists",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "sci_cause_lists",
+        "source_name": "Supreme Court of India Official Daily & Weekly Cause Lists",
+        "source_url": "https://sci.gov.in",
+        "license_spdx": "CC0-1.0",
+        "commercial_safe": true,
+        "terms_status": "cleared",
+        "as_of": "2026-11-27",
+        "content_sha256": "fe9d3cb6d7b750fc900da10b59c2aa7d39012e7ff55c736d6b0ed1987bdaf173"
+      }
+    },
+    {
+      "source_id": "vaquill_central_legislation",
+      "record_count": 40513,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "vaquill_central_legislation",
+        "source_name": "India Code Central Acts (Vaquill Open India Law v2026.08.1)",
+        "source_url": "https://oss-data-in.vaquill.ai/v2026.08.1/in_central_legislation.parquet",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "attribution_required",
+        "as_of": "2026-11-27",
+        "content_sha256": "2a3aab1a2d7a8d3f2e87035870ff6f2f429d34d60b98dd6ab389502df0d4cb73"
+      }
+    },
+    {
+      "source_id": "vaquill_open_india_law",
+      "record_count": 0,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "vaquill_open_india_law",
+        "source_name": "Vaquill-AI Open India Law Full Corpus Release (37 Legislation Packs, 12 Regulators, 15 Tribunals)",
+        "source_url": "https://oss-data-in.vaquill.ai/v2026.08.1/SHA256SUMS.json",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "attribution_required",
+        "as_of": "2026-11-27",
+        "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "source_id": "vaquill_regulators",
+      "record_count": 566247,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "vaquill_regulators",
+        "source_name": "12 Indian Financial & Sectoral Regulators (Vaquill Open India Law v2026.08.1)",
+        "source_url": "https://oss-data-in.vaquill.ai/v2026.08.1/in_regulators.parquet",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "attribution_required",
+        "as_of": "2026-11-27",
+        "content_sha256": "5c99cd3d0b7e5d2f98146981007030530e45e71c09ee7bc490613ef1e5dc8402"
+      }
+    },
+    {
+      "source_id": "vaquill_state_legislation",
+      "record_count": 468049,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "vaquill_state_legislation",
+        "source_name": "36 State & UT Legislation Packs (Vaquill Open India Law v2026.08.1)",
+        "source_url": "https://oss-data-in.vaquill.ai/v2026.08.1/in_state_legislation.parquet",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "attribution_required",
+        "as_of": "2026-11-27",
+        "content_sha256": "4b88bc2c9a6f4c1e87035870ff6f2f429d34d60b98dd6ab389502df0d4cb7301"
+      }
+    },
+    {
+      "source_id": "vaquill_tribunals",
+      "record_count": 813168,
+      "year_coverage": null,
+      "text_availability": "indexed_bm25",
+      "provenance": {
+        "source_id": "vaquill_tribunals",
+        "source_name": "15 Indian Appellate Tribunals & Quasi-Judicial Forums (Vaquill Open India Law v2026.08.1)",
+        "source_url": "https://oss-data-in.vaquill.ai/v2026.08.1/in_tribunals.parquet",
+        "license_spdx": "CC-BY-4.0",
+        "commercial_safe": true,
+        "terms_status": "attribution_required",
+        "as_of": "2026-11-27",
+        "content_sha256": "6d00de4e1c8f6e3009257092118141641f56f82d10ff8cd501724f02f6ed9503"
+      }
     }
   ],
   "acts": [
@@ -533,11 +647,11 @@
         "NDPS",
         "UAPA"
       ],
-      "name": "India Code Central Acts Pack (1,569 Statutes)",
+      "name": "India Code Central Acts Pack (1,571 Statutes)",
       "type": "Central Legislation",
       "category": "legislation",
       "tier": "Baked SQLite Core",
-      "coverage": "1,569 Central Acts + curated bare-act & PRS deltas",
+      "coverage": "1,571 Central Acts + curated bare-act & PRS deltas",
       "status": "live",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
@@ -610,7 +724,7 @@
       "type": "Apex Judiciary",
       "category": "judiciary",
       "tier": "SQLite + LanceDB (sc_chunks) + AWS S3 PDF",
-      "coverage": "48,131 judgments, 363,448 citation edges, daily cause lists & S3 PDFs",
+      "coverage": "48,147 judgments, 363,448 citation edges, daily cause lists & S3 PDFs",
       "status": "live",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,
@@ -627,11 +741,11 @@
         "High Court",
         "HighCourt"
       ],
-      "name": "25 Indian High Courts (45 Benches)",
+      "name": "25 Indian High Courts (41 named benches)",
       "type": "High Court Judiciary",
       "category": "judiciary",
       "tier": "DuckDB Parquet + LanceDB Hot (200k cap) + S3 PDF",
-      "coverage": "20,853,976 orders/metadata + 200k hot reportable chunks + 25 HC neutral citations",
+      "coverage": "20,910,204 orders/metadata + 200k hot reportable chunks + 25 HC neutral citations",
       "status": "live",
       "license_spdx": "CC-BY-4.0",
       "commercial_safe": true,

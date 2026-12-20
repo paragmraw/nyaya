@@ -47,6 +47,8 @@ from .manifest import (
     MAX_RESOLVED_PARTITIONS,
     CorpusManifest,
     PartitionEntry,
+    _court_filter_keys,
+    _match_court,
     resolve_partitions,
 )
 from .sqlite_store import _distinct_lower, _extract_fts_tokens
@@ -106,6 +108,33 @@ _YEAR_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|[/\\])year=(\d{4})"),
     re.compile(r"(?:^|[/\\])decade=(\d{4})s?"),
 )
+
+
+def _count_matching_manifest_partitions(
+    ds_meta: Any,
+    *,
+    court: str | list[str] | None = None,
+    state: str | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+) -> int:
+    """Count manifest partitions matching prune filters without the MAX_RESOLVED_PARTITIONS cap."""
+    if ds_meta is None:
+        return 0
+    court_keys = _court_filter_keys(court)
+    norm_state = normalize_jurisdiction(state)
+    count = 0
+    for part in ds_meta.partitions:
+        if court_keys is not None and not _match_court(part.court_code or part.court_name, court_keys):
+            continue
+        if norm_state is not None and (part.state_code or "").lower() != norm_state.lower():
+            continue
+        if year_from is not None and part.year_max is not None and part.year_max < year_from:
+            continue
+        if year_to is not None and part.year_min is not None and part.year_min > year_to:
+            continue
+        count += 1
+    return count
 
 
 def _select_diverse_partitions(
@@ -337,6 +366,7 @@ class DuckDBStore:
         )
         self.query_timeout_s = query_timeout_s
         self._lock = threading.Lock()
+        self._local = threading.local()
         self._con: duckdb.DuckDBPyConnection | None = None
         self._secret_configured = False
         self._schema_cache: OrderedDict[tuple[str, tuple[str, ...]], set[str]] = OrderedDict()
@@ -483,7 +513,7 @@ class DuckDBStore:
             selective = bool(cnr) or bool(court) or bool(state) or narrow_year
             if not selective:
                 raise QueryTooBroad(
-                    "High Court 20.7M-record scan requires at least one partition-narrowing "
+                    "High Court ~20.9M-record scan requires at least one partition-narrowing "
                     "filter (court, state, cnr, or year window <= 5 years).",
                     hint="Pass court='7_26', state='MH', a specific CNR, or year_from/year_to within 5 years.",
                 )
@@ -493,7 +523,7 @@ class DuckDBStore:
             selective = bool(cnr) or bool(state) or narrow_year
             if not selective:
                 raise QueryTooBroad(
-                    "District Court 81M-record scan requires state, a specific CNR, or a <=5-year year window.",
+                    "District Court ~80.9M-record scan requires state, a specific CNR, or a <=5-year year window.",
                     hint="Pass state='MH' or year_from/year_to within 5 years.",
                 )
         elif dataset == "all":
@@ -588,10 +618,30 @@ class DuckDBStore:
             s3_bucket=self.settings.bucket_name if self.settings else None,
             offline_only=self.offline_only,
         )
+        max_search_partitions = 24
         partitions = _select_diverse_partitions(
             raw_partitions,
-            max_partitions=24,
+            max_partitions=max_search_partitions,
             manifest_partitions=ds_meta.partitions if ds_meta else None,
+        )
+        total_matching_partitions = (
+            max(
+                len(raw_partitions),
+                _count_matching_manifest_partitions(
+                    ds_meta,
+                    court=None if dataset == "district_court" else court_values,
+                    state=state,
+                    year_from=year_from,
+                    year_to=year_to,
+                ),
+            )
+            if len(raw_partitions) >= MAX_RESOLVED_PARTITIONS
+            else len(raw_partitions)
+        )
+        self._local.last_search_partition_info = (
+            len(partitions),
+            total_matching_partitions,
+            max_search_partitions,
         )
         if not partitions:
             return [], 0
@@ -1033,10 +1083,25 @@ class DuckDBStore:
             s3_bucket=self.settings.bucket_name if self.settings else None,
             offline_only=self.offline_only,
         )
+        max_agg_partitions = 25
         partitions = _select_diverse_partitions(
             raw_partitions,
-            max_partitions=25,
+            max_partitions=max_agg_partitions,
             manifest_partitions=ds_meta.partitions if ds_meta else None,
+        )
+        total_matching_partitions = (
+            max(
+                len(raw_partitions),
+                _count_matching_manifest_partitions(
+                    ds_meta,
+                    court=None if ds_name == "district_court" else court_values,
+                    state=state,
+                    year_from=year_from,
+                    year_to=year_to,
+                ),
+            )
+            if len(raw_partitions) >= MAX_RESOLVED_PARTITIONS
+            else len(raw_partitions)
         )
 
         self._validate_breadth(
@@ -1222,15 +1287,22 @@ class DuckDBStore:
             buckets[0].samples = cards
 
         ds_meta = self.manifest.datasets[ds_name]
+        caveat = (
+            "eCourts disposal labels vary across High Courts; pre-2015 act tags may be incomplete; "
+            "DDL District dataset covers 2010-2018 only (CC-BY-NC-SA-4.0)."
+        )
+        if total_matching_partitions > len(partitions):
+            caveat += (
+                f" Partition-sampled estimate: scanned {len(partitions)} of {total_matching_partitions} "
+                f"matching Parquet partitions (cap {max_agg_partitions}); total_matched reflects "
+                "sampled partitions only."
+            )
         return AnalyticsResult(
             dataset=ds_name,
             group_by=group_by,
             total_matched=total_matched,
             buckets=buckets,
-            completeness_caveat=(
-                "eCourts disposal labels vary across High Courts; pre-2015 act tags may be incomplete; "
-                "DDL District dataset covers 2010-2018 only (CC-BY-NC-SA-4.0)."
-            ),
+            completeness_caveat=caveat,
             provenances=[
                 SourceProvenance(
                     source_id=f"parquet-{ds_name}",

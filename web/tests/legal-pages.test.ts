@@ -83,7 +83,7 @@ test("legal-facts constants match verified values", async () => {
   assert.equal(facts.CHAT_MODEL, "nvidia/nemotron-3.5-lightning-30b-a3b");
   assert.equal(facts.HISTORY_TURNS, 8);
   assert.equal(facts.MESSAGE_MAX_CHARS, 16000);
-  assert.equal(facts.CORPUS_BASELINE, "corpus-v2026.12.01-v22");
+  assert.equal(facts.CORPUS_BASELINE, "corpus-v2026.12.20-33");
 });
 
 test("all six info routes exist", () => {
@@ -148,9 +148,16 @@ test("privacy page discloses the LLM processor and browser storage", () => {
     /governed by\s+NVIDIA/i.test(src),
     "NVIDIA data handling must be framed as governed by NVIDIA's terms",
   );
+  assert.ok(
+    !/message lengths|processing phase, latency, token counts/i.test(src),
+    "privacy page must not overstate structured preview telemetry logging",
+  );
+  for (const token of ["20 heavy", "120 health", "64 global", "45-second"]) {
+    assert.ok(src.includes(token), `privacy page missing rate/concurrency limit: ${token}`);
+  }
 });
 
-test("disclaimer carries the not-legal-advice anchor", () => {
+test("disclaimer carries the not-legal-advice anchor and accurate OCR metadata", () => {
   const src = pageSrc("/disclaimer/");
   assert.ok(
     src.includes("not legal advice") || src.toLowerCase().includes("not legal advice"),
@@ -160,9 +167,17 @@ test("disclaimer carries the not-legal-advice anchor", () => {
     /unverified_automated/.test(src),
     "disclaimer page must disclose the unverified_automated precedent status",
   );
+  assert.ok(
+    !/scanned PDFs are rejected/i.test(src),
+    "disclaimer metadata must not claim scanned PDFs are rejected",
+  );
+  assert.ok(
+    /15-page bounded OCR/i.test(src) && /fail closed/i.test(src) && /metadata_only|metadata-only/i.test(src),
+    "disclaimer must describe default-enabled 15-page bounded OCR and fail-closed metadata-only limit over 15 pages",
+  );
 });
 
-test("terms page states the licensing posture", () => {
+test("terms page states the licensing posture and rate/concurrency limits", () => {
   const src = pageSrc("/terms/");
   assert.ok(src.includes("Apache-2.0"), "terms page must state the code license");
   assert.ok(src.includes("CC-BY-4.0"), "terms page must state the corpus license family");
@@ -170,6 +185,9 @@ test("terms page states the licensing posture", () => {
     src.includes("s. 52(1)(q)") || src.includes("s.52(1)(q)") || src.toLowerCase().includes("s 52(1)(q)"),
     "terms page must state the s.52(1)(q) statutory basis",
   );
+  for (const token of ["20 heavy", "120 health", "64 global", "45-second"]) {
+    assert.ok(src.includes(token), `terms page missing rate/concurrency limit: ${token}`);
+  }
 });
 
 test("faq page renders from the faq schema, not re-typed copy", () => {

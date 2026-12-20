@@ -125,6 +125,9 @@ describe("Topnav", () => {
     expect(screen.queryByRole("dialog", { name: "Connect Nyaya MCP server" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Legal & FAQ/i }));
-    expect(screen.getByRole("dialog", { name: "Legal and trust information" })).toBeInTheDocument();
+    const legalDialog = screen.getByRole("dialog", { name: "Legal and trust information" });
+    expect(legalDialog).toBeInTheDocument();
+    expect(legalDialog).toHaveTextContent(/--offline-only/i);
+    expect(legalDialog).toHaveTextContent(/NYAYA_OFFLINE_ONLY=1/);
   });
 });

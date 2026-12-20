@@ -9,7 +9,7 @@ import { API_VERSION, pageOpenGraph } from "@/lib/site";
 export const metadata: Metadata = {
   title: "Home",
   description:
-    "Database-free Indian law MCP server & assistant. Search 37 legislatures, 12 regulators, 24 tribunals & Consumer Commissions, 48k+ Supreme Court judgments, 20.85M+ High Court orders, and 80.9M+ DDL District records.",
+    "Database-free Indian law MCP server & assistant. Search 37 legislatures, 12 regulators, 24 tribunals & Consumer Commissions, 48k+ Supreme Court judgments, 20.91M+ High Court orders, and 80.9M+ DDL District records.",
   openGraph: pageOpenGraph({
     title: "Nyaya v2.2 - Indian Law MCP & Legal Research Assistant",
     description:

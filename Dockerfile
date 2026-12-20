@@ -14,10 +14,9 @@
 FROM node:26-alpine@sha256:25872ce423ce85ce4998f8add762111cafba01acd22447fb776e30ec0b11938b AS web-builder
 ENV NODE_ENV=production
 WORKDIR /web
-# Install deps first for layer caching. Use `npm install` (not `npm ci`) so
-# Linux-specific optional bindings are resolved cleanly.
+# Install deps strictly from lockfile for reproducible builds.
 COPY web/package.json web/package-lock.json ./
-RUN npm install --no-audit --no-fund --include=dev
+RUN npm ci --no-audit --no-fund --include=dev
 COPY web/ .
 RUN npm run build
 # Output: /web/out/
@@ -55,12 +54,18 @@ RUN mkdir -p /app/duckdb_ext \
 RUN mkdir -p /app/models \
     && FASTEMBED_CACHE_PATH=/app/models python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-small-en-v1.5')"
 
-# Install nyaya-mcp package & console scripts (`nyaya-mcp`, `nyaya`, `nyaya-ingest`).
+# Install nyaya-mcp package & console scripts (`nyaya-mcp`, `nyaya`).
+# Note: `nyaya-ingest` is declared in pyproject.toml scripts but requires the
+# `[ingest]` extra (omitted from slim runtime containers), so it is stripped
+# from /usr/local/bin in the runtime stage below.
 # Installed after dependency & httpfs layers to preserve Docker layer caching.
 COPY mcp/nyaya/ ./nyaya/
 RUN uv pip install --system --no-cache --no-deps .
 
 # --- Stage 2b: dual-mode SQLite core baker (prod artifact OR CI mini_corpus) --
+# Production Railway builds MUST pass both NYAYA_CORE_SQLITE_URL and
+# NYAYA_CORE_SQLITE_SHA256. Leaving them empty bakes the synthetic mini_corpus
+# fixture for CI/local dev only.
 FROM py-builder AS data-stage
 
 ARG NYAYA_CORE_SQLITE_URL=""
@@ -99,6 +104,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     FASTEMBED_CACHE_PATH=/app/models \
     NYAYA_HYBRID_SEARCH=true \
     NYAYA_ENABLE_OCR=true \
+    NYAYA_ALLOW_DIRECT_EXPOSURE=1 \
     PORT=8000
 
 # Apply latest Debian security patches (Trivy gate fails on fixable HIGH/CRITICAL
@@ -115,10 +121,11 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# Python packages and console scripts from py-builder; strip build-only uv.
+# Python packages and console scripts from py-builder; strip build-only uv and
+# the offline-only nyaya-ingest entrypoint (its [ingest] extra is not installed).
 COPY --from=py-builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=py-builder /usr/local/bin /usr/local/bin
-RUN rm -f /usr/local/bin/uv
+RUN rm -f /usr/local/bin/uv /usr/local/bin/nyaya-ingest
 
 # Pre-installed DuckDB httpfs extension, FastEmbed ONNX model cache, and baked SQLite core corpus.
 COPY --from=py-builder --chown=nyaya:nyaya /app/duckdb_ext /app/duckdb_ext

@@ -98,6 +98,27 @@ def _card_is_banned(card: JudgmentCard, docket_extra: Any = None) -> bool:
     ).blocked
 
 
+def _meta_is_banned(meta: JudgmentMeta) -> bool:
+    return record_ban(
+        (
+            meta.snippet,
+            meta.title,
+            meta.cnr,
+            meta.case_id,
+            meta.court_name,
+            meta.court_code,
+            meta.bench,
+            meta.author_judge,
+            meta.disposal_nature,
+            meta.case_type,
+            meta.petitioner,
+            meta.respondent,
+            *meta.coram,
+        ),
+        meta.docket_extra if isinstance(meta.docket_extra, dict) else None,
+    ).blocked
+
+
 def _framed_card_dict(
     card: JudgmentCard, *, cap: int = 400
 ) -> dict[str, Any] | None:
@@ -367,10 +388,7 @@ def _audit_parsed_citation(
         )
 
     meta = metas[0]
-    if record_ban(
-        (meta.snippet, meta.title, meta.cnr, meta.bench, meta.author_judge, meta.disposal_nature),
-        meta.docket_extra,
-    ).blocked:
+    if _meta_is_banned(meta):
         return _banned_judgment_finding(p.raw_text, p.span, parsed_dict)
 
     card = SqliteStore._meta_to_card(meta)
@@ -577,17 +595,7 @@ def _run_verify_citations(
                     resolved_jm = jm
                     doc_id = jm.case_id
                     prov = jm.provenance
-                    if record_ban(
-                        (
-                            jm.snippet,
-                            jm.title,
-                            jm.cnr,
-                            jm.bench,
-                            jm.author_judge,
-                            jm.disposal_nature,
-                        ),
-                        jm.docket_extra,
-                    ).blocked:
+                    if _meta_is_banned(jm):
                         findings.append(
                             _banned_judgment_finding(
                                 q_in.citation,

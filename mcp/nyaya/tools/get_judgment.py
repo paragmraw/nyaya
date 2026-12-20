@@ -451,7 +451,15 @@ async def get_judgment(
     max_chars: int = 24_000,
     commercial_safe_only: bool = False,
 ) -> JudgmentViewResponse:
-    """Fetch windowed judgment excerpts, in-judgment BM25 search, or docket metadata."""
+    """Fetch windowed judgment excerpts, in-judgment BM25 search, or docket metadata.
+
+    Before serving PDF body text, the full document (bounded by ``MAX_PDF_PAGES``)
+    is scanned for operative publication bans. Scanned PDFs up to 15 pages are
+    OCR'd within ``MAX_OCR_PAGES_PER_REQUEST``; scanned PDFs exceeding that bound
+    (or otherwise lacking full-document coverage) fail closed to metadata-only
+    for ``view='overview'`` and raise ``PdfFetchError(reason='ban_scan_unavailable')``
+    for ``paragraphs``, ``pages``, and ``search_within``.
+    """
     validate_citation_inputs(identifier=identifier)
     validate_citation_inputs(identifier=case_id)
     ident = (identifier or case_id or "").strip()
@@ -629,9 +637,18 @@ async def get_judgment(
                         ),
                     )
                 raise PdfFetchError(
-                    "Full-document publication-ban scan is unavailable for this judgment.",
+                    (
+                        "Full-document publication-ban verification could not be completed "
+                        "for this judgment (for example, a scanned PDF exceeds the 15-page "
+                        "bounded OCR limit, exceeds the 1200-page cap, or the PDF could not "
+                        "be fetched); failing closed to verified metadata only."
+                    ),
                     reason="ban_scan_unavailable",
-                    hint="Only verified metadata can be returned for this record.",
+                    hint=(
+                        "Use view='docket' or view='overview' for verified case metadata. "
+                        "Scanned PDFs exceeding the 15-page OCR bound fail closed for "
+                        "publication-ban safety."
+                    ),
                 )
             content = await get_pdf_fetcher().fetch_and_read(
                 meta,
@@ -651,15 +668,21 @@ async def get_judgment(
                     hint=exc.hint
                     or "Use view='docket' or view='overview' for verified case metadata when the upstream S3 PDF is unavailable.",
                 ) from exc
-            warning = (
-                "Per-request cold PDF scan budget exhausted; returning verified "
-                "case metadata only (no document text)."
-                if exc.reason == "ban_scan_budget_exhausted"
-                else (
+            if exc.reason == "ban_scan_budget_exhausted":
+                warning = (
+                    "Per-request cold PDF scan budget exhausted; returning verified "
+                    "case metadata only (no document text)."
+                )
+            elif exc.reason == "ban_scan_unavailable":
+                warning = (
+                    f"Full-document publication-ban scan unavailable ({exc.message}); "
+                    "returning verified case metadata and docket."
+                )
+            else:
+                warning = (
                     f"Upstream S3 PDF unavailable ({exc.message}); "
                     "returning verified case metadata and docket."
                 )
-            )
             if meta.snippet:
                 paras = [p.strip() for p in meta.snippet.split("\n\n") if p.strip()] or [meta.snippet]
                 raw_excerpts = [
@@ -813,7 +836,10 @@ def register(mcp: Any) -> None:
             "'pages' (1-based page_start..page_end window, max 10 pages / 30 KB), 'search_within' "
             "(ephemeral BM25 ranking inside the judgment PDF for within_query), and 'docket' "
             "(structured case-level docket metadata). Never guesses on ambiguous case names "
-            "(raises ambiguous_reference with top-5 candidate cards)."
+            "(raises ambiguous_reference with top-5 candidate cards). "
+            "Scanned PDFs up to 15 pages support bounded OCR; scanned PDFs exceeding "
+            "the 15-page OCR bound fail closed to metadata-only because full-document "
+            "publication-ban verification cannot complete."
         ),
         annotations={
             "readOnlyHint": True,

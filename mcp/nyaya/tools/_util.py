@@ -182,6 +182,7 @@ def resolve_act_and_ref(
 _STATUTE_STATUS_VALUES = frozenset(
     {
         "in_force",
+        "not_yet_in_force",
         "repealed",
         "omitted",
         "struck_down",

@@ -151,7 +151,10 @@ async def test_get_judgment_fails_closed_when_scan_unavailable(
     # Overview degrades to the already-ban-scanned indexed snippet only.
     resp = await get_judgment_mod.get_judgment(identifier="2024 INSC 1", view="overview")
     assert resp.extraction_method == "metadata_only"
-    assert resp.warning is not None and "Upstream S3 PDF unavailable" in resp.warning
+    assert resp.warning is not None
+    assert "Full-document publication-ban scan unavailable" in resp.warning
+    assert "Upstream S3 PDF unavailable" not in resp.warning
+    assert "15-page" in resp.warning
     assert resp.excerpts and resp.excerpts[0].text.startswith("<corpus_text ")
 
 

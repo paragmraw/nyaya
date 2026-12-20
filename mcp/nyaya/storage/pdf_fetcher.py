@@ -1484,9 +1484,11 @@ class DirectS3PdfFetcher:
     async def fetch_document_text(self, meta: JudgmentMeta) -> str | None:
         """Return the full extracted document text for a publication-ban scan.
 
-        Returns ``None`` when the document cannot be scanned (scanned image with
-        no text layer, fetch failure, or a PDF above the 1200-page cap). The
-        result is bounded by ``MAX_PDF_PAGES`` through ``enforce_page_cap``.
+        Returns ``None`` when the document cannot be fully verified for a
+        publication ban (fetch failure, a PDF above the 1200-page cap, or a
+        scanned PDF whose OCR is truncated beyond ``MAX_OCR_PAGES_PER_REQUEST``
+        pages). Callers must fail closed on ``None``. The result is bounded by
+        ``MAX_PDF_PAGES`` through ``enforce_page_cap``.
         """
         url = validate_s3_pdf_target(meta.pdf_s3_bucket, meta.pdf_s3_key)
         cache_key = hashlib.sha256(
@@ -1543,10 +1545,12 @@ class DirectS3PdfFetcher:
         ):
             log.warning(
                 "Full-document ban scan for %s is not authoritative: OCR/extraction "
-                "covered %d of %d pages; failing closed.",
+                "covered %d of %d pages (ocr_truncated=%s, max_ocr_pages=%d); failing closed.",
                 meta.case_id,
                 len(page_numbers),
                 total_pages,
+                bool(extracted.get("ocr_truncated")),
+                MAX_OCR_PAGES_PER_REQUEST,
             )
             return None
         pages = extracted.get("pages") or []

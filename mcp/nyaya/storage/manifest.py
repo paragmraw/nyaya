@@ -6,6 +6,8 @@ import hashlib
 import ipaddress
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -38,6 +40,8 @@ _TRUSTED_REDIRECT_SUFFIXES: tuple[str, ...] = (
 _BLOCKED_REDIRECT_HOSTS: frozenset[str] = frozenset(
     {"localhost", "metadata.google.internal", "169.254.169.254"}
 )
+REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+MAX_SAFE_REDIRECTS = 6
 _RELEASE_PREFIX_RE = re.compile(r"^releases/[^/]+/")
 
 
@@ -102,16 +106,16 @@ def _is_trusted_redirect_host(source_host: str, target_host: str) -> bool:
     return any(tgt == sfx or tgt.endswith(f".{sfx}") for sfx in _TRUSTED_REDIRECT_SUFFIXES)
 
 
-def _validate_manifest_redirect_target(source_url: str, target_url: str) -> None:
-    src_parsed = urlsplit(source_url)
-    tgt_parsed = urlsplit(target_url)
-    if tgt_parsed.scheme.lower() != "https":
-        raise ValueError(f"Blocked non-HTTPS manifest redirect to {target_url!r}")
-    if not tgt_parsed.hostname or tgt_parsed.username is not None or tgt_parsed.password is not None:
-        raise ValueError(f"Invalid manifest redirect URL {target_url!r}")
-    host = tgt_parsed.hostname.strip().lower()
+def validate_https_url(url: str, *, context: str = "download") -> None:
+    """Validate that ``url`` is HTTPS, has no userinfo, and targets a public host."""
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Blocked non-HTTPS {context} URL {url!r}")
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Invalid {context} URL {url!r}")
+    host = parsed.hostname.strip().lower()
     if host in _BLOCKED_REDIRECT_HOSTS or host.endswith((".local", ".internal")):
-        raise ValueError(f"Blocked private/local manifest redirect host {host!r}")
+        raise ValueError(f"Blocked private/local {context} host {host!r}")
     try:
         ip = ipaddress.ip_address(host)
         if (
@@ -122,13 +126,76 @@ def _validate_manifest_redirect_target(source_url: str, target_url: str) -> None
             or ip.is_multicast
             or ip.is_unspecified
         ):
-            raise ValueError(f"Blocked non-public IP redirect host {host!r}")
+            raise ValueError(f"Blocked non-public IP {context} host {host!r}")
     except ValueError as exc:
         if "Blocked non-public IP" in str(exc):
             raise
-    src_host = (src_parsed.hostname or "").strip().lower()
-    if not _is_trusted_redirect_host(src_host, host):
-        raise ValueError(f"Blocked untrusted manifest redirect host {host!r}")
+
+
+def validate_redirect_target(
+    source_url: str,
+    target_url: str,
+    *,
+    context: str = "manifest",
+) -> None:
+    """Validate that a redirect target is HTTPS, public, and on a trusted host."""
+    validate_https_url(target_url, context=f"{context} redirect")
+    src_host = (urlsplit(source_url).hostname or "").strip().lower()
+    tgt_host = (urlsplit(target_url).hostname or "").strip().lower()
+    if not _is_trusted_redirect_host(src_host, tgt_host):
+        raise ValueError(f"Blocked untrusted {context} redirect host {tgt_host!r}")
+
+
+def safe_get_json(
+    client: httpx.Client,
+    url: str,
+    *,
+    max_redirects: int = MAX_SAFE_REDIRECTS,
+    context: str = "manifest",
+) -> Any:
+    """GET JSON from ``url`` with ``follow_redirects=False`` and SSRF-safe redirect checks."""
+    current_url = str(url)
+    validate_https_url(current_url, context=context)
+    for _ in range(max_redirects):
+        resp = client.get(current_url, follow_redirects=False)
+        if resp.status_code in REDIRECT_STATUS_CODES:
+            location = resp.headers.get("Location") or resp.headers.get("location")
+            if not location:
+                raise ValueError(f"Redirect {resp.status_code} missing Location header")
+            next_url = urljoin(current_url, location)
+            validate_redirect_target(current_url, next_url, context=context)
+            current_url = next_url
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    raise ValueError(f"Too many redirects while fetching {context}")
+
+
+@contextmanager
+def safe_stream_get(
+    client: httpx.Client,
+    url: str,
+    *,
+    max_redirects: int = MAX_SAFE_REDIRECTS,
+    context: str = "download",
+) -> Iterator[httpx.Response]:
+    """Stream-GET ``url`` with ``follow_redirects=False`` and SSRF-safe redirect checks."""
+    current_url = str(url)
+    validate_https_url(current_url, context=context)
+    for _ in range(max_redirects):
+        with client.stream("GET", current_url, follow_redirects=False) as resp:
+            if resp.status_code in REDIRECT_STATUS_CODES:
+                location = resp.headers.get("Location") or resp.headers.get("location")
+                if not location:
+                    raise ValueError(f"Redirect {resp.status_code} missing Location header")
+                next_url = urljoin(current_url, location)
+                validate_redirect_target(current_url, next_url, context=context)
+                current_url = next_url
+                continue
+            resp.raise_for_status()
+            yield resp
+            return
+    raise ValueError(f"Too many redirects while fetching {context}")
 
 
 def load_manifest(
@@ -155,15 +222,16 @@ def load_manifest(
         )
     try:
         current_url = str(source)
+        validate_https_url(current_url, context="manifest")
         data: Any = None
-        for _ in range(6):
+        for _ in range(MAX_SAFE_REDIRECTS):
             resp = httpx.get(current_url, timeout=timeout_s, follow_redirects=False)
-            if resp.status_code in (301, 302, 303, 307, 308):
+            if resp.status_code in REDIRECT_STATUS_CODES:
                 location = resp.headers.get("Location") or resp.headers.get("location")
                 if not location:
                     raise ValueError(f"Redirect {resp.status_code} missing Location header")
                 next_url = urljoin(current_url, location)
-                _validate_manifest_redirect_target(current_url, next_url)
+                validate_redirect_target(current_url, next_url, context="manifest")
                 current_url = next_url
                 continue
             resp.raise_for_status()

@@ -1,4 +1,4 @@
-"""MCP v2.1 15-tool surface and fail-fast registration guard for Nyaya."""
+"""MCP v2.2 15-tool surface and fail-fast registration guard for Nyaya."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ __all__ = [
     "verify_citations",
 ]
 
-# Exact 15 canonical v2.1 tools in registration order.
+# Exact 15 canonical v2.2 tools in registration order.
 _REGISTRATIONS: list[tuple[Any, str, frozenset[str]]] = [
     (_search_statutes, "search_statutes", frozenset({"search_statutes"})),
     (_get_provision, "get_provision", frozenset({"get_provision"})),
@@ -91,7 +91,7 @@ def _registered_tool_names(mcp: Any) -> set[str] | None:
 
 
 def register(mcp: Any) -> None:
-    """Register all 15 v2.1 tools, failing loudly on any registration problem."""
+    """Register all 15 v2.2 tools, failing loudly on any registration problem."""
     for reg_fn, name, expected in _REGISTRATIONS:
         before = _registered_tool_names(mcp)
         try:

@@ -809,6 +809,9 @@ def test_cli_sync_packs_all_and_sha256_and_traversal_guards(tmp_path: Path, monk
                 },
                 "parquet_manifest": {
                     "url": "https://mirror.example.org/manifest.json",
+                    "sha256": hashlib.sha256(
+                        json.dumps(parquet_manifest_obj).encode("utf-8")
+                    ).hexdigest(),
                 },
             }
         ).encode("utf-8"),

@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import lancedb
 import pyarrow as pa
 import pytest
 
+from nyaya import __version__
 from nyaya.ingest.builders.lance_fts import build_lance_fts_tables
 from nyaya.ingest.builders.sqlite_core import create_mini_ingest_input
-from nyaya.ingest.cli import _resolve_publish_clients
+from nyaya.ingest.cli import _build_parser, _resolve_publish_clients
 from nyaya.ingest.cli import main as ingest_cli_main
 from nyaya.storage.manifest import CorpusManifest, DatasetManifest, PartitionEntry
 
@@ -110,6 +112,10 @@ def test_cli_build_lance_subset_and_gate_delta_and_publish_merge(tmp_path: Path)
     baseline_path = work_dir / "baseline-manifest.json"
     baseline = CorpusManifest(
         release_tag="corpus-v2026.12.01-1",
+        core_sqlite={
+            "s3_key": "releases/corpus-v2026.12.01-1/nyaya-core.sqlite.zst",
+            "sha256": "c" * 64,
+        },
         lancedb_prefix="releases/corpus-v2026.12.01-1/lancedb",
         lancedb_tables={
             "sc_chunks": "releases/corpus-v2026.12.01-1/lancedb",
@@ -340,3 +346,18 @@ def test_cli_build_parquet_forwards_baseline_manifest(
     assert captured["baseline_manifest"] == bm
     assert captured["datasets"] == {"supreme_court", "high_court"}
     assert captured["hc_year_from"] == 2020
+
+
+def test_cli_parser_version_and_dynamic_default_release_tag() -> None:
+    parser = _build_parser()
+    assert parser.description is not None
+    assert f"Nyaya v{__version__}" in parser.description
+    assert "v2.1" not in parser.description
+
+    tag_re = re.compile(r"^corpus-v\d{4}\.\d{2}\.\d{2}$")
+    pub_args = parser.parse_args(["publish", "--dry-run"])
+    all_args = parser.parse_args(["all", "--fixture", "--dry-run"])
+    assert tag_re.match(pub_args.tag), f"Unexpected publish default tag: {pub_args.tag!r}"
+    assert tag_re.match(all_args.tag), f"Unexpected all default tag: {all_args.tag!r}"
+    assert pub_args.tag != "v2026.11.22"
+    assert all_args.tag != "v2026.11.22"

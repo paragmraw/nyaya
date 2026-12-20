@@ -1,8 +1,11 @@
-"""Rate-limiting and streaming body-size-cap middleware for the Nyaya v2.1 ASGI app.
+"""Rate-limiting and streaming body-size-cap middleware for the Nyaya v2.2 ASGI app.
 
 Hardened against:
 1. Spoofed left-most ``X-Forwarded-For`` headers (parses right-to-left using
-   ``trusted_proxy_hops``, defaulting to 1 for Railway edge proxy).
+   ``trusted_proxy_hops``, defaulting to 0 outside Railway / 1 when
+   ``RAILWAY_ENVIRONMENT`` is set; honoured only when ``trust_proxy_headers``
+   is truthy, ``trusted_proxy_hops > 0``, and the peer matches
+   ``trusted_proxy_cidrs``).
 2. Unbounded in-memory IP counter growth (``InMemoryBackend`` uses an LRU
    ``OrderedDict`` capped at ``max_keys`` with expired-window eviction).
 3. Malformed/negative ``Content-Length`` headers (returns ``400`` instead of ``500``).
@@ -37,13 +40,16 @@ def _peer_is_trusted(peer: str, cidrs: tuple[str, ...]) -> bool:
     """Return True when the socket peer is inside a configured proxy network."""
     if not cidrs:
         # Explicit opt-in with no CIDR allowlist: trust the peer because the
-        # operator configured a proxy hop count; safe by default because hops
-        # default to 0 and this branch requires an explicit setting.
+        # operator enabled proxy-header trust and configured a hop count; safe
+        # by default because hops default to 0 and trust_proxy_headers defaults
+        # to False outside Railway.
         return True
     try:
         address = ipaddress.ip_address(peer)
     except ValueError:
         return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
     for cidr in cidrs:
         try:
             if address in ipaddress.ip_network(cidr, strict=False):
@@ -51,6 +57,32 @@ def _peer_is_trusted(peer: str, cidrs: tuple[str, ...]) -> bool:
         except ValueError:
             continue
     return False
+
+
+def _resolve_proxy_trust(
+    *,
+    trusted_proxy_hops: int | None = None,
+    trust_proxy_headers: bool | None = None,
+    trusted_proxy_cidrs: tuple[str, ...] | None = None,
+) -> tuple[int, bool, tuple[str, ...]]:
+    """Resolve effective ``(hops, trust_headers, cidrs)`` from overrides or settings."""
+    settings = get_rate_limit_settings()
+    hops = (
+        settings.trusted_proxy_hops
+        if trusted_proxy_hops is None
+        else max(0, int(trusted_proxy_hops))
+    )
+    trust_headers = (
+        settings.trust_proxy_headers
+        if trust_proxy_headers is None
+        else bool(trust_proxy_headers)
+    )
+    cidrs = (
+        settings.trusted_proxy_cidrs
+        if trusted_proxy_cidrs is None
+        else tuple(trusted_proxy_cidrs)
+    )
+    return hops, trust_headers, cidrs
 
 
 def _get_remote_address(
@@ -62,38 +94,27 @@ def _get_remote_address(
 ) -> str:
     """Extract the client IP, honouring X-Forwarded-For only from a trusted proxy.
 
-    Defaults are fail-safe: hops=0 means the header is ignored and the socket
-    peer is the key. When a deployment explicitly configures one or more proxy
-    hops, the header is honoured only if the immediate peer is in the configured
-    proxy CIDRs and the header carries at least that many entries. A shorter
-    chain is ignored instead of clamping to the attacker-controlled left-most
-    element.
+    Defaults are fail-safe: hops=0 and trust_proxy_headers=False mean the header
+    is ignored and the socket peer is the key. Proxy headers are honoured only
+    when ``trust_proxy_headers`` is truthy AND ``trusted_proxy_hops > 0`` AND the
+    immediate peer is in ``trusted_proxy_cidrs`` (when configured) AND the header
+    carries at least ``hops`` entries. A shorter chain is ignored instead of
+    clamping to the attacker-controlled left-most element.
     """
-    settings = get_rate_limit_settings()
-    hops = (
-        settings.trusted_proxy_hops
-        if trusted_proxy_hops is None
-        else max(0, int(trusted_proxy_hops))
-    )
-    trust_headers = (
-        (settings.trust_proxy_headers or hops > 0)
-        if trust_proxy_headers is None
-        else bool(trust_proxy_headers)
-    )
-    cidrs = (
-        settings.trusted_proxy_cidrs
-        if trusted_proxy_cidrs is None
-        else tuple(trusted_proxy_cidrs)
+    hops, trust_headers, cidrs = _resolve_proxy_trust(
+        trusted_proxy_hops=trusted_proxy_hops,
+        trust_proxy_headers=trust_proxy_headers,
+        trusted_proxy_cidrs=trusted_proxy_cidrs,
     )
     peer = request.client.host if request.client else "unknown"
 
     if hops <= 0 or not trust_headers:
         return peer
 
-    forwarded = request.headers.get("x-forwarded-for")
-    if not forwarded:
+    raw_headers = request.headers.getlist("x-forwarded-for")
+    if not raw_headers:
         return peer
-    parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+    parts = [p.strip() for hdr in raw_headers for p in hdr.split(",") if p.strip()]
     if len(parts) < hops:
         return peer
     if not _peer_is_trusted(peer, cidrs):

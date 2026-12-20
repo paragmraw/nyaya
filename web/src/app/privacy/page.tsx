@@ -77,10 +77,11 @@ export default function PrivacyPage() {
             </p>
             <p>
               <strong>The server keeps no conversation records.</strong> There
-              is no conversation database on the server; per-request logs carry
-              request ids and message lengths, not message text. Platform-level
-              log retention is controlled by the hosting provider and is not
-              determined by this codebase.
+              is no conversation database on the server; preview application
+              logs emit warnings and errors only (such as request or call IDs
+              on failures, tool names, and retry diagnostics) rather than
+              routine message text. Platform-level log retention is controlled
+              by the hosting provider and is not determined by this codebase.
             </p>
           </div>
         </section>
@@ -103,16 +104,18 @@ export default function PrivacyPage() {
             </p>
             <p>
               Like nearly every internet service, the server sees your IP
-              address. The application itself uses it for exactly one thing:
+              address. The application itself uses it for admission control and
               per-client-IP rate limiting ({RATE_LIMITS.chat} chat requests,{" "}
-              {RATE_LIMITS.rest}{" "}
-              REST requests, {RATE_LIMITS.mcp} MCP calls, and{" "}
-              {RATE_LIMITS.analytics} analytics requests per minute, with a{" "}
+              {RATE_LIMITS.rest} REST requests, {RATE_LIMITS.mcp} MCP calls,{" "}
+              {RATE_LIMITS.analytics} analytics requests, 20 heavy cold-tier
+              judgment requests, and 120 health requests per minute, with a{" "}
               {Math.round(BODY_CAP_BYTES / 1024 / 1024)} MB request-body cap).
-              The rate-limit counter lives in a bounded in-process memory
-              cache (or, if the operator enables one, a shared Redis counter
-              for the same purpose); the standard access log described below
-              also records your address.
+              In-flight concurrency is capped at 64 global requests (8 general,
+              4 MCP, and 1 chat request per IP), with a 45-second deadline on
+              non-streaming HTTP requests. The rate-limit counter lives in a
+              bounded in-process memory cache (or, if the operator enables one,
+              a shared Redis counter for the same purpose); the standard access
+              log described below also records your address.
             </p>
           </div>
         </section>
@@ -203,13 +206,15 @@ export default function PrivacyPage() {
             <p>
               The chat server does not persist conversations: it holds no
               conversation database or checkpoint store; the client is
-              the source of truth for its own history. Application logs record
-              request and turn ids, processing phase, latency, token counts,
-              and the <em>length</em> of your message and the number of history
-              turns. The application&apos;s own logging does not write message
-              content; if a request fails, an error report generated at that
-              moment could incidentally capture fragments of the failing
-              request.
+              the source of truth for its own history. Preview application logs
+              emit warnings and errors rather than structured per-request
+              telemetry: they may record request or tool-call IDs on failures,
+              tool names, retry/timeout notices, upstream stream diagnostics
+              (for example finish reason, chunk count, and reasoning character
+              counts), and error tracebacks. Normal logging does not write
+              message content; if a request fails, an error report or traceback
+              generated at that moment could incidentally capture fragments of
+              the failing request.
             </p>
             <p>
               The web server component&apos;s standard HTTP access logging is

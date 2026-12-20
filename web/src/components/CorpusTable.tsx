@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { CURATED } from "@/lib";
+import { formatNumber, type CorpusCounts } from "@/lib/api";
+import corpusStatsFile from "@/data/corpus-stats.json";
 import type { CorpusCategoryFilter, CorpusSourceStatus, CuratedRow } from "@/lib/types";
 import {
   filterCorpusRows,
@@ -62,6 +64,56 @@ export type ResolvedSourceMetadata = {
   date: string;
 };
 
+const DEFAULT_COUNTS = corpusStatsFile.counts as unknown as CorpusCounts;
+
+/** Map curated table short_names to backend sources.lock.yaml source_ids. */
+export const CURATED_TO_BACKEND_SOURCE_ID: Record<string, string> = {
+  SC: "dattam_sc_judgments",
+  HC: "dattam_hc_judgments",
+  Tribunals: "vaquill_tribunals",
+  DDL: "ddl_81m",
+  Regulators: "vaquill_regulators",
+  CentralActs: "vaquill_central_legislation",
+  StateActs: "vaquill_state_legislation",
+  CAD: "cad_debates",
+  Constitution: "legislative_constitution",
+  eGazette: "egazette_rules",
+  JusticeHub: "justicehub_khoj",
+  ILDC: "ildc",
+};
+
+/** Build live coverage text for curated rows backed by /api/corpus-status counts. */
+export function formatLiveCoverage(curated: CuratedRow, counts?: CorpusCounts | null): string {
+  if (!counts) return curated.coverage;
+  switch (curated.short_name) {
+    case "SC":
+      return `${formatNumber(counts.sc_judgments)} judgments, ${formatNumber(counts.citation_edges)} citation edges, daily cause lists & S3 PDFs`;
+    case "HC":
+      return `${formatNumber(counts.hc_judgments)} orders/metadata + 200k hot reportable chunks + 25 HC neutral citations`;
+    case "Tribunals": {
+      const populated = counts.populated_tribunals ?? 15;
+      const captchaOnly = Math.max(0, counts.tribunals - populated);
+      return `${formatNumber(counts.tribunal_orders)} matters across ${populated} populated forums (NCLAT, NCLT, ITAT, NGT, SAT…); ${captchaOnly} CAPTCHA-walled forums directory-only`;
+    }
+    case "DDL":
+      return `${formatNumber(counts.district_court_records)} district court docket metadata (2010–2018; ML demographic cols stripped)`;
+    case "CentralActs":
+      return `${formatNumber(counts.central_acts)} Central Acts + curated bare-act & PRS deltas`;
+    case "StateActs":
+      return `${formatNumber(counts.state_acts)} State & UT Acts across 36 States/UTs`;
+    case "Regulators":
+      return counts.regulators > 100
+        ? `${formatNumber(counts.regulators)} instruments (RBI, SEBI, MCA, CBIC, TRAI, IRDAI, MOEFCC, CPCB, DGFT, DFS…)`
+        : curated.coverage;
+    case "CAD":
+      return typeof counts.cad_debates === "number" && counts.cad_debates > 0
+        ? `${formatNumber(counts.cad_debates)} chunks across 12 volumes with Draft-to-Final Article mapping (CC0-1.0, cad_debates LanceDB table)`
+        : curated.coverage;
+    default:
+      return curated.coverage;
+  }
+}
+
 /** Index corpus sources by all known name/id aliases without assuming top-level name is set. */
 export function indexSourcesByName(
   sources?: readonly CorpusSourceStatus[] | null,
@@ -85,6 +137,7 @@ export function resolveSourceMetadata(
   curated: CuratedRow,
   act?: ActLike,
   snapshotDate?: string | null,
+  counts?: CorpusCounts | null,
 ): ResolvedSourceMetadata {
   const date =
     (act?.as_of ??
@@ -94,7 +147,7 @@ export function resolveSourceMetadata(
       (curated.status === "live" ? snapshotDate : "")) ||
     "N/A";
   return {
-    coverage: src?.coverage ?? curated.coverage,
+    coverage: src?.coverage ?? formatLiveCoverage(curated, counts),
     license_spdx: src?.license_spdx ?? src?.provenance?.license_spdx ?? curated.license_spdx,
     commercial_safe: src?.commercial_safe ?? src?.provenance?.commercial_safe ?? curated.commercial_safe,
     date,
@@ -107,11 +160,13 @@ export default function CorpusTable({
   acts,
   sources,
   snapshotDate,
+  counts,
   highlightAct,
 }: {
   acts: ActLike[] | undefined;
   sources?: CorpusSourceStatus[] | undefined;
   snapshotDate?: string | null;
+  counts?: CorpusCounts | null;
   highlightAct?: string;
 }) {
   const query = useSyncExternalStore(subscribeUrlQuery, getUrlQuery, getUrlQueryServer);
@@ -133,13 +188,17 @@ export default function CorpusTable({
 
   const sourcesByName = useMemo(() => indexSourcesByName(sources), [sources]);
 
+  const effectiveCounts = counts ?? DEFAULT_COUNTS;
+
   const rows: Row[] = useMemo(() => {
     return CURATED.map((c, i) => {
       const act = c.short_name ? actsByShort.get(c.short_name.toLowerCase()) : undefined;
+      const backendId = c.short_name ? CURATED_TO_BACKEND_SOURCE_ID[c.short_name] : undefined;
       const src =
         (c.short_name ? sourcesByName.get(c.short_name.toLowerCase()) : undefined) ??
+        (backendId ? sourcesByName.get(backendId.toLowerCase()) : undefined) ??
         (c.name ? sourcesByName.get(c.name.toLowerCase()) : undefined);
-      const resolved = resolveSourceMetadata(src, c, act, snapshotDate);
+      const resolved = resolveSourceMetadata(src, c, act, snapshotDate, effectiveCounts);
       return {
         key: `${i}-${c.name}`,
         short_name: c.short_name ?? "",
@@ -155,7 +214,7 @@ export default function CorpusTable({
         status: c.status,
       };
     });
-  }, [actsByShort, sourcesByName, snapshotDate]);
+  }, [actsByShort, sourcesByName, snapshotDate, effectiveCounts]);
 
   const filtered = useMemo(() => {
     const byCategory = filterCorpusRows(rows, categoryFilter);

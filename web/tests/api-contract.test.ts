@@ -282,6 +282,7 @@ test("McpCallResponse matches McpCallApiResponse schema", () => {
     duration_ms: ["number"],
     summary: ["string"],
     result: ["any"],
+    truncated: ["boolean"],
     jsonrpc_request: ["object"],
     jsonrpc_response: ["object"],
   });
@@ -295,6 +296,7 @@ test("BriefAuditResponse and BriefAuditFinding match BriefAuditApiResponse schem
     summary: ["object"],
     findings: ["array"],
     duration_ms: ["number"],
+    truncated: ["boolean"],
     jsonrpc_request: ["object"],
     jsonrpc_response: ["object"],
   });

@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Breadcrumb from "@/components/Breadcrumb";
+import { LiveCorpusSummary } from "@/components/CorpusStatsGrid";
 import McpConfig from "@/components/McpConfig";
 import McpToolsList from "@/components/McpToolsList";
 import PipelineStage from "@/components/PipelineStage";
@@ -41,6 +42,7 @@ export default function ArchitecturePage() {
               <p className="sec-desc">Click any stage to expand storage, security, and verification details.</p>
             </div>
             <PipelineStage />
+            <LiveCorpusSummary variant="architecture" />
           </section>
 
           {/* stack */}

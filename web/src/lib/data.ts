@@ -19,21 +19,21 @@ import type {
   ToolInfo,
 } from "./types";
 
-// ─── Baseline Snapshot Counts (corpus-v2026.12.01-v22) ───────────────
+// ─── Baseline Snapshot Counts (corpus-v2026.12.20-33) ───────────────
 export const BASELINE_COUNTS: CorpusCounts = {
-  legislation_jurisdictions: 37,
-  central_acts: 1569,
+  legislation_jurisdictions: 49,
+  central_acts: 1571,
   state_acts: 8544,
   regulators: 12,
   tribunals: 24,
-  provisions: 41190,
-  articles: 0,
-  schedules: 12,
+  provisions: 40582,
+  articles: 507,
+  schedules: 99,
   amendments: 106,
   concordance_mappings: 181,
   judicial_invalidations: 9,
-  sc_judgments: 48131,
-  hc_judgments: 20853976,
+  sc_judgments: 48147,
+  hc_judgments: 20910204,
   tribunal_orders: 813215,
   district_court_records: 80935944,
   citation_edges: 363448,
@@ -46,7 +46,7 @@ export const BASELINE_COUNTS: CorpusCounts = {
 export const SERVICES: StackRow[] = [
   {
     name: "Baked SQLite Core",
-    role: "Read-only SQLite3 FTS5 index (41,190 provisions, 48,131 SC judgments, 363,448 citation edges with treatment signals, 148 criminal & 33 Income-tax concordances, 58 CPC Orders, Amendments 1–106, point-in-time as_of, 43 daily cause lists, and 89 court entries).",
+    role: "Read-only SQLite3 FTS5 index (40,582 provisions + 507 articles, 48,147 SC judgments, 363,448 raw citation graph edges, 148 criminal & 33 Income-tax concordances, 58 CPC Orders, Amendments 1–106, point-in-time as_of, 43 daily cause lists, and 89 court entries).",
     tool: "SQLite FTS5",
   },
   {
@@ -56,12 +56,12 @@ export const SERVICES: StackRow[] = [
   },
   {
     name: "Analytical Parquet Engine",
-    role: "Partition-pruned queries over 102,663,418 ZSTD Parquet rows (442 partitions: 20.85M+ High Court, 80.9M+ DDL District Court, 813,215 Tribunal, 48,131 SC, and 12,152 Regulator records) with 256 MB / 10s caps.",
+    role: "Partition-pruned queries over 102,719,662 ZSTD Parquet rows (442 partitions: 20.91M+ High Court, 80.9M+ DDL District Court, 813,215 Tribunal, 48,147 SC, and 12,152 Regulator records) with 256 MB / 10s caps.",
     tool: "DuckDB + ZSTD Parquet",
   },
   {
     name: "On-Demand PDF & OCR Extractor",
-    role: "Direct anonymous HTTPS reads from AWS Open Data S3 & NCLAT portals with %PDF- magic gate, 50 MiB / 1,200-page limits, slice/OCR-aware 256 MB disk zstd LRU cache, and 15-page bounded Apache-2.0 OCR (NYAYA_ENABLE_OCR=true default).",
+    role: "Direct anonymous HTTPS reads from AWS Open Data S3 & NCLAT portals with %PDF- magic gate, 200 MiB / 1,200-page limits, slice/OCR-aware 256 MB disk zstd LRU cache, and 15-page bounded Apache-2.0 OCR (NYAYA_ENABLE_OCR=true default).",
     tool: "pypdfium2 + Tesseract OCR",
   },
   {
@@ -115,7 +115,7 @@ export const FLOW: FlowStep[] = [
   },
   {
     num: "3",
-    text: "Tiered hybrid retrieval fuses SQLite FTS5, 6 LanceDB tables (2.27M+ chunks across core_provisions, sc_chunks, hc_hot_chunks, tribunal_chunks, cad_debates with float16 BAAI/bge-small-en-v1.5 ONNX + native BM25 RRF, plus state_acts_regulators BM25 FTS), DuckDB ZSTD Parquet (102.66M+ rows), and on-demand S3/NCLAT PDFs (pypdfium2 + 15-page bounded OCR) using RRF (k=60).",
+    text: "Tiered hybrid retrieval fuses SQLite FTS5, 6 LanceDB tables (2.27M+ chunks across core_provisions, sc_chunks, hc_hot_chunks, tribunal_chunks, cad_debates with float16 BAAI/bge-small-en-v1.5 ONNX + native BM25 RRF, plus state_acts_regulators BM25 FTS), DuckDB ZSTD Parquet (102.72M+ rows), and on-demand S3/NCLAT PDFs (pypdfium2 + 15-page bounded OCR) using RRF (k=60).",
   },
   {
     num: "4",
@@ -186,7 +186,7 @@ export const MCP_TOOLS_FALLBACK: {
     },
     {
       name: "search_judgments",
-      description: "Multi-facet search across Supreme Court (48k+), 25 High Courts (20.85M+), 24 Tribunals & Consumer Commissions (15 populated), and DDL District metadata (80.9M+) with binding_for_court priority.",
+      description: "Multi-facet search across Supreme Court (48k+), 25 High Courts (20.91M+), 24 Tribunals & Consumer Commissions (15 populated), and DDL District metadata (80.9M+) with binding_for_court priority.",
       open_world: true,
     },
     {
@@ -238,7 +238,7 @@ export const MCP_RESOURCES: ResourceItem[] = [
   { uri: "nyaya://amendment/{act}/{number}", desc: "Constitutional Amendment (1–106) or Central Act amendment details and affected articles." },
   { uri: "nyaya://judgment/{identifier}", desc: "Judgment overview card and opening/operative excerpts by CNR, INSC, HC Neutral, or case_id." },
   { uri: "nyaya://judgment/{identifier}/paragraphs/{start}-{end}", desc: "Windowed paragraph-range citation deep-link (capped at 30 paragraphs / 24,000 chars)." },
-  { uri: "nyaya://courts", desc: "Canonical directory of Supreme Court, 25 High Courts (45 Benches), 24 Tribunals & Consumer Commissions (with data_status), 12 Regulators, and state codes." },
+  { uri: "nyaya://courts", desc: "Canonical directory of Supreme Court, 25 High Courts (41 named benches), 24 Tribunals & Consumer Commissions (with data_status), 12 Regulators, and state codes." },
   { uri: "nyaya://directories/fir-portals", desc: "36-State/UT official CCTNS & State/UT Police citizen FIR portal directory (Youth Bar Association of India (2016) 9 SCC 473; DPDP Act 2023 exclusions)." },
 ];
 
@@ -275,14 +275,14 @@ export const FORMAT_CARDS: FormatCard[] = [
   {
     type: "High Court Neutral",
     format: "2024:DHC:1234 · 2024:BHC-OS:567",
-    desc: "25 High Court neutral citation formats across 45 Benches resolved to eCourts metadata and on-demand S3 PDFs.",
+    desc: "25 High Court neutral citation formats across 41 named benches resolved to eCourts metadata and on-demand S3 PDFs.",
     url: "https://registry.opendata.aws/indian-high-court-judgments/",
     urlLabel: "→ Dattam Labs HC Open Data (CC-BY-4.0)",
   },
   {
     type: "16-Character CNR",
     format: "MHAU019999992015",
-    desc: "Case Number Record identifiers across 20.85M+ High Court and 80.9M+ DDL District Court (non-commercial) dockets with eCourts deep-links.",
+    desc: "Case Number Record identifiers across 20.91M+ High Court and 80.9M+ DDL District Court (non-commercial) dockets with eCourts deep-links.",
     url: "https://www.devdatalab.org/judicial-data",
     urlLabel: "→ DDL Judicial Dataset (CC-BY-NC-SA-4.0)",
   },
@@ -317,7 +317,7 @@ export const PIPE_STEPS: PipeStep[] = [
   {
     num: "04",
     title: "Verify & Link",
-    desc: "Runs optional verbatim quote checks against S3 PDFs via pypdfium2 (with opt-in OCR) and links citations back to SPDX provenance and license.",
+    desc: "Runs optional verbatim quote checks against S3 PDFs via pypdfium2 (with 15-page bounded OCR enabled by default; scanned PDFs over 15 pages fail closed to metadata-only for publication-ban safety) and links citations back to SPDX provenance and license.",
     eg: "→ Source card: 2017 INSC 801 · CC-BY-4.0",
   },
 ];
@@ -331,7 +331,7 @@ export const LIMITS: Limit[] = [
   {
     mark: "02",
     title: "Pre-2010 scanned & image-only PDFs",
-    sub: "By default, direct AWS Open Data PDFs are extracted via pypdfium2 and, when yielding fewer than 50 characters per page (common in pre-2010 scanned High Court orders), automatically transcribed with Apache-2.0 OCR (NYAYA_ENABLE_OCR=true, bounded to 15 pages per request: first 10 + last 5 pages; use page_start/page_end for specific slices). Set NYAYA_ENABLE_OCR=false to return scanned_image_only without OCR.",
+    sub: "By default, direct AWS Open Data PDFs are extracted via pypdfium2 and, when yielding fewer than 50 characters per page (common in pre-2010 scanned High Court orders), automatically transcribed with Apache-2.0 OCR (NYAYA_ENABLE_OCR=true, bounded to 15 pages per request). Scanned PDFs exceeding 15 pages fail closed to metadata-only because full-document publication-ban verification cannot complete beyond the 15-page OCR bound. Set NYAYA_ENABLE_OCR=false to return scanned_image_only without OCR.",
   },
   {
     mark: "03",
@@ -367,14 +367,14 @@ export const CAPS: Cap[] = [
   {
     code: "LEG-03",
     name: "Central, State & Regulators",
-    desc: "37 Legislation jurisdictions (1,569 Central + 8,544 State/UT Acts, 58 CPC Orders) and 12 regulators (12,152 instruments).",
+    desc: "37 Legislation jurisdictions (1,571 Central + 8,544 State/UT Acts, 58 CPC Orders) and 12 regulators (12,152 instruments).",
     coverage: "37 jur · 12 reg",
   },
   {
     code: "JUD-04",
     name: "Judiciary & Tribunals",
-    desc: "48,131 SC judgments (363k+ edges), 20.85M+ High Court orders, 80.9M+ DDL District records, and 24 Tribunals (813,215 orders).",
-    coverage: "102.6M+ records",
+    desc: "48,147 SC judgments (363k+ edges), 20.91M+ High Court orders, 80.9M+ DDL District records, and 24 Tribunals (813,215 orders).",
+    coverage: "102.7M+ records",
   },
   {
     code: "CTR-05",
@@ -588,11 +588,11 @@ export const CURATED: CuratedRow[] = [
   {
     short_name: "CentralActs",
     aliases: ["IBC", "NI Act", "POCSO", "PMLA", "NDPS", "UAPA"],
-    name: "India Code Central Acts Pack (1,569 Statutes)",
+    name: "India Code Central Acts Pack (1,571 Statutes)",
     type: "Central Legislation",
     category: "legislation",
     tier: "Baked SQLite Core",
-    coverage: "1,569 Central Acts + curated bare-act & PRS deltas",
+    coverage: "1,571 Central Acts + curated bare-act & PRS deltas",
     status: "live",
     license_spdx: "CC-BY-4.0",
     commercial_safe: true,
@@ -648,7 +648,7 @@ export const CURATED: CuratedRow[] = [
     type: "Apex Judiciary",
     category: "judiciary",
     tier: "SQLite + LanceDB (sc_chunks) + AWS S3 PDF",
-    coverage: "48,131 judgments, 363,448 citation edges, daily cause lists & S3 PDFs",
+    coverage: "48,147 judgments, 363,448 citation edges, daily cause lists & S3 PDFs",
     status: "live",
     license_spdx: "CC-BY-4.0",
     commercial_safe: true,
@@ -658,11 +658,11 @@ export const CURATED: CuratedRow[] = [
   {
     short_name: "HC",
     aliases: ["DHC", "BHC", "MHC", "KHC", "High Court", "HighCourt"],
-    name: "25 Indian High Courts (45 Benches)",
+    name: "25 Indian High Courts (41 named benches)",
     type: "High Court Judiciary",
     category: "judiciary",
     tier: "DuckDB Parquet + LanceDB Hot (200k cap) + S3 PDF",
-    coverage: "20,853,976 orders/metadata + 200k hot reportable chunks + 25 HC neutral citations",
+    coverage: "20,910,204 orders/metadata + 200k hot reportable chunks + 25 HC neutral citations",
     status: "live",
     license_spdx: "CC-BY-4.0",
     commercial_safe: true,

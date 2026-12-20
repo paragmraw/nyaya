@@ -67,7 +67,7 @@ def judgment_analytics(
     cs_only = effective_commercial_safe(commercial_safe_only)
     if cs_only and court_tier == "district_court":
         raise CommercialLicenseBlocked(
-            "District Court analytics (DDL 81M, CC-BY-NC-SA-4.0) is blocked when commercial_safe_only=True.",
+            "District Court analytics (DDL ~80.9M, CC-BY-NC-SA-4.0) is blocked when commercial_safe_only=True.",
             license_spdx="CC-BY-NC-SA-4.0",
             hint="Use court_tier='high_court', 'supreme_court', or 'tribunal' in commercial-safe mode.",
         )
@@ -172,9 +172,9 @@ def register(mcp: Any) -> None:
         name="judgment_analytics",
         description=(
             "Run closed-schema DuckDB aggregations over compacted ZSTD Parquet partitions "
-            "(Supreme Court, 20.7M High Court, 81M DDL District Court, 24 Tribunals & Consumer Commissions, 12 Regulators). "
-            "Requires partition narrowing (e.g. court or <=5-year window on High Court; state or <=5-year "
-            "window on District Court) to stay within the 256 MB memory limit / 10s query timeout."
+            "(Supreme Court, ~20.9M High Court, ~80.9M DDL District Court, 24 Tribunals & Consumer Commissions, 12 Regulators). "
+            "Requires partition narrowing (court, state, cnr, or <=5-year window on High Court; state, cnr, or <=5-year "
+            "window on District Court; free-text judge/act filters do not prune partitions) to stay within the 256 MB memory limit / 10s query timeout."
         ),
         annotations={
             "readOnlyHint": True,
