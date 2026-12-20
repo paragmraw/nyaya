@@ -224,7 +224,7 @@ export default function McpConfig({ variant = "promo" }: { variant?: Variant }) 
   const isProd = process.env.NODE_ENV === "production";
   const uid = useId();
 
-  const [activeClient, setActiveClient] = useState<McpClientId>("local");
+  const [activeClient, setActiveClient] = useState<McpClientId>("remote");
   const [subModes, setSubModes] = useState<Partial<Record<McpClientId, McpSubModeId>>>(() => ({
     ...DEFAULT_SUB_MODE,
   }));
@@ -468,7 +468,7 @@ export default function McpConfig({ variant = "promo" }: { variant?: Variant }) 
               <span className="mcp-tag">15 tools · stdio / http</span>
             </div>
             <p className="mcp-desc">
-              Connect Nyaya to <b>Claude</b>, <b>Gemini</b>, <b>ChatGPT</b>, <b>Cursor</b>, or any MCP client via hosted HTTP (<code>/mcp</code>) or local <code>uvx</code> (zero secrets, private briefs).
+              Connect Nyaya to <b>Claude</b>, <b>Gemini</b>, <b>ChatGPT</b>, <b>Cursor</b>, or any MCP client via hosted HTTP (<code>/mcp</code>) or local <code>stdio</code> (zero secrets, private briefs).
             </p>
           </div>
         </div>

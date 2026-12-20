@@ -1,6 +1,6 @@
 # nyaya-mcp
 
-An [MCP](https://modelcontextprotocol.io) server for Indian law (**v2.2.0**, package `nyaya-mcp`, Python `>=3.11.5`). Runs locally over `stdio` or as a stateless Railway HTTP server combining a baked SQLite FTS5 core, **6** LanceDB tables with float16 `BAAI/bge-small-en-v1.5` ONNX embeddings + native Rust BM25 RRF (`NYAYA_HYBRID_SEARCH=true` default), DuckDB compacted ZSTD Parquet, and direct AWS Open Data & NCLAT PDF extraction (`pypdfium2` + 15-page bounded Apache-2.0 OCR, `NYAYA_ENABLE_OCR=true` default). Local/source (`uv run nyaya-mcp`), Docker, and hosted Streamable HTTP (`https://nyaya.parag.tech/mcp`) work immediately; PyPI (`nyaya-mcp`) and Official MCP Registry (`server.json`) artifacts publish via `.github/workflows/release-pypi.yml` on `v*` tags or `workflow_dispatch`.
+An [MCP](https://modelcontextprotocol.io) server for Indian law (**v2.2.0**, package `nyaya-mcp`, Python `>=3.11.5`). Runs locally over `stdio` or as a stateless Railway HTTP server combining a baked SQLite FTS5 core, **6** LanceDB tables with float16 `BAAI/bge-small-en-v1.5` ONNX embeddings + native Rust BM25 RRF (`NYAYA_HYBRID_SEARCH=true` default), DuckDB compacted ZSTD Parquet, and direct AWS Open Data & NCLAT PDF extraction (`pypdfium2` + 15-page bounded Apache-2.0 OCR, `NYAYA_ENABLE_OCR=true` default). Local `stdio` (`uv run nyaya-mcp`), Docker, and hosted Streamable HTTP (`https://nyaya.parag.tech/mcp`) work immediately.
 
 > **Not legal advice.** `nyaya-mcp` is a legal research and citation-auditing tool. Always verify primary texts against the official Gazette and check subsequent judicial treatment before filing.
 
@@ -53,16 +53,13 @@ All 15 tools are read-only (`readOnlyHint=True`, `destructiveHint=False`, `idemp
 
 ### Local `stdio` (zero configuration)
 
-Local/source (`uv run nyaya-mcp`), Docker, and hosted HTTP (`https://nyaya.parag.tech/mcp`) work immediately. PyPI (`nyaya-mcp`) and Official MCP Registry (`server.json`) packages publish via `.github/workflows/release-pypi.yml` on `v*` tags (enabling `uvx nyaya-mcp` once released):
+Local `stdio` (`uv run nyaya-mcp`), Docker, and hosted HTTP (`https://nyaya.parag.tech/mcp`) work immediately:
 
 ```bash
-# Run locally from source (zero API keys needed)
+# Run locally from a source clone (zero API keys needed)
 cd mcp
 uv sync --dev
 uv run nyaya-mcp
-
-# Or via uvx once published from a v* release tag:
-uvx nyaya-mcp
 
 # Restrict to commercial-safe datasets only (excludes CC-BY-NC DDL 81M & ILDC)
 NYAYA_COMMERCIAL_SAFE_ONLY=1 uv run nyaya-mcp --commercial-safe-only
@@ -198,20 +195,7 @@ From a source clone (works immediately):
 }
 ```
 
-Or via `uvx` once published from a `v*` tag (`.github/workflows/release-pypi.yml`):
-
-```json
-{
-  "mcpServers": {
-    "nyaya": {
-      "command": "uvx",
-      "args": ["nyaya-mcp"]
-    }
-  }
-}
-```
-
-*(Commercial firms can add `"env": { "NYAYA_COMMERCIAL_SAFE_ONLY": "1" }` or `"args": ["nyaya-mcp", "--commercial-safe-only"]`.)*
+*(Commercial firms can add `"env": { "NYAYA_COMMERCIAL_SAFE_ONLY": "1" }` or append `"--commercial-safe-only"` to `"args"`.)*
 
 ### Remote (Streamable HTTP)
 
@@ -229,7 +213,7 @@ Or via `uvx` once published from a `v*` tag (`.github/workflows/release-pypi.yml
 ### opencode / FastMCP Client
 
 ```bash
-opencode mcp add nyaya -- uvx nyaya-mcp
+opencode mcp add nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp
 # or remote HTTP:
 opencode mcp add nyaya --transport http --url https://<your-domain>/mcp
 ```

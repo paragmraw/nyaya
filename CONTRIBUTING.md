@@ -77,7 +77,7 @@ npm run build      # static export to web/out/
 
 ```text
 nyaya/
-├── .github/workflows/  # ci.yml, security.yml, release-pypi.yml, ingest-refresh.yml, cause-list-refresh.yml
+├── .github/workflows/  # ci.yml, security.yml, ingest-refresh.yml, cause-list-refresh.yml
 ├── .railway/           # Railway IaC (railway.ts)
 ├── .env.example        # Environment variable reference (zero secrets required for MCP)
 ├── Dockerfile          # Multi-stage Debian-slim build (Node 26 + Python 3.12)
@@ -91,7 +91,6 @@ nyaya/
 ├── README.md           # Project overview & quickstart
 ├── SECURITY.md         # Vulnerability reporting & defense-in-depth architecture
 ├── TRUSTED_SOURCES.md  # Indian Copyright Act s. 52(1)(q) & OWASP LLM01 trust model
-├── server.json         # Official MCP Registry server metadata
 ├── mcp/                # nyaya-mcp server, storage/retrieval, preview, evals, ingest CLI & tests
 │   ├── nyaya/          # cli, mcp_app, http_app, citations, rest, preview/, storage/, retrieval/, ingest/, tools/, resources/, prompts/
 │   ├── eval/           # Offline retrieval evaluation (retrieval_eval.py + golden.jsonl)

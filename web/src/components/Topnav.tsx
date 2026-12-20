@@ -441,7 +441,7 @@ export default function Topnav() {
           aria-label="Legal and trust information"
         >
           <div className="topnav-popover-note">
-            Research tool, not legal advice. Ask preview uses NVIDIA NIM; local uvx runs offline.
+            Research tool, not legal advice. Ask preview uses NVIDIA NIM; local stdio runs offline.
           </div>
           <div className="topnav-legal-list">
             {LEGAL_LINKS.map((item) => (
@@ -518,7 +518,7 @@ export default function Topnav() {
             <div className="mobile-mcp-card">
               <div>
                 <div className="topnav-popover-title">Connect MCP</div>
-                <div className="topnav-popover-sub">Claude · Gemini · ChatGPT · uvx · /mcp</div>
+                <div className="topnav-popover-sub">Claude · Gemini · ChatGPT · stdio · /mcp</div>
               </div>
               <button
                 type="button"

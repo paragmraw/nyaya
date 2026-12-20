@@ -32,7 +32,7 @@ An open-source Indian legal research platform and [Model Context Protocol (MCP)]
 
 ### 1. Connect to an AI client (Hosted HTTP, Source `stdio`, or Docker)
 
-Requires Python 3.11.5+ and [`uv`](https://docs.astral.sh/uv/) for local source execution, or connect directly to the hosted Streamable HTTP endpoint (`https://nyaya.parag.tech/mcp`):
+Requires Python 3.11.5+ and [`uv`](https://docs.astral.sh/uv/) for local execution, or connect directly to the hosted Streamable HTTP endpoint (`https://nyaya.parag.tech/mcp`):
 
 ```bash
 # Run from source (works immediately from a repo clone)

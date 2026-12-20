@@ -6,7 +6,6 @@
 5. Batch judgment retrieval tool (`tools/get_judgments_batch.py`)
 6. Cause-list MCP tool (`tools/get_cause_list.py`)
 7. CLI pack synchronization (`cli.sync_packs` & `nyaya-mcp sync`)
-8. MCP Registry `server.json` & `.github/workflows/release-pypi.yml`
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
-import yaml
 import zstandard as zstd
 from fastmcp import FastMCP
 
@@ -899,43 +897,3 @@ def test_cli_sync_packs_all_and_sha256_and_traversal_guards(tmp_path: Path, monk
     rc = cli.main(["sync", "--pack", "lance", "--data-dir", str(s_good_tar.data_dir)])
     assert rc == 0
     assert (s_good_tar.data_dir / "lancedb" / "statutes.lance" / "data.bin").read_bytes() == b"tar-zst-lance-bytes"
-
-
-# ---------------------------------------------------------------------------
-# 8. server.json & release-pypi.yml
-# ---------------------------------------------------------------------------
-
-
-def test_server_json_and_release_workflow():
-    repo_root = Path(__file__).resolve().parents[2]
-    server_json_path = repo_root / "server.json"
-    workflow_path = repo_root / ".github" / "workflows" / "release-pypi.yml"
-
-    assert server_json_path.is_file()
-    data = json.loads(server_json_path.read_text(encoding="utf-8"))
-    schema_url = urlsplit(data["$schema"])
-    assert schema_url.scheme == "https"
-    assert schema_url.hostname == "static.modelcontextprotocol.io"
-    assert schema_url.path.startswith("/schemas/")
-    assert data["name"] == "io.github.paragmraw/nyaya-mcp"
-    assert data["version"] == "2.2.0"
-    assert len(data["description"]) <= 100
-    assert any(
-        p.get("registryType") == "pypi"
-        and p.get("identifier") == "nyaya-mcp"
-        and p.get("transport", {}).get("type") == "stdio"
-        for p in data.get("packages", [])
-    )
-    assert any(
-        r.get("type") == "streamable-http"
-        and r.get("url") == "https://nyaya.parag.tech/mcp"
-        for r in data.get("remotes", [])
-    )
-
-    assert workflow_path.is_file()
-    wf_raw = workflow_path.read_text(encoding="utf-8")
-    wf = yaml.safe_load(wf_raw)
-    assert "v*" in str(wf.get("on") or wf.get(True))
-    assert "pypa/gh-action-pypi-publish" in wf_raw
-    assert "uv build" in wf_raw
-    assert "mcp-publisher" in wf_raw

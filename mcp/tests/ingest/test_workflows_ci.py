@@ -16,7 +16,6 @@ WORKFLOW_FILES = (
     "cause-list-refresh.yml",
     "ci.yml",
     "security.yml",
-    "release-pypi.yml",
     "nightly-evals.yml",
 )
 
@@ -384,25 +383,6 @@ def test_ci_workflow_matrix_packaging_web_and_docker_e2e() -> None:
     e2e_steps = [s for s in docker_steps if "npm run test:e2e" in str(s.get("run", ""))]
     assert len(e2e_steps) == 1
     assert (e2e_steps[0].get("env") or {}).get("PLAYWRIGHT_BASE_URL") == "http://127.0.0.1:8000"
-
-
-def test_release_pypi_verifies_built_wheel_before_publish() -> None:
-    _, rel_yml = _load_workflow("release-pypi.yml")
-    steps = rel_yml["jobs"]["publish-pypi"]["steps"]
-    build_idx = next(i for i, s in enumerate(steps) if "uv build" in str(s.get("run", "")))
-    verify_idx = next(i for i, s in enumerate(steps) if s.get("id") == "verify-wheel")
-    publish_idx = next(
-        i
-        for i, s in enumerate(steps)
-        if str(s.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")
-    )
-    assert build_idx < verify_idx < publish_idx
-    verify_run = str(steps[verify_idx].get("run", ""))
-    assert "uv venv /tmp/pkg-smoke" in verify_run
-    assert "dist/*.whl" in verify_run
-    assert "/tmp/pkg-smoke/bin/nyaya-mcp" in verify_run
-    assert "tools/list" in verify_run
-    assert "len(tools) == 15" in verify_run
 
 
 def test_nightly_evals_workflow_structure() -> None:

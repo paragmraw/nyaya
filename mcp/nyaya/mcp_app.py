@@ -1,6 +1,6 @@
 """Pure FastMCP v2.2 factory (zero import-time settings/network/Starlette side effects).
 
-Safe for ``uvx nyaya-mcp`` over ``stdio``: importing this module or calling
+Safe for ``nyaya-mcp`` over ``stdio``: importing this module or calling
 :func:`create_mcp` never calls ``get_settings()``, never touches the network,
 and never writes to ``sys.stdout``.
 """

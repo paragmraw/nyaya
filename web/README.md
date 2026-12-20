@@ -6,7 +6,7 @@ Next.js 16 + React 19 static-export frontend (**v2.2.0**) for [nyaya](../README.
 
 | Route | Purpose | Data Source |
 |---|---|---|
-| `/` | Home workspace: capabilities summary, live corpus counters, `uvx`/HTTP MCP config generator, and 3-tab MCP Preview Studio (`Ask` up to 16,000 chars, zero-LLM `Direct MCP Runner` across all 15 tools, and zero-LLM `Brief Citation Auditor` up to 50,000 chars) | `/api/corpus-status`, `/api/tools`, `/api/mcp-preview/call`, `/api/audit-brief`, `/preview/health`, `/preview/turn` (SSE v2) |
+| `/` | Home workspace: capabilities summary, live corpus counters, stdio/HTTP MCP config generator, and 3-tab MCP Preview Studio (`Ask` up to 16,000 chars, zero-LLM `Direct MCP Runner` across all 15 tools, and zero-LLM `Brief Citation Auditor` up to 50,000 chars) | `/api/corpus-status`, `/api/tools`, `/api/mcp-preview/call`, `/api/audit-brief`, `/preview/health`, `/preview/turn` (SSE v2) |
 | `/corpus/` | Open-India-Law corpus explorer with category/status/commercial-safe filters, deep-link highlighting (`?act=...&ref=...`), and licensing notice | `/api/corpus-status`, `/api/acts`, build-time `corpus-stats.json` |
 | `/citations/` | Interactive citation anatomy (`nyaya/citations.py`), supported Indian citation formats, 4-stage verification pipeline, and audit status reference | Static documentation |
 | `/architecture/` | Embedded & object-storage architecture overview, interactive pipeline stages, runtime/governance stack, MCP config, and live tool/resource/prompt surface | `/api/tools` (with `MCP_TOOLS_FALLBACK`) |

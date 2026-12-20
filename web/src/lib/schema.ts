@@ -61,7 +61,7 @@ export const homeSchema = {
     "37 Central & State/UT Legislation jurisdictions (58 CPC Orders) + 12 Regulators",
     "Judiciary & Tribunals (48k+ SC, 20.85M+ HC, 80.9M+ DDL District, 24 Tribunals & Consumer Commissions)",
     "Deterministic citation parsing & verification across 25 High Court neutral citations",
-    "15 MCP tools, 9 nyaya:// resources (incl. fir-portals), and 4 practitioner prompts via uvx stdio or HTTP",
+    "15 MCP tools, 9 nyaya:// resources (incl. fir-portals), and 4 practitioner prompts via local stdio or HTTP",
   ],
   screenshot: `${SITE}${OG_IMAGE}`,
 };
@@ -223,7 +223,7 @@ export const architectureSchema = {
     "6 LanceDB tables (2.27M+ chunks: core_provisions, sc_chunks, hc_hot_chunks [hot_hc_limit=200,000], tribunal_chunks, cad_debates with float16 ONNX + BM25; state_acts_regulators BM25 FTS) and DuckDB ZSTD Parquet (102.66M+ rows)",
     "Direct AWS Open Data S3 & NCLAT PDF extraction via Apache-2.0 pypdfium2 + 256 MB disk zstd LRU cache + 15-page bounded OCR",
     "OWASP LLM01 <corpus_text> framing, s. 228A / BNS s. 72 exclusions, DPDP Act 2023 drops, and BYO live-docket adapter",
-    "15 read-only MCP tools, 9 nyaya:// resources (incl. fir-portals), and 4 prompts over uvx stdio or HTTP /mcp",
+    "15 read-only MCP tools, 9 nyaya:// resources (incl. fir-portals), and 4 prompts over local stdio or HTTP /mcp",
   ],
   provider: { "@id": ORG_ID },
   softwareVersion: API_VERSION,

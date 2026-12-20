@@ -35,8 +35,8 @@ ENV PIP_NO_CACHE_DIR=1 \
 
 WORKDIR /build
 
-# uv and uvx pinned by linux/amd64 manifest digest for supply-chain integrity.
-COPY --from=ghcr.io/astral-sh/uv:0.11.25-debian-slim@sha256:672c2cac384d695fc9395d14ded6f986dfa0e6bde1f0846bed0aa461a757cffd /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
+# uv pinned by linux/amd64 manifest digest for supply-chain integrity.
+COPY --from=ghcr.io/astral-sh/uv:0.11.25-debian-slim@sha256:672c2cac384d695fc9395d14ded6f986dfa0e6bde1f0846bed0aa461a757cffd /usr/local/bin/uv /usr/local/bin/
 
 COPY mcp/pyproject.toml mcp/uv.lock mcp/README.md ./
 
@@ -115,10 +115,10 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# Python packages and console scripts from py-builder; strip build-only uv/uvx.
+# Python packages and console scripts from py-builder; strip build-only uv.
 COPY --from=py-builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=py-builder /usr/local/bin /usr/local/bin
-RUN rm -f /usr/local/bin/uv /usr/local/bin/uvx
+RUN rm -f /usr/local/bin/uv
 
 # Pre-installed DuckDB httpfs extension, FastEmbed ONNX model cache, and baked SQLite core corpus.
 COPY --from=py-builder --chown=nyaya:nyaya /app/duckdb_ext /app/duckdb_ext

@@ -26,11 +26,10 @@ Live verification on **2026-11-28** against `https://nyaya.parag.tech` (`v2.1.0`
 2. **Gap 2 — Live Cause Lists & CNR Refresh (`0` local rows):** `get_cause_list` has `0` ingested local rows (`sci_cause_lists = 0`) and `live=True` requires configuring BYO `NYAYA_LIVE_DOCKET_URL` / `NYAYA_LIVE_DOCKET_API_KEY` (`ecourtsindia` serves `8,000+` daily cause lists / `12M+` entries).
 3. **Gap 3 — Hybrid Semantic Search Disabled by Default:** Production runs `retrieval_mode="lexical_metadata_graph"` with `NYAYA_HYBRID_SEARCH=false` and `0` dense vectors pre-indexed in the hosted bucket (`Vaquill` runs hybrid semantic + keyword by default).
 4. **Gap 4 — Scanned Pre-2010 PDF OCR Disabled by Default:** `NYAYA_ENABLE_OCR=false`, so scanned pre-2010 PDFs return `scanned_image_only` out-of-the-box (`ecourtsindia` ships OCR Markdown + 4-block AI summaries).
-5. **Gap 5 — Partial Tribunals, Small Precedent Graph, Missing CAD & Unlisted Distribution:**
+5. **Gap 5 — Partial Tribunals, Small Precedent Graph & Missing CAD:**
    - **5a. Tribunals:** Only `14` of `24` directory forums are populated (`813,168` orders); `NCDRC = 0`, `NCLAT = 0`, `AFT`, `DRAT`, etc. missing.
    - **5b. Precedent Graph:** Only `644` `citation_edges` populated (vs. Indian Kanoon's full `cites`/`citedby` graph).
    - **5c. Constituent Assembly Debates (`CAD`):** `cad_debates = 0` live.
-   - **5d. Distribution:** `nyaya-mcp` returns `404` on PyPI and `0` matches on the Official MCP Registry despite `.github/workflows/release-pypi.yml` and `server.json` existing in-repo.
 
 ---
 
@@ -62,7 +61,6 @@ Because `nyaya` is a **non-commercial product**, academic and non-commercial res
 | **Gap 5a: Missing Tribunals & Academic Enrichment** | - **`overthelex/indian-court-decisions`** (HuggingFace)<br>- **`vaquill/open-india-law`** (HuggingFace)<br>- **`NyayaAnumana`** (`L-NLProc` / `ShubhamKumarNigam/NyayaAnumana-and-INLegalLlama`)<br>- **`ILDC`** (`Exploration-Lab/IL-TUR`, `Exploration-Lab/CJPE`)<br>- **`OpenNyAI`** (`opennyaiorg`: `InLegalNER`, `InJudgements`)<br>- Static order PDFs harvested from CAPTCHA-free daily listings (`efiling.nclat.gov.in/upload/...`) | `CC BY 4.0` / `Apache-2.0` / `MIT` / **`CC BY-NC 4.0`** (`ILDC`) | Backfills `NCLAT`, `AFT`, `DRAT`, and any cleanly mirrored Consumer/`NCDRC` splits; replaces broken `ildc` (`401`) feed and adds NER/judgment enrichment. |
 | **Gap 5b: Precedent Citation Graph (`150k–300k+` edges)** | - **Zenodo `LeCNet`** (`26,308` SC nodes / `67,108` citation edges)<br>- Offline batch extraction over **`s3://indian-supreme-court-judgments`** (`38,292` PDFs) & **`s3://indian-high-court-judgments`** (`200k` hot subset) using `--no-sign-request` | Open Academic Benchmark / Derived factual citation metadata | Instant bootstrap from `644` → `67k+` edges (`LeCNet`), scaled to **`150k–300k+`** SC→SC and SC→Statute edges via `citations.py` + `pypdfium2` offline extraction. |
 | **Gap 5c: Constituent Assembly Debates (`CAD`)** | Official 12-volume **Lok Sabha Secretariat / Parliament Digital Library** (`sansad.in` / `eparlib.nic.in`) & **Archive.org** official transcripts (167 sittings, Dec 1946 – Jan 1950); optional non-commercial cross-check against CLPR article taxonomy (`constitutionofindia.net`, respecting `robots.txt` & attribution) | Public Domain Government Proceedings (`s. 17(d)` & `s. 52(1)(q)`) | Populates `cad_debates` in LanceDB (`0` → full 12 volumes, speaker- & article-indexed). |
-| **Gap 5d: Package & Registry Distribution** | Existing `.github/workflows/release-pypi.yml` & `server.json` | `$0` (PyPI OIDC + `registry.modelcontextprotocol.io`) | Closes PyPI (`404`) and Official MCP Registry (`0` matches). |
 
 ### B. Explicit Exclusions (Even as a Non-Commercial Project)
 
@@ -88,10 +86,9 @@ Before enabling `CC BY-NC-SA 4.0` (`ddl_81m`) and `CC BY-NC 4.0` (`ILDC`, `OpenN
 
 *Goal: Overtake closed-source `mcp.ecourtsindia.com` (`11.5 / 16`) using zero-cost licensing and public/NC datasets.*
 
-1. **Step 1.1 — License Hygiene, PyPI Release & Official MCP Registry (`~1 hour`, Gap 5d)**
+1. **Step 1.1 — License Hygiene (`~1 hour`)**
    - Add `DATA_LICENSE.md`, update `license-hygiene` CI rules for non-commercial corpus splits, and preserve `--commercial-safe-only`.
-   - Configure PyPI Trusted Publishing (OIDC) for `nyaya-mcp`, run `.github/workflows/release-pypi.yml` for `v2.1.0` (or `v2.2.0`), and submit `server.json` via `mcp-publisher` to `registry.modelcontextprotocol.io`.
-   - **Verify:** `pip index versions nyaya-mcp` resolves; Official MCP Registry search returns `nyaya`.
+   - **Verify:** `license-hygiene` CI passes with `DATA_LICENSE.md` and `--commercial-safe-only` intact.
 
 2. **Step 1.2 — Ingest DDL `81M` District Courts & Court-Linked FIR Metadata (Gap 1, `1–2 days`)**
    - Fix `ddl_81m` fetcher URL/checksum against `devdatalab.org/judicial-data` (and pull `therajasekhar/india-public-courts` + DAKSH case-type/stage mappings for district court metadata).
@@ -151,7 +148,7 @@ Before enabling `CC BY-NC-SA 4.0` (`ddl_81m`) and `CC BY-NC 4.0` (`ILDC`, `OpenN
 | Milestone | `nyaya` Live Score | Coverage `%` | Standing vs. `ecourtsindia` (`11.5 / 16`) |
 |---|---:|---:|---|
 | Current `v2.1.0` Live (`2026-11-28`) | `11.0 / 16` | `68.8%` | `#2` (`-0.5` pts) |
-| **After Phase 1** (`ddl_81m` + Citations + Cause Lists + CAD + PyPI/Registry) | **`13.0 / 16`** | **`81.3%`** | **`#1` (`+1.5` pts)** |
+| **After Phase 1** (`ddl_81m` + Citations + Cause Lists + CAD) | **`13.0 / 16`** | **`81.3%`** | **`#1` (`+1.5` pts)** |
 | **After Phase 2** (Default Hybrid Semantic Search + Bounded OCR) | **`14.0 / 16`** | **`87.5%`** | **`#1` (`+2.5` pts)** |
 | **After Phase 3** (Tribunal Backfill + `ILDC` / `OpenNyAI`) | **`14.5 / 16`** | **`90.6%`** | **`#1` (`+3.0` pts)** |
 

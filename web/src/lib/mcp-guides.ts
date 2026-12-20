@@ -78,7 +78,7 @@ export const MCP_CLIENT_TABS: readonly McpClientTab[] = [
     subModes: [
       { id: "claude-web", label: "Claude.ai / Desktop" },
       { id: "claude-code", label: "Claude Code CLI" },
-      { id: "claude-desktop-local", label: "Desktop Local (uvx)" },
+      { id: "claude-desktop-local", label: "Desktop Local (stdio)" },
     ],
   },
   {
@@ -144,8 +144,8 @@ export function buildLocalMcpJson(commercialSafeOnly: boolean): string {
     args: string[];
     env?: Record<string, string>;
   } = {
-    command: "uvx",
-    args: ["nyaya-mcp"],
+    command: "uv",
+    args: ["run", "--directory", "/path/to/nyaya/mcp", "nyaya-mcp"],
   };
   if (commercialSafeOnly) {
     serverCfg.env = { NYAYA_COMMERCIAL_SAFE_ONLY: "1" };
@@ -194,8 +194,8 @@ export function buildGeminiSettingsJson(endpointUrl: string): string {
 
 export function buildGeminiLocalCommand(commercialSafeOnly: boolean): string {
   return commercialSafeOnly
-    ? "gemini mcp add -s user -e NYAYA_COMMERCIAL_SAFE_ONLY=1 nyaya uvx nyaya-mcp"
-    : "gemini mcp add -s user nyaya uvx nyaya-mcp";
+    ? "gemini mcp add -s user -e NYAYA_COMMERCIAL_SAFE_ONLY=1 nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp"
+    : "gemini mcp add -s user nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp";
 }
 
 function resolveSubMode(
@@ -240,7 +240,7 @@ export function getMcpGuideView(
   if (client === "local") {
     return {
       client: "local",
-      badge: "stdio · uvx",
+      badge: "stdio · local",
       snippetLabel: "mcp.json",
       snippetKind: "json",
       snippet: buildLocalMcpJson(opts.commercialSafeOnly),
@@ -261,12 +261,12 @@ export function getMcpGuideView(
         {
           parts: [
             t("Save and reload MCP servers. Requires "),
-            c("uvx"),
-            t(" ("),
             c("uv"),
-            t(") on your "),
+            t(" on your "),
             c("PATH"),
-            t("; Nyaya fetches the corpus automatically on first run."),
+            t(" and a local clone of the repo (replace "),
+            c("/path/to/nyaya/mcp"),
+            t(" with its path); Nyaya fetches the corpus automatically on first run."),
           ],
         },
       ],
@@ -340,7 +340,7 @@ export function getMcpGuideView(
           {
             parts: [
               t("Prefer local stdio instead of hosted HTTP? Run "),
-              c("claude mcp add nyaya -- uvx nyaya-mcp"),
+              c("claude mcp add nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp"),
               t("."),
             ],
           },
@@ -364,7 +364,7 @@ export function getMcpGuideView(
       return {
         client: "claude",
         subMode: "claude-desktop-local",
-        badge: "stdio · uvx",
+        badge: "stdio · local",
         snippetLabel: "claude_desktop_config.json",
         snippetKind: "json",
         snippet: buildLocalMcpJson(opts.commercialSafeOnly),
@@ -397,8 +397,10 @@ export function getMcpGuideView(
           {
             parts: [
               t("Fully quit and reopen Claude Desktop so it launches "),
-              c("uvx nyaya-mcp"),
-              t(" locally."),
+              c("nyaya-mcp"),
+              t(" locally via "),
+              c("uv"),
+              t("."),
             ],
           },
         ],
@@ -455,7 +457,7 @@ export function getMcpGuideView(
         {
           parts: [
             t("Custom remote connectors require a paid Claude plan (Pro, Max, Team, or Enterprise). Free users should switch to "),
-            s("Desktop Local (uvx)"),
+            s("Desktop Local (stdio)"),
             t(" above."),
           ],
         },
@@ -549,10 +551,10 @@ export function getMcpGuideView(
           {
             parts: [
               t("With "),
-              c("uvx"),
-              t(" ("),
               c("uv"),
-              t(") installed, run the command above to register "),
+              t(" installed and a local clone of the repo, run the command above (replacing "),
+              c("/path/to/nyaya/mcp"),
+              t(") to register "),
               c("nyaya-mcp"),
               t(" over local stdio."),
             ],
@@ -728,7 +730,7 @@ export function getMcpGuideView(
         {
           parts: [
             t("To run locally over stdio instead, use "),
-            c("codex mcp add nyaya -- uvx nyaya-mcp"),
+            c("codex mcp add nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp"),
             t("."),
           ],
         },

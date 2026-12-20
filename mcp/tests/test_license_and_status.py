@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import re
 import sqlite3
 from datetime import date as Date
 from pathlib import Path
-from typing import Any
 
 import lancedb
 import pytest
@@ -488,28 +485,3 @@ def test_security_and_release_workflows() -> None:
         spdx = str(src.get("license_spdx", ""))
         if spdx.upper().startswith("CC-BY-NC"):
             assert src.get("commercial_safe") is False, f"{src['id']} must have commercial_safe: false"
-
-    rel_yml = yaml.safe_load(
-        (REPO_ROOT / ".github" / "workflows" / "release-pypi.yml").read_text(encoding="utf-8")
-    )
-    # PyYAML parses `on:` as boolean True if unquoted
-    triggers: dict[str, Any] = rel_yml.get("on") or rel_yml.get(True) or {}
-    assert "workflow_dispatch" in triggers
-    assert "push" in triggers and "v*" in triggers["push"]["tags"]
-
-    jobs = rel_yml["jobs"]
-    assert "publish-pypi" in jobs
-    assert "publish-mcp-registry" in jobs
-    assert "needs" not in jobs["publish-pypi"]
-    assert "needs" not in jobs["publish-mcp-registry"]
-
-    reg_scripts = "\n".join(str(step.get("run", "")) for step in jobs["publish-mcp-registry"]["steps"])
-    assert "server.json" in reg_scripts
-    assert "__init__.py" in reg_scripts
-
-    # Also verify current server.json version matches mcp/nyaya/__init__.py
-    init_text = (MCP_ROOT / "nyaya" / "__init__.py").read_text(encoding="utf-8")
-    m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
-    assert m is not None
-    server_json = json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
-    assert server_json["version"] == m.group(1)

@@ -85,7 +85,7 @@ export const INFRA: StackRow[] = [
   {
     name: "Local Editor Transport",
     role: "Zero-secret stdio server that fetches checksum-verified packs via nyaya-mcp sync (--pack core|lance|parquet|all) so client briefs stay on your machine.",
-    tool: "uvx nyaya-mcp (stdio)",
+    tool: "nyaya-mcp (stdio)",
   },
   {
     name: "Bucket Object Storage",
@@ -107,7 +107,7 @@ export const INFRA: StackRow[] = [
 export const FLOW: FlowStep[] = [
   {
     num: "1",
-    text: "Query enters via local editor (uvx nyaya-mcp over stdio), remote Streamable HTTP (/mcp), REST (/api/*), or the 3-tab MCP Preview Studio (Ask, Direct MCP Runner, Brief Citation Auditor).",
+    text: "Query enters via local editor (uv run --directory mcp nyaya-mcp over stdio), remote Streamable HTTP (/mcp), REST (/api/*), or the 3-tab MCP Preview Studio (Ask, Direct MCP Runner, Brief Citation Auditor).",
   },
   {
     num: "2",

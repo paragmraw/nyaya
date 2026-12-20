@@ -14,7 +14,7 @@ export const metadata: Metadata = {
   openGraph: pageOpenGraph({
     title: "Nyaya v2.2 Architecture - Database-Free Legal MCP",
     description:
-      "Baked SQLite FTS5 core, 6 LanceDB hybrid BM25+ONNX tables & DuckDB ZSTD Parquet on Railway Storage Bucket, direct AWS S3/NCLAT pypdfium2 with 15p bounded OCR, and dual uvx stdio + HTTP transport.",
+      "Baked SQLite FTS5 core, 6 LanceDB hybrid BM25+ONNX tables & DuckDB ZSTD Parquet on Railway Storage Bucket, direct AWS S3/NCLAT pypdfium2 with 15p bounded OCR, and dual local stdio + HTTP transport.",
   }),
 };
 
@@ -98,7 +98,7 @@ export default function ArchitecturePage() {
             <div className="section-head">
               <h2>MCP server (stdio &amp; Streamable HTTP)</h2>
               <p className="sec-desc">
-                Connect Claude, Gemini, ChatGPT, Cursor, opencode, or Antigravity locally over <code>stdio</code> via <code>uvx nyaya-mcp</code> (zero secrets, private client files stay on disk) or over Streamable HTTP at <code>/mcp</code>.
+                Connect Claude, Gemini, ChatGPT, Cursor, opencode, or Antigravity locally over <code>stdio</code> via <code>uv run --directory mcp nyaya-mcp</code> (zero secrets, private client files stay on disk) or over Streamable HTTP at <code>/mcp</code>.
               </p>
             </div>
 

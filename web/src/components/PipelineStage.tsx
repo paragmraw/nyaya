@@ -55,10 +55,10 @@ const STAGES: Stage[] = [
     id: "pipe-expose",
     num: "04",
     title: "Expose & Preview",
-    desc: "Serves 15 MCP tools, 9 nyaya:// resources, and 4 prompts via uvx stdio or Streamable HTTP (/mcp), plus the 3-tab MCP Preview Studio.",
+    desc: "Serves 15 MCP tools, 9 nyaya:// resources, and 4 prompts via local stdio or Streamable HTTP (/mcp), plus the 3-tab MCP Preview Studio.",
     detail: (
       <>
-        <strong>Local stdio:</strong> <code>uvx nyaya-mcp</code> auto-fetches verified packs via <code>nyaya-mcp sync</code> when <code>NYAYA_MANIFEST_URL</code> is configured (zero secrets).<br />
+        <strong>Local stdio:</strong> <code>uv run --directory mcp nyaya-mcp</code> auto-fetches verified packs via <code>nyaya-mcp sync</code> when <code>NYAYA_MANIFEST_URL</code> is configured (zero secrets).<br />
         <strong>Hosted HTTP:</strong> single <code>python:3.12-slim-bookworm</code> container on Railway (&lt;1 GB RAM, sleeps when idle) + optional BYO live-docket adapter.<br />
         <strong>MCP Preview Studio:</strong> zero-LLM Direct MCP Runner (<code>/api/mcp-preview/call</code>) &amp; Brief Citation Auditor (<code>/api/audit-brief</code>) plus optional OpenAI-compatible <code>/preview/turn</code>.
       </>

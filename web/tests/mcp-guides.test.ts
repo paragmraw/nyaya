@@ -100,13 +100,13 @@ test("resolveMcpEndpoint handles SSR null, trailing slashes, localhost, and prod
   });
 });
 
-test("buildLocalMcpJson builds stdio uvx config with optional commercial-safe env", () => {
+test("buildLocalMcpJson builds stdio uv config with optional commercial-safe env", () => {
   const plain = JSON.parse(buildLocalMcpJson(false));
   assert.deepEqual(plain, {
     mcpServers: {
       nyaya: {
-        command: "uvx",
-        args: ["nyaya-mcp"],
+        command: "uv",
+        args: ["run", "--directory", "/path/to/nyaya/mcp", "nyaya-mcp"],
       },
     },
   });
@@ -115,8 +115,8 @@ test("buildLocalMcpJson builds stdio uvx config with optional commercial-safe en
   assert.deepEqual(safe, {
     mcpServers: {
       nyaya: {
-        command: "uvx",
-        args: ["nyaya-mcp"],
+        command: "uv",
+        args: ["run", "--directory", "/path/to/nyaya/mcp", "nyaya-mcp"],
         env: {
           NYAYA_COMMERCIAL_SAFE_ONLY: "1",
         },
@@ -150,14 +150,14 @@ test("buildGeminiSettingsJson uses httpUrl and omits url", () => {
   assert.equal("url" in parsed.mcpServers.nyaya, false);
 });
 
-test("buildGeminiLocalCommand formats user-scoped uvx commands with optional env flag", () => {
+test("buildGeminiLocalCommand formats user-scoped uv commands with optional env flag", () => {
   assert.equal(
     buildGeminiLocalCommand(false),
-    "gemini mcp add -s user nyaya uvx nyaya-mcp",
+    "gemini mcp add -s user nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp",
   );
   assert.equal(
     buildGeminiLocalCommand(true),
-    "gemini mcp add -s user -e NYAYA_COMMERCIAL_SAFE_ONLY=1 nyaya uvx nyaya-mcp",
+    "gemini mcp add -s user -e NYAYA_COMMERCIAL_SAFE_ONLY=1 nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp",
   );
 });
 
@@ -174,7 +174,7 @@ test("local and remote transport tabs return expected views and key instructions
   assert.equal(localView.steps.length, 2);
   assert.match(localView.snippet, /NYAYA_COMMERCIAL_SAFE_ONLY/);
   const localText = flattenSteps(localView.steps);
-  for (const term of ["Cursor", "Windsurf", "Antigravity", "OpenCode", "uvx"]) {
+  for (const term of ["Cursor", "Windsurf", "Antigravity", "OpenCode", "uv", "/path/to/nyaya/mcp"]) {
     assert.ok(localText.includes(term), `local steps missing ${term}`);
   }
 
@@ -215,7 +215,7 @@ test("claude sub-modes return accurate snippets, meta fields, and instructions",
   for (const term of [
     "Settings -> Connectors",
     "Add custom connector",
-    "Desktop Local (uvx)",
+    "Desktop Local (stdio)",
   ]) {
     assert.ok(webText.includes(term), `claude-web steps missing ${term}`);
   }
@@ -229,7 +229,7 @@ test("claude sub-modes return accurate snippets, meta fields, and instructions",
   const codeText = flattenSteps(codeView.steps);
   for (const term of [
     "--scope user",
-    "claude mcp add nyaya -- uvx nyaya-mcp",
+    "claude mcp add nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp",
     "/mcp",
   ]) {
     assert.ok(codeText.includes(term), `claude-code steps missing ${term}`);
@@ -302,7 +302,7 @@ test("gemini sub-modes return accurate snippets and httpUrl warning", () => {
   assert.equal(cliLocal.snippetKind, "bash");
   assert.equal(
     cliLocal.snippet,
-    "gemini mcp add -s user -e NYAYA_COMMERCIAL_SAFE_ONLY=1 nyaya uvx nyaya-mcp",
+    "gemini mcp add -s user -e NYAYA_COMMERCIAL_SAFE_ONLY=1 nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp",
   );
   assert.equal(cliLocal.supportsCommercialSafe, true);
   assert.equal(cliLocal.steps.length, 3);
@@ -361,7 +361,7 @@ test("chatgpt sub-modes return accurate snippets, meta fields, and instructions"
   for (const term of [
     "~/.codex/config.toml",
     "[mcp_servers.nyaya]",
-    "codex mcp add nyaya -- uvx nyaya-mcp",
+    "codex mcp add nyaya -- uv run --directory /path/to/nyaya/mcp nyaya-mcp",
     "codex mcp list",
   ]) {
     assert.ok(codexText.includes(term), `chatgpt-codex steps missing ${term}`);
@@ -469,4 +469,53 @@ test("McpConfig.tsx preserves WAI-ARIA tablist, keyboard nav, and SSR origin inv
     assert.ok(compSrc.includes(token), `McpConfig.tsx missing ${token}`);
   }
   assert.ok(!compSrc.includes("dangerouslySetInnerHTML"), "McpConfig.tsx must not use dangerouslySetInnerHTML");
+});
+
+test("no mcp-guides source or generated guide view references uvx or PyPI", () => {
+  const root = join(import.meta.dirname, "..");
+  const libSrc = readFileSync(join(root, "src", "lib", "mcp-guides.ts"), "utf8");
+  assert.doesNotMatch(libSrc, /\buvx\b/i, "found uvx reference in web/src/lib/mcp-guides.ts");
+  assert.doesNotMatch(libSrc, /\bpypi\b/i, "found PyPI reference in web/src/lib/mcp-guides.ts");
+
+  const targets: Array<[McpClientId, McpSubModeId | undefined]> = [
+    ["local", undefined],
+    ["remote", undefined],
+    ["claude", "claude-web"],
+    ["claude", "claude-code"],
+    ["claude", "claude-desktop-local"],
+    ["gemini", "gemini-app"],
+    ["gemini", "gemini-cli-http"],
+    ["gemini", "gemini-cli-local"],
+    ["gemini", "gemini-settings"],
+    ["chatgpt", "chatgpt-web"],
+    ["chatgpt", "chatgpt-codex"],
+  ];
+  for (const commercialSafeOnly of [false, true]) {
+    for (const [client, subMode] of targets) {
+      const view = getMcpGuideView(client, subMode, {
+        origin: null,
+        isProd: true,
+        commercialSafeOnly,
+      });
+      const combined = [
+        view.badge,
+        view.snippetLabel,
+        view.snippet,
+        view.copyAriaLabel,
+        view.tip,
+        flattenSteps(view.steps),
+        ...(view.metaFields?.flatMap((m) => [m.label, m.value]) ?? []),
+      ].join("\n");
+      assert.doesNotMatch(
+        combined,
+        /\buvx\b/i,
+        `found uvx reference in ${client}/${subMode} (commercialSafeOnly=${commercialSafeOnly})`,
+      );
+      assert.doesNotMatch(
+        combined,
+        /\bpypi\b/i,
+        `found PyPI reference in ${client}/${subMode} (commercialSafeOnly=${commercialSafeOnly})`,
+      );
+    }
+  }
 });

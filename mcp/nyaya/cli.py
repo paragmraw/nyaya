@@ -564,7 +564,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ImportError:
         sys.stderr.write(
             "Error: uvicorn is required for '--transport http'. "
-            "Install HTTP extras with: pip install \"nyaya-mcp[http]\"\n"
+            "Install HTTP extras with: uv sync --extra http\n"
         )
         return 1
 
