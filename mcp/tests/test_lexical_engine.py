@@ -565,11 +565,12 @@ def test_hc_display_name_strict_anticipatory_bail_and_court_interleaving(
                 limit=5,
             )
         )
-        # First search_hc call uses limit=150 when tier=="high_court" and court is None,
-        # and equiv search_hc propagates year_from/year_to cleanly.
-        assert stub_lance.hc_calls[0][1] == 150
+        # Primary search_hc call uses limit=150 when tier=="high_court" and court is None,
+        # and equiv search_hc (limit=30) propagates year_from/year_to cleanly. Calls run
+        # concurrently, so assert independently of arrival order.
         assert len(stub_lance.hc_calls) >= 2
-        assert stub_lance.hc_calls[1][2:] == (2023, 2025)
+        assert any(call[1] == 150 for call in stub_lance.hc_calls)
+        assert all(call[2:] == (2023, 2025) for call in stub_lance.hc_calls)
         from nyaya.retrieval.lexical_engine import _has_anticipatory_bail_signal
 
         assert _has_anticipatory_bail_signal(

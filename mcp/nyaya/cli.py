@@ -565,7 +565,7 @@ def ensure_local_data(
 def _resolve_prog_name() -> str:
     """Resolve CLI program name from ``sys.argv[0]`` with fallback to ``nyaya-mcp``."""
     argv0 = sys.argv[0] if sys.argv else ""
-    name = Path(argv0).name if argv0 else ""
+    name = argv0.replace("\\", "/").rsplit("/", 1)[-1] if argv0 else ""
     if name.lower().endswith(".exe"):
         name = name[:-4]
     if not name or name in {"__main__.py", "cli.py", "-c"}:
