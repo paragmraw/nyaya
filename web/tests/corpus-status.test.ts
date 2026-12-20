@@ -55,15 +55,17 @@ test("corpus-stats.json snapshots match canonical CorpusStatusResponse counts ke
     const raw = JSON.parse(readFileSync(join(ROOT, rel), "utf8")) as {
       service_version?: string;
       counts: Record<string, unknown>;
-      licensing?: { code_license?: string; nc_datasets?: string[] };
+      licensing?: { code_license?: string; commercial_safe_default?: boolean; nc_datasets?: string[] };
     };
     assert.equal(raw.service_version, API_VERSION, `${rel} must carry service_version=${API_VERSION}`);
     for (const k of CANONICAL_COUNTS_KEYS) {
       assert.equal(typeof raw.counts[k], "number", `${rel} counts.${k} must be a number`);
     }
     assert.equal(raw.licensing?.code_license, "Apache-2.0");
-    assert.ok(raw.licensing?.nc_datasets?.includes("ddl_district_courts"));
-    assert.ok(raw.licensing?.nc_datasets?.includes("ildc_research"));
+    assert.equal(raw.licensing?.commercial_safe_default, false);
+    assert.ok(raw.licensing?.nc_datasets?.includes("ddl_81m"));
+    assert.ok(raw.licensing?.nc_datasets?.includes("ildc"));
+    assert.ok(!raw.licensing?.nc_datasets?.includes("ddl_district_courts"));
   }
 });
 

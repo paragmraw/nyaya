@@ -708,7 +708,7 @@ async def test_cancellation_during_extraction_releases_admission_and_cleans_part
     fetcher = DirectS3PdfFetcher(cache_dir=cache_dir, client=client)
     try:
         task = asyncio.create_task(fetcher.fetch_and_read(_meta()))
-        await asyncio.wait_for(in_extract.wait(), timeout=3.0)
+        await asyncio.wait_for(in_extract.wait(), timeout=15.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

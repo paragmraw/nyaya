@@ -915,7 +915,7 @@ class SqliteStore:
             acts = [
                 ActInfo(
                     act_id=str(r["act_id"]),
-                    short_name=str(r["short_name"]),
+                    short_name=html.unescape(str(r["short_name"])),
                     full_name=html.unescape(str(r["full_name"])),
                     year=r["year"],
                     act_number=r["act_number"],
@@ -960,7 +960,7 @@ class SqliteStore:
 
         act_info = ActInfo(
             act_id=str(act_row["act_id"]),
-            short_name=str(act_row["short_name"]),
+            short_name=html.unescape(str(act_row["short_name"])),
             full_name=html.unescape(str(act_row["full_name"])),
             year=act_row["year"],
             act_number=act_row["act_number"],

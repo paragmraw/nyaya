@@ -320,6 +320,7 @@ def check_concordance(
     """Suite 2: Verify IPC/CrPC/IEA <-> BNS/BNSS/BSA (39 golden pairs) and
     ITAct1961 <-> ITAct2025 (33 golden tax pairs) plus anti-collapse invariants.
     """
+    rows: list[Mapping[str, Any]]
     if mappings is None:
         rows = [*load_concordance_yaml(), *load_tax_concordance_yaml()]
         check_tax = True if require_tax is None else require_tax

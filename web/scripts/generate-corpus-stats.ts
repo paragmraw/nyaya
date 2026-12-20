@@ -166,7 +166,7 @@ export function buildStatusPayload(
       corpus_license: "CC-BY-NC-SA-4.0",
       data_license_doc: "DATA_LICENSE.md",
       commercial_safe_default: false,
-      nc_datasets: ["ddl_district_courts", "ildc_research"],
+      nc_datasets: ["ddl_81m", "ildc"],
     },
     sources: Array.isArray(override?.sources) && override.sources.length > 0 ? override.sources : defaultSources,
     acts,

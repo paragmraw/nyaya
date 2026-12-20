@@ -34,10 +34,10 @@
     "code_license": "Apache-2.0",
     "corpus_license": "CC-BY-NC-SA-4.0",
     "data_license_doc": "DATA_LICENSE.md",
-    "commercial_safe_default": true,
+    "commercial_safe_default": false,
     "nc_datasets": [
-      "ddl_district_courts",
-      "ildc_research"
+      "ddl_81m",
+      "ildc"
     ],
     "dataset_licenses": {
       "core_statutes": "CC-BY-4.0",
@@ -50,7 +50,7 @@
   "sources": [
     {
       "source_id": "cad_debates",
-      "record_count": 40196,
+      "record_count": 45022,
       "year_coverage": null,
       "text_availability": "indexed_bm25",
       "provenance": {
@@ -60,13 +60,13 @@
         "license_spdx": "CC0-1.0",
         "commercial_safe": true,
         "terms_status": "cleared",
-        "as_of": "2026-11-27",
+        "as_of": "2026-12-20",
         "content_sha256": "b255239361d4b385547a25476636961964ab4d726544d12a562794574b324a08"
       }
     },
     {
       "source_id": "dattam_hc_judgments",
-      "record_count": 20853976,
+      "record_count": 20910204,
       "year_coverage": null,
       "text_availability": "indexed_bm25",
       "provenance": {
@@ -76,13 +76,13 @@
         "license_spdx": "CC-BY-4.0",
         "commercial_safe": true,
         "terms_status": "cleared",
-        "as_of": "2026-11-27",
+        "as_of": "2026-12-20",
         "content_sha256": "41e164798ecb9b5b489f701ef28820eed9f1c9e616622ea5c2e32be56c441952"
       }
     },
     {
       "source_id": "dattam_sc_judgments",
-      "record_count": 38299,
+      "record_count": 48147,
       "year_coverage": null,
       "text_availability": "indexed_bm25",
       "provenance": {
@@ -92,13 +92,13 @@
         "license_spdx": "CC-BY-4.0",
         "commercial_safe": true,
         "terms_status": "cleared",
-        "as_of": "2026-11-27",
+        "as_of": "2026-12-20",
         "content_sha256": "66924edcdde3228d102b263ead4879dea123c26be4f06ef0a02de759fd24b699"
       }
     },
     {
       "source_id": "ddl_81m",
-      "record_count": 0,
+      "record_count": 80935944,
       "year_coverage": null,
       "text_availability": "indexed_bm25",
       "provenance": {
@@ -108,7 +108,7 @@
         "license_spdx": "CC-BY-NC-SA-4.0",
         "commercial_safe": false,
         "terms_status": "non_commercial_only",
-        "as_of": "2026-11-27",
+        "as_of": "2026-12-20",
         "content_sha256": "d47745b583f6d5a7769c47698858b83b86cd6f948766f34c7849b6796d546c10"
       }
     },
