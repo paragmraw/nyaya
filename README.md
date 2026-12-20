@@ -23,23 +23,20 @@ An open-source Indian legal research platform and [Model Context Protocol (MCP)]
 ## Who is this for?
 
 - **Lawyers, legal researchers & students:** Compare repealed IPC/CrPC/IEA provisions against BNS/BNSS/BSA 2023 or ITAct1961 against ITAct2025, reconstruct statutes `as_of` a historical date, check whether a provision has been judicially struck down, search daily cause lists, trace Supreme Court precedent chains, and audit legal drafts for hallucinated citations.
-- **AI & MCP users (Claude Desktop, Cursor, IDEs):** Connect Nyaya via the hosted `/mcp` endpoint or run locally from source (`uv run --directory mcp nyaya-mcp`); PyPI (`nyaya-mcp`) and Official MCP Registry (`server.json`) releases publish via `.github/workflows/release-pypi.yml` on `v*` tags (`uvx nyaya-mcp`).
+- **AI & MCP users (Claude Desktop, Cursor, IDEs):** Connect Nyaya via the hosted `/mcp` endpoint, Docker, or run locally from source (`uv run --directory mcp nyaya-mcp`).
 - **Developers & legal-tech builders:** Self-host a single hardened container serving the 3-tab web explorer (AI `Ask` preview, zero-LLM `Direct MCP Runner` across all 15 tools, and `Brief Citation Auditor` up to 50,000 chars), `/api/*` JSON endpoints, `/mcp` Streamable HTTP endpoint, and `/preview/*` OpenAI-compatible SSE v2 preview, with `NYAYA_COMMERCIAL_SAFE_ONLY=1` to strictly exclude non-commercial research datasets (`DDL`, `ILDC`).
 
 ---
 
 ## How to use it?
 
-### 1. Connect to an AI client (Hosted HTTP, Source `stdio`, or `uvx` on release)
+### 1. Connect to an AI client (Hosted HTTP, Source `stdio`, or Docker)
 
-Requires Python 3.11.5+ and [`uv`](https://docs.astral.sh/uv/). Local/source, Docker, and hosted Streamable HTTP (`https://nyaya.parag.tech/mcp`) work immediately; PyPI (`nyaya-mcp`) and Official MCP Registry (`server.json`) packages publish via `.github/workflows/release-pypi.yml` when a `v*` tag is pushed:
+Requires Python 3.11.5+ and [`uv`](https://docs.astral.sh/uv/) for local source execution, or connect directly to the hosted Streamable HTTP endpoint (`https://nyaya.parag.tech/mcp`):
 
 ```bash
 # Run from source (works immediately from a repo clone)
 uv run --directory mcp nyaya-mcp
-
-# Or once published from a v* release tag:
-uvx nyaya-mcp
 ```
 
 Add it to your MCP client configuration (Claude Desktop, Cursor, etc.) via remote HTTP or local `stdio`:
