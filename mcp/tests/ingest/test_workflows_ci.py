@@ -469,6 +469,8 @@ def test_ingest_refresh_delta_eval_and_bucket_secret_handling() -> None:
     fetch_run = str(by_id["fetch_baseline"]["run"])
     assert "::warning::Bucket secrets not fully configured" in fetch_run
     assert "unset NYAYA_BUCKET_ENDPOINT" in fetch_run
+    assert "nyaya-core.sqlite.zst.sha256" in fetch_run
+    assert "Backfilled baseline core_sqlite from GitHub Release" in fetch_run
 
     eval_run = str(by_id["retrieval_eval"]["run"])
     assert "baseline-manifest.json" in eval_run

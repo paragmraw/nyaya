@@ -115,6 +115,7 @@ jobs:
           NYAYA_BUCKET_SECRET_ACCESS_KEY: ${{ secrets.NYAYA_BUCKET_SECRET_ACCESS_KEY }}
           NYAYA_BUCKET_REGION: auto
           NYAYA_BUCKET_URL_STYLE: vhost
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           MISSING_SECRETS=()
@@ -143,6 +144,90 @@ jobs:
           if [ "$fetched" != "1" ]; then
             rm -f "$NYAYA_WORK_DIR/baseline-manifest.json"
             echo "::warning::No baseline manifest fetched after 3 attempts; falling back to full build."
+          else
+            # Backfill baseline core_sqlite metadata from the newest corpus-* GitHub Release
+            # containing nyaya-core.sqlite.zst + nyaya-core.sqlite.zst.sha256 if missing/null.
+            uv run --no-sync python - "$NYAYA_WORK_DIR/baseline-manifest.json" <<'PY'
+          import json
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          manifest_path = pathlib.Path(sys.argv[1])
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          if isinstance(manifest.get("core_sqlite"), dict) and (
+              manifest["core_sqlite"].get("public_url")
+              or manifest["core_sqlite"].get("url")
+              or manifest["core_sqlite"].get("s3_key")
+          ):
+              print("Baseline manifest already contains core_sqlite metadata.")
+              sys.exit(0)
+
+          print("::warning::Baseline manifest has core_sqlite=null; attempting backfill from GitHub Releases.")
+          list_proc = subprocess.run(
+              ["gh", "release", "list", "--limit", "25", "--json", "tagName"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if list_proc.returncode != 0:
+              print(f"::warning::gh release list failed: {list_proc.stderr.strip()}", file=sys.stderr)
+              sys.exit(0)
+
+          releases = json.loads(list_proc.stdout or "[]")
+          for rel in releases:
+              tag = str(rel.get("tagName") or "").strip()
+              if not tag.startswith("corpus-"):
+                  continue
+              view_proc = subprocess.run(
+                  ["gh", "release", "view", tag, "--json", "assets"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if view_proc.returncode != 0:
+                  continue
+              assets = {
+                  str(a.get("name")): a
+                  for a in (json.loads(view_proc.stdout or "{}").get("assets") or [])
+                  if isinstance(a, dict) and a.get("name")
+              }
+              zst = assets.get("nyaya-core.sqlite.zst")
+              sha_asset = assets.get("nyaya-core.sqlite.zst.sha256")
+              if not zst or not sha_asset or not zst.get("url"):
+                  continue
+              with tempfile.TemporaryDirectory() as tmpdir:
+                  dl_proc = subprocess.run(
+                      ["gh", "release", "download", tag, "-p", "nyaya-core.sqlite.zst.sha256", "-D", tmpdir],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if dl_proc.returncode != 0:
+                      print(f"::warning::Failed to download sha256 from {tag}: {dl_proc.stderr.strip()}", file=sys.stderr)
+                      continue
+                  raw_sha = (pathlib.Path(tmpdir) / "nyaya-core.sqlite.zst.sha256").read_text(encoding="utf-8").strip()
+              m = re.match(r"^([0-9a-fA-F]{64})\b", raw_sha)
+              if not m:
+                  print(f"::warning::Invalid sha256 format in {tag}: {raw_sha!r}", file=sys.stderr)
+                  continue
+              sha_hex = m.group(1).lower()
+              zst_url = str(zst["url"]).strip()
+              manifest["core_sqlite"] = {
+                  "url": zst_url,
+                  "public_url": zst_url,
+                  "sha256": sha_hex,
+                  "bytes": int(zst.get("size") or 0),
+                  "release_tag": tag,
+              }
+              manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+              print(f"Backfilled baseline core_sqlite from GitHub Release {tag} (sha256={sha_hex[:12]}..., bytes={manifest['core_sqlite']['bytes']}).")
+              sys.exit(0)
+
+          print("::warning::No corpus-* GitHub Release found with nyaya-core.sqlite.zst + sha256.", file=sys.stderr)
+          PY
           fi
 
       - name: Sync corpus delta sources

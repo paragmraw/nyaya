@@ -236,9 +236,9 @@ def test_publish_merge_baseline_approach_a_preserves_untouched_datasets_and_tabl
         uploaded_lance_tables=["sc_chunks", "hc_hot_chunks"],
         delta_mode=True,
     )
-    assert migrated.lancedb_tables["cad_debates"] == "releases/v2026.11.01/lancedb"
+    assert migrated.lancedb_tables["cad_debates"] == "lancedb"
     assert migrated.lancedb_tables["sc_chunks"] == "releases/v2026.12.07/lancedb"
-    assert all(p.startswith("releases/") and p.endswith("/lancedb") for p in migrated.lancedb_tables.values())
+    assert migrated.lancedb_tables["hc_hot_chunks"] == "releases/v2026.12.07/lancedb"
 
     report = run_quality_gate(
         tmp_path,
@@ -571,12 +571,12 @@ def test_merge_release_manifest_replaces_hc_decade_when_year_max_advances() -> N
     assert merged.datasets["high_court"].row_count == 125
 
 
-def test_merge_release_manifest_carries_forward_core_sqlite_and_normalizes_mixed_lance_prefixes() -> None:
+def test_merge_release_manifest_carries_forward_core_sqlite_and_preserves_lance_prefixes() -> None:
     from nyaya.ingest.publish import merge_release_manifest
     from nyaya.storage.manifest import CorpusManifest, DatasetManifest, PartitionEntry
 
-    # Case 1: legacy v2.0 baseline (no release_tag, no lancedb_prefix, no lancedb_tables),
-    # with partition s3_keys carrying releases/corpus-v2026.12.01-v22/...
+    # Case 1: legacy v2.0 baseline (no release_tag, no lancedb_prefix, no lancedb_tables)
+    # preserves bare "lancedb" for untouched static tables stored at s3://<bucket>/lancedb/.
     legacy_baseline = CorpusManifest(
         release_tag=None,
         lancedb_prefix=None,
@@ -620,10 +620,9 @@ def test_merge_release_manifest_carries_forward_core_sqlite_and_normalizes_mixed
     assert merged.lancedb_tables["sc_chunks"] == "releases/corpus-v2026.12.20-34/lancedb"
     assert merged.lancedb_tables["hc_hot_chunks"] == "releases/corpus-v2026.12.20-34/lancedb"
     for untouched in ("state_acts_regulators", "core_provisions", "tribunal_chunks", "cad_debates"):
-        assert merged.lancedb_tables[untouched] == "releases/corpus-v2026.12.01-v22/lancedb"
-    assert all(p.startswith("releases/") and p.endswith("/lancedb") for p in merged.lancedb_tables.values())
+        assert merged.lancedb_tables[untouched] == "lancedb"
 
-    # Case 2: already-mixed baseline like corpus-v2026.12.20-33
+    # Case 2: mixed baseline like corpus-v2026.12.20-33 preserves physical S3 prefixes verbatim
     mixed_baseline = CorpusManifest(
         release_tag="corpus-v2026.12.20-33",
         lancedb_prefix="releases/corpus-v2026.12.20-33/lancedb",
@@ -645,9 +644,9 @@ def test_merge_release_manifest_carries_forward_core_sqlite_and_normalizes_mixed
         delta_mode=True,
     )
     assert fixed.lancedb_tables["sc_chunks"] == "releases/corpus-v2026.12.21-35/lancedb"
+    assert fixed.lancedb_tables["hc_hot_chunks"] == "releases/corpus-v2026.12.21-35/lancedb"
     for untouched in ("state_acts_regulators", "core_provisions", "tribunal_chunks", "cad_debates"):
-        assert fixed.lancedb_tables[untouched] == "releases/corpus-v2026.12.20-33/lancedb"
-    assert "lancedb" not in fixed.lancedb_tables.values()
+        assert fixed.lancedb_tables[untouched] == "lancedb"
 
 
 def test_merge_release_manifest_strips_private_hf_urls_and_caches_probe() -> None:

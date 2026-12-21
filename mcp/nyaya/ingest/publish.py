@@ -628,35 +628,6 @@ def _normalize_lance_prefix(raw: str) -> str:
     return raw.strip().strip("/")
 
 
-def _infer_baseline_release_tag(baseline: CorpusManifest) -> str | None:
-    """Infer the release tag for a baseline manifest (including legacy v2.0 manifests)."""
-    if baseline.release_tag and baseline.release_tag.strip():
-        return baseline.release_tag.strip()
-    if baseline.lancedb_prefix:
-        t = _extract_release_tag_from_key(baseline.lancedb_prefix)
-        if t:
-            return t
-    for tbl_prefix in baseline.lancedb_tables.values():
-        t = _extract_release_tag_from_key(tbl_prefix)
-        if t:
-            return t
-    if baseline.core_sqlite and isinstance(baseline.core_sqlite, dict):
-        sq_key = str(baseline.core_sqlite.get("s3_key") or "")
-        t = _extract_release_tag_from_key(sq_key)
-        if t:
-            return t
-    tag_counts: dict[str, int] = {}
-    for ds in baseline.datasets.values():
-        for part in ds.partitions:
-            t = _extract_release_tag_from_key(part.s3_key)
-            if t:
-                tag_counts[t] = tag_counts.get(t, 0) + 1
-    if tag_counts:
-        # Highest count wins; tie-break deterministically by tag descending.
-        return max(tag_counts.items(), key=lambda item: (item[1], item[0]))[0]
-    return None
-
-
 def merge_release_manifest(
     candidate: CorpusManifest,
     baseline: CorpusManifest | None,
@@ -725,57 +696,22 @@ def merge_release_manifest(
         )
 
     release_lance_prefix = f"releases/{tag}/lancedb"
-    versioned_baseline_prefix: str | None = None
-    if baseline is not None:
-        raw_bp = _normalize_lance_prefix(baseline.lancedb_prefix or "")
-        if raw_bp.startswith("releases/"):
-            versioned_baseline_prefix = raw_bp
-        else:
-            inferred_tag = _infer_baseline_release_tag(baseline)
-            if inferred_tag:
-                versioned_baseline_prefix = f"releases/{inferred_tag}/lancedb"
-
     if baseline is not None:
         if baseline.lancedb_tables:
-            merged_lance_tables: dict[str, str] = {}
-            normalized_count = 0
-            for tbl, raw_pref in baseline.lancedb_tables.items():
-                cleaned = _normalize_lance_prefix(str(raw_pref))
-                if cleaned.startswith("releases/"):
-                    merged_lance_tables[str(tbl)] = cleaned
-                elif versioned_baseline_prefix is not None:
-                    merged_lance_tables[str(tbl)] = versioned_baseline_prefix
-                    normalized_count += 1
-                else:
-                    merged_lance_tables[str(tbl)] = cleaned or "lancedb"
-            if normalized_count:
-                log.warning(
-                    "Normalized %d legacy unversioned lancedb_tables entry/entries to %s.",
-                    normalized_count,
-                    versioned_baseline_prefix,
-                )
+            # Preserve each untouched table's actual physical prefix in S3/bucket storage
+            # verbatim (e.g. static tables stored at "lancedb/" stay at "lancedb/").
+            merged_lance_tables: dict[str, str] = {
+                str(tbl): (_normalize_lance_prefix(str(raw_pref)) or "lancedb")
+                for tbl, raw_pref in baseline.lancedb_tables.items()
+            }
         else:
-            seed_prefix = versioned_baseline_prefix or "lancedb"
+            seed_prefix = _normalize_lance_prefix(baseline.lancedb_prefix or "") or "lancedb"
             merged_lance_tables = {t: seed_prefix for t in _CANONICAL_LANCE_TABLES}
     else:
         merged_lance_tables = {}
 
     for tbl in uploaded_lance_tables or ():
         merged_lance_tables[str(tbl)] = release_lance_prefix
-
-    # Never emit mixed versioned ("releases/<tag>/lancedb") and bare ("lancedb") prefixes.
-    if merged_lance_tables:
-        has_versioned = any(p.startswith("releases/") for p in merged_lance_tables.values())
-        has_unversioned = any(not p.startswith("releases/") for p in merged_lance_tables.values())
-        if has_versioned and has_unversioned:
-            uniform_fallback = versioned_baseline_prefix or release_lance_prefix
-            for tbl, pref in list(merged_lance_tables.items()):
-                if not pref.startswith("releases/"):
-                    merged_lance_tables[tbl] = uniform_fallback
-            log.warning(
-                "Enforced uniform versioned lancedb_tables prefixes using %s (avoided mixing bare 'lancedb').",
-                uniform_fallback,
-            )
 
     eff_core_sqlite = (
         dict(candidate.core_sqlite) if candidate.core_sqlite is not None else None
