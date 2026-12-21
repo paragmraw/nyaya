@@ -449,7 +449,9 @@ def test_cause_list_majority_failure_and_artifact_upload() -> None:
     runs = "\n".join(str(s.get("run", "")) for s in steps)
 
     assert "majority_failed" in runs
-    assert "failed_count * 2 > total_portals" in runs
+    assert "robots_blocked_forums" in runs
+    assert "unexpected_failed_count * 2 > eligible_portals" in runs
+    assert "should_publish and not published" in runs
     assert "unset NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME" in runs
     assert "::notice::Missing Railway Bucket secrets" not in runs
 

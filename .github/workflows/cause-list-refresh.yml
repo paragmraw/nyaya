@@ -70,6 +70,7 @@ jobs:
               MISSING_SECRETS+=("$var")
             fi
           done
+          SHOULD_PUBLISH="false"
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             EXTRA_ARGS+=(--dry-run)
             echo "::notice::Dry-run enabled; syncing locally without bucket upload."
@@ -82,10 +83,11 @@ jobs:
             unset NYAYA_BUCKET_ENDPOINT NYAYA_BUCKET_NAME NYAYA_BUCKET_ACCESS_KEY_ID NYAYA_BUCKET_SECRET_ACCESS_KEY
             uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" "${EXTRA_ARGS[@]}" | tee "$SUMMARY_JSON"
           else
+            SHOULD_PUBLISH="true"
             uv run --no-sync nyaya-ingest sync-cause-lists --work-dir "$WORK_DIR" --publish-bucket "${EXTRA_ARGS[@]}" | tee "$SUMMARY_JSON"
           fi
 
-          python3 - "$SUMMARY_JSON" "$INPUT_DRY_RUN" <<'PY'
+          python3 - "$SUMMARY_JSON" "$INPUT_DRY_RUN" "$SHOULD_PUBLISH" <<'PY'
           import json
           import math
           import os
@@ -94,6 +96,7 @@ jobs:
 
           summary = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
           dry_run = sys.argv[2].lower() == "true"
+          should_publish = sys.argv[3].lower() == "true"
           total_entries = int(summary.get("total_entries") or 0)
           by_forum = summary.get("by_forum") or {}
           raw_errors = summary.get("errors") or {}
@@ -103,13 +106,23 @@ jobs:
               else [(str(i), str(e)) for i, e in enumerate(raw_errors)]
           )
           published = bool(summary.get("published"))
-          succeeded_count = sum(1 for count in by_forum.values() if int(count or 0) > 0)
           failed_forums = {str(forum) for forum, _ in error_items}
           all_forums = {str(forum) for forum in by_forum.keys()} | failed_forums
           total_portals = len(all_forums)
           failed_count = len(failed_forums)
-          majority_failed = total_portals > 0 and failed_count * 2 > total_portals
-          required_ok = math.ceil(total_portals / 2) if total_portals > 0 else 0
+          robots_blocked_forums = {
+              str(forum)
+              for forum, msg in error_items
+              if "disallowed by robots.txt" in str(msg).lower()
+          }
+          unexpected_failed_forums = failed_forums - robots_blocked_forums
+          robots_blocked_count = len(robots_blocked_forums)
+          unexpected_failed_count = len(unexpected_failed_forums)
+          eligible_portals = total_portals - robots_blocked_count
+          succeeded_count = len({str(forum) for forum in by_forum.keys()} - failed_forums)
+          with_entries_count = sum(1 for count in by_forum.values() if int(count or 0) > 0)
+          majority_failed = eligible_portals > 0 and unexpected_failed_count * 2 > eligible_portals
+          required_ok = math.ceil(eligible_portals / 2) if eligible_portals > 0 else 0
 
           for forum, msg in error_items:
               print(f"::warning::Cause list portal error ({forum}): {msg}")
@@ -119,7 +132,8 @@ jobs:
               lines = [
                   "## Daily Cause List Refresh",
                   f"- **Total entries:** `{total_entries}`",
-                  f"- **Portals succeeded:** `{succeeded_count}/{total_portals}` (`{failed_count}` failed)",
+                  f"- **Portals succeeded:** `{succeeded_count}/{total_portals}` (`{with_entries_count}` with entries; `{robots_blocked_count}` robots.txt-blocked; `{unexpected_failed_count}` unexpected failures; `{failed_count}` total errors)",
+                  f"- **Reachable portals:** `{eligible_portals}` (`majority_failed={majority_failed}`)",
                   f"- **Published to bucket:** `{published}`",
                   "",
                   "| Forum | Entries |",
@@ -137,10 +151,13 @@ jobs:
           if not dry_run and total_entries == 0:
               print("::error::Zero total cause-list entries collected on non-dry-run.", file=sys.stderr)
               sys.exit(1)
+          if should_publish and not published:
+              print("::error::Cause-list bucket publish did not succeed.", file=sys.stderr)
+              sys.exit(1)
           if not dry_run and majority_failed:
               print(
-                  f"::error::Majority of cause-list portals failed ({failed_count}/{total_portals} failed; "
-                  f"only {succeeded_count} succeeded, expected >= {required_ok}).",
+                  f"::error::Majority of reachable cause-list portals failed ({unexpected_failed_count}/{eligible_portals} failed; "
+                  f"{succeeded_count} succeeded, {robots_blocked_count} robots.txt-blocked, expected >= {required_ok} ok).",
                   file=sys.stderr,
               )
               sys.exit(1)
