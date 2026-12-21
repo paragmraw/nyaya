@@ -526,7 +526,9 @@ jobs:
               if [ -d "$NYAYA_BUILD_DIR/parquet" ]; then
                 ln -sfn "$NYAYA_BUILD_DIR/parquet" "$EVAL_DIR/parquet"
               fi
-              uv run --no-sync python eval/retrieval_eval.py --fixture "$EVAL_DIR" | tee "$NYAYA_BUILD_DIR/retrieval-eval.txt"
+              # Delta builds rebuild SC/HC delta tiers without static HC/tribunal/DDL fixture sets;
+              # evaluate all core + SC + refusal categories (68 real production cases).
+              uv run --no-sync python eval/retrieval_eval.py --fixture "$EVAL_DIR" --categories central_act,constitution,concordance,invalidation,sc_judgment,refusal | tee "$NYAYA_BUILD_DIR/retrieval-eval.txt"
             else
               rc=$?
               if [ "$rc" -eq 1 ]; then

@@ -477,6 +477,7 @@ def test_ingest_refresh_delta_eval_and_bucket_secret_handling() -> None:
     assert "core_sqlite" in eval_run
     assert "sha256" in eval_run
     assert "zstandard" in eval_run
+    assert "--categories central_act,constitution,concordance,invalidation,sc_judgment,refusal" in eval_run
     assert "::notice::Delta build without nyaya-core.sqlite" not in eval_run
 
     pub_run = str(by_id["publish"]["run"])

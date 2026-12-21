@@ -435,6 +435,12 @@ async def main() -> None:
         default=None,
         help="Optional fixture path (e.g. tests/fixtures/mini_corpus) for hermetic offline run",
     )
+    parser.add_argument(
+        "--categories",
+        type=str,
+        default=None,
+        help="Optional comma-separated list of golden categories to evaluate (default: all).",
+    )
     args = parser.parse_args()
 
     tmp_ctx = None
@@ -442,6 +448,15 @@ async def main() -> None:
         if args.fixture:
             tmp_ctx = _setup_fixture_backend(args.fixture)
         cases = load_golden(args.golden)
+        if args.categories:
+            allowed = {c.strip() for c in args.categories.split(",") if c.strip()}
+            cases = [c for c in cases if c.category in allowed]
+            if not cases:
+                print(
+                    f"ERROR: --categories={args.categories!r} matched 0 golden cases.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         report = await eval_retrieval(cases, k=args.k)
         print_report(report, args.k)
 
